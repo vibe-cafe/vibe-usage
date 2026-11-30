@@ -546,7 +546,7 @@ test('Antigravity detection and extra roots recognize a standalone IDE store', (
   mkdirSync(ideDir, { recursive: true });
   try {
     assert.ok(antigravityConversationDirs(root).includes(ideDir));
-    assert.ok(findAntigravityDataDirs([root]).includes(dirname(ideDir)));
+    assert.ok(findAntigravityDataDirs([root], root).includes(dirname(ideDir)));
     assert.equal(validateExtraRoot('antigravity', root).ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -629,6 +629,7 @@ test('T3 discovers only offline cascades and preserves history from the symlink 
   }
   assert.deepEqual((await parse({ home })).buckets, []);
   delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  assert.deepEqual(await parse({ home }), baseline);
   assert.deepEqual(await parse({ home, extraRoots }), baseline);
   fs.unlinkSync(legacy);
   assert.deepEqual(await parse({ home }), baseline);
@@ -651,6 +652,65 @@ test('T3 discovers only offline cascades and preserves history from the symlink 
     [hydrogen]: 123, 'Orchestrator (Neon)': 45, 'Orchestrator (Argon)': 67,
   });
   assert.deepEqual(await parse({ home }), result);
+});
+
+test('a bad auto-discovered T3 cascade leaves official and readable T3 usage available', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-t3-read-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const official = antigravityConversationDirs(home)[0];
+  const t3 = join(home, '.t3', 'userdata', 'providers', 'antigravity', 'p', 'app', 'conversations');
+  for (const [dir, input] of [[official, 100], [t3, 25]]) {
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, `session-${input}.db`));
+    try {
+      db.exec('CREATE TABLE steps(idx INTEGER, metadata BLOB)');
+      if (dir === official) db.exec('CREATE TABLE gen_metadata(idx INTEGER, data BLOB)');
+      const usage = vfield(2, input);
+      db.prepare('INSERT INTO steps VALUES (1, ?)').run(buildStep({
+        source: 2, seconds: 1783508703, modelName: 'test-model', usage,
+      }));
+    } finally { db.close(); }
+  }
+  const empty = join(t3, 'empty.db');
+  const corrupt = join(t3, 'corrupt.db');
+  writeFileSync(empty, '');
+  writeFileSync(corrupt, 'not a sqlite database');
+  const result = await parse({ home });
+  assert.ok(!result.skipped);
+  assert.deepEqual(result.buckets.map(b => b.inputTokens), [125]);
+  assert.equal(result.warnings.length, 2);
+  for (const path of [empty, corrupt]) {
+    assert.ok(result.warnings.some(w => w.includes(path)));
+  }
+  assert.doesNotMatch(result.warnings.join('\n'), /额外根目录/);
+  assert.deepEqual(await parse({ home }), result);
+  fs.unlinkSync(empty);
+  fs.unlinkSync(corrupt);
+  // Explicitly adding the same T3 path must check its schema even after a warm loose read.
+  const configured = await parse({ home, extraRoots: [t3] });
+  assert.equal(configured.skipped, true);
+  assert.deepEqual(configured.buckets, []);
+  assert.match(configured.warnings[0], /额外根目录读取失败/);
+});
+
+test('an unreadable T3 conversations directory leaves its siblings discoverable', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-t3-discovery-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const profile = join(home, '.t3', 'userdata', 'providers', 'antigravity', 'p');
+  const invalid = join(profile, 'a', 'conversations');
+  mkdirSync(dirname(invalid), { recursive: true });
+  writeFileSync(invalid, 'not a directory');
+  const sibling = join(profile, 'b');
+  mkdirSync(join(sibling, 'conversations'), { recursive: true });
+  writeFileSync(join(sibling, 'conversations', 'empty.db'), '');
+  assert.ok(findAntigravityDataDirs([], home).includes(sibling));
+  const result = await parse({ home });
+  assert.ok(!result.skipped);
+  assert.ok(result.warnings.some(w => w.includes(invalid)));
+  assert.doesNotMatch(result.warnings.join('\n'), /额外根目录/);
 });
 
 function legacyFixture(t, stores) {

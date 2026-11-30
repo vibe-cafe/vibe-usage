@@ -92,29 +92,30 @@ export function antigravityConversationDirs(value) {
   ];
 }
 
-// A missing optional store is ordinary. Propagate other read errors so a
-// partial scan cannot prune this source's previous upload state.
-function antigravityEntries(dir) {
+// Configured roots propagate read errors. Discovery warns and keeps scanning siblings.
+function antigravityEntries(dir, warnings) {
   try {
     return readdirSync(dir, { withFileTypes: true });
   } catch (err) {
     if (err.code === 'ENOENT') return null;
-    throw err;
+    if (!warnings) throw err;
+    warnings.push(`antigravity: cannot read directory ${dir}: ${err.message}`);
+    return null;
   }
 }
 
-function hasCascadeDb(dir) {
-  return antigravityEntries(dir)?.some(entry =>
+function hasCascadeDb(dir, warnings) {
+  return antigravityEntries(dir, warnings)?.some(entry =>
     (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith('.db'));
 }
 
 // --app-data-dir is a name chosen by the launcher. Only check immediate
 // children of its --gemini-dir for the conversations/*.db layout.
-function acpConversationDirs(geminiDir) {
-  return (antigravityEntries(geminiDir) || [])
+function acpConversationDirs(geminiDir, warnings) {
+  return (antigravityEntries(geminiDir, warnings) || [])
     .filter(entry => entry.isDirectory())
     .map(entry => join(geminiDir, entry.name, 'conversations'))
-    .filter(hasCascadeDb);
+    .filter(dir => hasCascadeDb(dir, warnings));
 }
 
 function configuredAntigravityDirs(root) {
@@ -128,7 +129,7 @@ function configuredAntigravityDirs(root) {
 
 // Only the offline usage reader consumes these directories. The default .pb
 // reader and quota activity fingerprint retain the three official stores.
-export function additionalAntigravityDbDirs(extraRoots, home) {
+export function additionalAntigravityDbDirs(extraRoots) {
   const dirs = new Set();
   const warnings = [];
   try {
@@ -140,17 +141,18 @@ export function additionalAntigravityDbDirs(extraRoots, home) {
       }
       for (const dir of configured) dirs.add(dir);
     }
-    if (home && !process.env.VIBE_USAGE_ANTIGRAVITY_DIRS?.trim()) {
-      const provider = join(home, '.t3', 'userdata', 'providers', 'antigravity');
-      for (const profile of antigravityEntries(provider) || []) {
-        if (!profile.isDirectory()) continue;
-        for (const dir of acpConversationDirs(join(provider, profile.name))) dirs.add(dir);
-      }
-    }
   } catch (err) {
     warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${err.path}`);
   }
   return { dirs: [...dirs], warnings };
+}
+
+export function t3AntigravityDbDirs(home, warnings = []) {
+  if (process.env.VIBE_USAGE_ANTIGRAVITY_DIRS?.trim()) return [];
+  const provider = join(home, '.t3', 'userdata', 'providers', 'antigravity');
+  return (antigravityEntries(provider, warnings) || [])
+    .filter(profile => profile.isDirectory())
+    .flatMap(profile => acpConversationDirs(join(provider, profile.name), warnings));
 }
 
 // Pi's own discoverable settings (PI_CODING_AGENT_SESSION_DIR, `sessionDir` in

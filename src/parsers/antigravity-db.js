@@ -300,6 +300,11 @@ function isMissingTableError(err, table) {
     && new RegExp(`no such table:\\s*${table}`, 'i').test(err.message);
 }
 
+function allowMissingUsageTable(err, table, { strict, missingTables }) {
+  if (strict || !isMissingTableError(err, table)) throw err;
+  missingTables?.push(table);
+}
+
 /** List cascade IDs backed by a `.db` file in a conversations directory. */
 export function listDbCascades(conversationsDir, { strict = false } = {}) {
   try {
@@ -319,12 +324,12 @@ export function listDbCascades(conversationsDir, { strict = false } = {}) {
  * records. blob is fetched as hex text so it round-trips through both the
  * node:sqlite and sqlite3-CLI backends uniformly.
  */
-export function readDbUsageRecords(conversationsDir, cascadeId, { strict = false } = {}) {
+export function readDbUsageRecords(conversationsDir, cascadeId, options = {}) {
   let rows;
   try {
     rows = queryCascadeDb(conversationsDir, cascadeId, 'SELECT idx, hex(data) AS h FROM gen_metadata ORDER BY idx');
   } catch (err) {
-    if (strict || !isMissingTableError(err, 'gen_metadata')) throw err;
+    allowMissingUsageTable(err, 'gen_metadata', options);
     return [];
   }
   const records = [];
@@ -362,7 +367,7 @@ export function readDbUsageRecords(conversationsDir, cascadeId, { strict = false
  * 2 = model turn. Everything else (system, tool, unspecified) contributes a
  * timestamp and nothing else.
  */
-export function readDbStepRows(conversationsDir, cascadeId, { strict = false } = {}) {
+export function readDbStepRows(conversationsDir, cascadeId, options = {}) {
   let rows;
   try {
     rows = queryCascadeDb(
@@ -371,7 +376,7 @@ export function readDbStepRows(conversationsDir, cascadeId, { strict = false } =
       'SELECT idx, hex(metadata) AS h FROM steps WHERE metadata IS NOT NULL ORDER BY idx',
     );
   } catch (err) {
-    if (strict || !isMissingTableError(err, 'steps')) throw err;
+    allowMissingUsageTable(err, 'steps', options);
     return { usages: [], timestamps: new Map(), events: [] };
   }
   const usages = [];
@@ -514,7 +519,7 @@ function decodeWorkspaceBlob(blob) {
  * round-trips). Falls back to the three individual queries when `node:sqlite`
  * is unavailable.
  */
-export function readDbCascadeBundle(conversationsDir, cascadeId, { strict = false } = {}) {
+export function readDbCascadeBundle(conversationsDir, cascadeId, options = {}) {
   const dbPath = join(conversationsDir, `${cascadeId}.db`);
   let res;
   try {
@@ -526,7 +531,7 @@ export function readDbCascadeBundle(conversationsDir, cascadeId, { strict = fals
           const rows = db.prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx').all();
           stepRows = decodeStepRowsList(rows, 'metadata');
         } catch (err) {
-          if (strict || !isMissingTableError(err, 'steps')) throw err;
+          allowMissingUsageTable(err, 'steps', options);
           stepRows = { usages: [], timestamps: new Map(), events: [] };
         }
 
@@ -535,7 +540,7 @@ export function readDbCascadeBundle(conversationsDir, cascadeId, { strict = fals
           const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all();
           genRecords = decodeGenRows(rows, 'data');
         } catch (err) {
-          if (strict || !isMissingTableError(err, 'gen_metadata')) throw err;
+          allowMissingUsageTable(err, 'gen_metadata', options);
           genRecords = [];
         }
 
@@ -559,8 +564,8 @@ export function readDbCascadeBundle(conversationsDir, cascadeId, { strict = fals
 
   if (res.supported) return res.value;
 
-  const stepRows = readDbStepRows(conversationsDir, cascadeId, { strict });
-  const genRecords = readDbUsageRecords(conversationsDir, cascadeId, { strict });
+  const stepRows = readDbStepRows(conversationsDir, cascadeId, options);
+  const genRecords = readDbUsageRecords(conversationsDir, cascadeId, options);
   const workspaceUri = readDbWorkspaceUri(conversationsDir, cascadeId);
   return { stepRows, genRecords, workspaceUri };
 }

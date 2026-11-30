@@ -12,6 +12,7 @@ import {
   extraRootList,
   grokSessionsDir,
   normalizeExtraRoot,
+  t3AntigravityDbDirs,
 } from './extra-roots.js';
 import { findClineDataDirs } from './cline-roots.js';
 import { findCodeartsAgentDbs, resolveCodeartsAgentRoots } from './codearts-roots.js';
@@ -285,10 +286,11 @@ export function getZcodeDbPath(env = process.env, home = homedir()) {
 }
 
 export function findAntigravityDataDirs(extraRoots = [], home = homedir()) {
-  const { dirs } = additionalAntigravityDbDirs(extraRoots, home);
+  const { dirs } = additionalAntigravityDbDirs(extraRoots);
   return [...new Set([
     ...antigravityConversationDirs(home).map(dirname),
     ...dirs.map(dirname),
+    ...t3AntigravityDbDirs(home).map(dirname),
   ])].filter(existsSync);
 }
 

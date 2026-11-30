@@ -2,7 +2,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { additionalAntigravityDbDirs, antigravityConversationDirs } from '../extra-roots.js';
+import { additionalAntigravityDbDirs, antigravityConversationDirs, t3AntigravityDbDirs } from '../extra-roots.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
   hasTokenUsage,
@@ -496,14 +496,17 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
   const defaultDirs = fixtureDirs
     ? fixtureDirs.split(delimiter).filter(Boolean)
     : antigravityConversationDirs(home);
-  const additional = additionalAntigravityDbDirs(extraRoots, home);
+  const additional = additionalAntigravityDbDirs(extraRoots);
   if (additional.warnings.length) {
     return { buckets: [], sessions: [], skipped: true, warnings: additional.warnings };
   }
   // Keep the original paths first. An existing symlink wins a same-size
   // cascade tie, including its cache key and the session identity it uploaded.
   const strictDirs = new Set(additional.dirs);
-  const conversationDirs = [...new Set([...defaultDirs, ...strictDirs])];
+  const t3Warnings = [];
+  const t3Dirs = new Set(t3AntigravityDbDirs(home, t3Warnings));
+  const dedupDirs = new Set([...strictDirs, ...t3Dirs]);
+  const conversationDirs = [...new Set([...defaultDirs, ...dedupDirs])];
   const candidates = [];
   const scannedDirs = [];
   for (const dir of conversationDirs) {
@@ -515,18 +518,23 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
       scannedDirs.push(dir);
     } catch (err) {
       if (!strict && err.code === 'ENOENT') continue;
+      const warning = `antigravity: cannot read directory ${dir}: ${err.message}`;
+      if (!strict && t3Dirs.has(dir)) {
+        t3Warnings.push(warning);
+        continue;
+      }
       return {
         buckets: [], sessions: [], skipped: true,
-        warnings: [`antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}`],
+        warnings: [strict ? `antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}` : warning],
       };
     }
   }
-  const configuredCascadeIds = new Set(
-    candidates.filter(candidate => candidate.strict).map(candidate => candidate.cascadeId),
+  const dedupIds = new Set(
+    candidates.filter(candidate => dedupDirs.has(candidate.dir)).map(candidate => candidate.cascadeId),
   );
-  const selectedConfiguredCopies = new Map();
+  const selectedCopies = new Map();
   for (const candidate of candidates) {
-    if (!configuredCascadeIds.has(candidate.cascadeId)) continue;
+    if (!dedupIds.has(candidate.cascadeId)) continue;
     let size = 0;
     try {
       size = statSync(join(candidate.dir, `${candidate.cascadeId}.db`)).size;
@@ -534,8 +542,8 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
       // The DB may move between discovery and stat; the read below will fail
       // open in the existing offline reader.
     }
-    const previous = selectedConfiguredCopies.get(candidate.cascadeId);
-    if (!previous || size > previous.size) selectedConfiguredCopies.set(candidate.cascadeId, { ...candidate, size });
+    const previous = selectedCopies.get(candidate.cascadeId);
+    if (!previous || size > previous.size) selectedCopies.set(candidate.cascadeId, { ...candidate, size });
   }
 
   const cachedEntries = loadFileEntries(
@@ -547,7 +555,7 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
   const cacheOn = parserCacheEnabled();
 
   for (const { dir, cascadeId, strict } of candidates) {
-    const selected = selectedConfiguredCopies.get(cascadeId);
+    const selected = selectedCopies.get(cascadeId);
     if (selected && selected.dir !== dir) continue;
     const dbPath = join(dir, `${cascadeId}.db`);
     const sig = cacheOn ? sqliteStatToken(dbPath) : null;
@@ -557,6 +565,8 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
     if (cached && cached.sig === sig) {
       try {
         parsedCascade = JSON.parse(cached.payload);
+        // A schema accepted through discovery must pass strict reads if the user adds the path.
+        if (strict && parsedCascade.missingTables?.length !== 0) parsedCascade = null;
       } catch {
         parsedCascade = null;
       }
@@ -564,10 +574,10 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
 
     if (!parsedCascade) {
       try {
-        const options = { strict };
+        const missingTables = [];
         // Single SQLite open reading steps, gen_metadata, and workspace URI
         // directly as raw BLOBs (avoiding 3x open/close + hex encoding).
-        const { stepRows, genRecords, workspaceUri } = readDbCascadeBundle(dir, cascadeId, options);
+        const { stepRows, genRecords, workspaceUri } = readDbCascadeBundle(dir, cascadeId, { strict, missingTables });
         const project = projectFromUri(workspaceUri) || 'unknown';
         const records = mergeCascadeUsage(genRecords, stepRows);
 
@@ -595,13 +605,15 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
           hasRecords: records.length > 0,
           records: compactRecords,
           events: compactEvents,
+          missingTables,
         };
         if (sig) {
           cacheUpdates.push({ key: dbPath, sig, payload: parsedCascade });
         }
       } catch (err) {
         if (!strict) {
-          warnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
+          const fileWarnings = t3Dirs.has(dir) ? t3Warnings : warnings;
+          fileWarnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
           continue;
         }
         return {
@@ -612,6 +624,9 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
     }
 
     const { project, hasRecords, records: compactRecords, events: compactEvents } = parsedCascade;
+    if (t3Dirs.has(dir) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length) {
+      t3Warnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
+    }
     if (hasRecords) {
       dbHandled.add(cascadeId);
       for (const rec of compactRecords) {
@@ -758,6 +773,7 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
-    ...(warnings.length > 0 ? { skipped: true, warnings } : {}),
+    ...(warnings.length > 0 ? { skipped: true } : {}),
+    ...(warnings.length || t3Warnings.length ? { warnings: [...warnings, ...t3Warnings] } : {}),
   };
 }
