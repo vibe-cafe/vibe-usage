@@ -442,7 +442,9 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `g
   participate in session ID deduplication. The larger copy wins, with official
   paths first on a tie, including existing symlinks. T3 accepts the same partial
   schemas as the official stores. A read error warns and skips the affected T3
-  file or directory. Explicitly configured directories keep strict reads.
+  file or directory without `skipped: true` (zero-byte shells stay silent), so
+  that session may be uploaded again later; the server keeps the larger value.
+  Explicitly configured directories keep strict reads.
   Quota activity fingerprints and legacy `.pb` discovery use the official paths only.
 - **Fixture isolation:** overrides should isolate normal machine discovery.
   Grok ignores configured roots when `VIBE_USAGE_GROK_SESSIONS` is set. Pi

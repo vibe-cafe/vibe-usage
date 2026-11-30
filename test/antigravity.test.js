@@ -681,10 +681,9 @@ test('a bad auto-discovered T3 cascade leaves official and readable T3 usage ava
   const result = await parse({ home });
   assert.ok(!result.skipped);
   assert.deepEqual(result.buckets.map(b => b.inputTokens), [125]);
-  assert.equal(result.warnings.length, 2);
-  for (const path of [empty, corrupt]) {
-    assert.ok(result.warnings.some(w => w.includes(path)));
-  }
+  // The corrupt file is reported; a zero-byte shell stays silent, as in the official stores.
+  assert.equal(result.warnings.length, 1);
+  assert.ok(result.warnings[0].includes(corrupt));
   assert.doesNotMatch(result.warnings.join('\n'), /额外根目录/);
   assert.deepEqual(await parse({ home }), result);
   fs.unlinkSync(empty);

@@ -624,7 +624,9 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
     }
 
     const { project, hasRecords, records: compactRecords, events: compactEvents } = parsedCascade;
-    if (t3Dirs.has(dir) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length) {
+    // A zero-byte file is an empty shell (creation interrupted); official stores skip it silently too.
+    if (t3Dirs.has(dir) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length
+      && statSync(dbPath, { throwIfNoEntry: false })?.size) {
       t3Warnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
     }
     if (hasRecords) {
