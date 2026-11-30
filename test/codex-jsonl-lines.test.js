@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import zlib from 'node:zlib';
@@ -10,13 +12,6 @@ import { parse } from '../src/parsers/codex.js';
 // U+2028 and U+2029 raw inside JSON strings, and Node 24's readline ends a
 // line at each of them (Node 20/22 do not), which cut such a record in two
 // unparseable halves and dropped it. Every fixture here is synthetic.
-
-const previousCindyDirs = process.env.VIBE_USAGE_CINDY_DIRS;
-process.env.VIBE_USAGE_CINDY_DIRS = join(tmpdir(), 'vibe-usage-cindy-disabled');
-test.after(() => {
-  if (previousCindyDirs === undefined) delete process.env.VIBE_USAGE_CINDY_DIRS;
-  else process.env.VIBE_USAGE_CINDY_DIRS = previousCindyDirs;
-});
 
 const HAS_ZSTD = typeof zlib.zstdCompressSync === 'function';
 const needsZstd = HAS_ZSTD ? {} : { skip: 'node:zlib has no zstd before Node 22.15' };
@@ -90,10 +85,12 @@ async function withCodexHome(fn) {
   const saved = {
     CODEX_HOME: process.env.CODEX_HOME,
     VIBE_USAGE_CACHE_DIR: process.env.VIBE_USAGE_CACHE_DIR,
+    VIBE_USAGE_CINDY_DIRS: process.env.VIBE_USAGE_CINDY_DIRS,
     VIBE_USAGE_CODEX_WORK_BUDGET_MS: process.env.VIBE_USAGE_CODEX_WORK_BUDGET_MS,
   };
   process.env.CODEX_HOME = root;
   process.env.VIBE_USAGE_CACHE_DIR = join(root, 'cache');
+  process.env.VIBE_USAGE_CINDY_DIRS = join(root, 'no-cindy');
   process.env.VIBE_USAGE_CODEX_WORK_BUDGET_MS = '600000';
   try {
     return await fn(root);
@@ -169,5 +166,73 @@ test('a record cut at a chunk boundary still parses (multi-byte text included)',
   const result = await parseRollouts({ 'rollout-a.jsonl': jsonl(records) });
   assert.equal(result.buckets.reduce((sum, bucket) => sum + bucket.inputTokens, 0), 300);
   assert.equal(result.sessions.length, 1);
+  assert.equal(result.sessions[0].messageCount, records.length);
   assert.deepEqual(result.warnings || [], []);
 });
+
+for (const compressed of [false, true]) {
+  const name = compressed ? 'compressed' : 'plain';
+  const file = compressed ? 'rollout-a.jsonl.zst' : 'rollout-a.jsonl';
+  const options = compressed ? needsZstd : {};
+  const encode = text => compressed ? zlib.zstdCompressSync(Buffer.from(text)) : Buffer.from(text);
+
+  test(`CRLF removes exactly one carriage return per line in a ${name} rollout`, options, async t => {
+    const records = [sessionMeta(T0, 'crlf'), tokenCount(T0, usage(100, 0, 10, 0), 110)];
+    const [meta, usageLine] = records.map(record => JSON.stringify({ ...record, crlfFixture: true }));
+    const seen = new Set();
+    const parseJson = JSON.parse;
+    // JSON.parse accepts trailing CR as whitespace, so observe the exact lines.
+    t.mock.method(JSON, 'parse', (line, reviver) => {
+      const record = parseJson(line, reviver);
+      if (record?.crlfFixture) seen.add(line);
+      return record;
+    });
+
+    await parseRollouts({ [file]: encode(`${meta}\r\n${usageLine}\r\r\n`) });
+    assert.deepEqual(seen, new Set([meta, `${usageLine}\r`]));
+  });
+
+  test(`the final record counts without a trailing newline in a ${name} rollout`, options, async () => {
+    const records = [sessionMeta(T0, 'no-newline'), tokenCount(T0, usage(100, 0, 10, 0), 110)];
+    const result = await parseRollouts({ [file]: encode(jsonl(records).slice(0, -1)) });
+    assert.equal(result.buckets.length, 1);
+    assert.equal(result.buckets[0].totalTokens, 110);
+  });
+
+  test(`header discovery closes the ${name} rollout stream before EOF`, options, async t => {
+    // Keep the tail larger than the read and decoder buffers even after compression.
+    const tail = randomBytes(2 * 1024 * 1024).toString('base64');
+    const content = encode(jsonl([sessionMeta(T0, 'early-stop'), agentMessage(T0, tail)]));
+    await withCodexHome(async root => {
+      writeRollouts(root, { [file]: content });
+      const path = join(root, DAY_DIR, file);
+      const createReadStream = fs.createReadStream;
+      let headerStream;
+      let headerClosed;
+      const spy = t.mock.method(fs, 'createReadStream', (filePath, streamOptions) => {
+        const stream = createReadStream(filePath, streamOptions);
+        // The first stream is the header pass. Usage opens a separate stream.
+        if (filePath === path && !headerStream) {
+          headerStream = stream;
+          headerClosed = new Promise(resolve => stream.once('close', resolve));
+        }
+        return stream;
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await parse();
+        assert.equal(result.sessions[0].project, 'proj');
+        assert.ok(headerStream);
+        assert.ok(headerStream.bytesRead > 0 && headerStream.bytesRead < content.length);
+        assert.equal(headerStream.destroyed, true);
+        await headerClosed;
+        assert.equal(headerStream.fd, null);
+      } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+        headerStream?.destroy();
+        await headerClosed;
+      }
+    });
+  });
+}
