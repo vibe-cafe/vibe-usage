@@ -446,6 +446,11 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `g
   that session may be uploaded again later; the server keeps the larger value.
   Explicitly configured directories keep strict reads.
   Quota activity fingerprints and legacy `.pb` discovery use the official paths only.
+  Release check (2026-11-30, `0c73082` → `b818f44`): both parsers read the same 96 idle
+  Antigravity CLI files from memory and returned byte-identical results: 71 buckets,
+  27,725,394 tokens and 92 sessions. With projects hidden, all 67 upload bucket keys
+  and all 92 session keys were unique and matched their hashes in the copied upload
+  state. The machine had no `~/.t3` or configured Antigravity root.
 - **Fixture isolation:** overrides should isolate normal machine discovery.
   Grok ignores configured roots when `VIBE_USAGE_GROK_SESSIONS` is set. Pi
   currently still validates and appends explicit `extraRoots` when
@@ -749,6 +754,27 @@ Byte lines on the maintainer's machine (copy of the maintainer's cache taken 202
 | Node 24's completed cache, every stat's device number shifted (simulated reboot) | 24.22.3 | 0.4 s complete, 1, 0.4 s |
 
 No first run was `skipped`, and no cached run reached 61 s. Each completed output matched the uncached read apart from 1–2 bucket and session keys that changed on disk as Codex continued writing sessions during the runs.
+
+**Byte lines, before release (2026-11-30, 0.15.14 `b818f44`).** The maintainer's cache had `v8` and no `v9`. All configured homes and `~/.codex` alone were the same input (zero Codex extra roots). Both runtimes read the same 5,008 rollout paths to their captured byte lengths, with independent cache copies, non-TTY, default 45 s budget, a Magpie context with an isolated empty ledger, and the previously recorded Ultrafast cut `2026-11-18T10:00:00.000Z`. Node 24.22.3 (Mac app) and 22.19.0 (local) ran side by side. Each entry below gives one run's completed rollouts out of 5,008 and elapsed seconds (`count@s`). The complete column is the final run's seconds.
+
+| Start | Node | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
+|---|---|---|---|---|---:|---:|
+| Current | 24 | 721@35.3, 721@32, 721@30.6 | 723@32.7, 744@34.4 | 2709@30.6, 2979@30.5, 4417@30.1 | 25.1 | 1147 |
+| Current | 22 | 721@36.4, 721@31.1, 721@30.1 | 723@37.1, 741@37.7 | 2648@30.1, 2996@30.1, 4530@30.1 | 23 | 1302 |
+| Without `v7` | 24 | 721@35.2, 721@32.4, 721@30.1 | 723@45.1, 741@38.9 | 2594@30.1, 2941@30.1, 3081@30.1, 4854@30.1 | 10.8 | 1123 |
+| Without `v7` | 22 | 721@36.4, 721@31.6, 721@30.3 | 723@51.3, 725@30.2, 748@30.4 | 2700@30.3, 2998@30.1, 4509@30.1 | 16.5 | 1274 |
+| Empty | 24 | 721@35.4, 721@30.1, 721@30.1 | 723@31.5, 741@30.8 | 2661@30.1, 2961@31.3, 4099@30.1, 5007@40 | 0.9 | 1122 |
+| Empty | 22 | 721@36.5, 721@30.2, 721@30.1 | 723@34.3, 741@38.6 | 2633@30.3, 2979@30.5, 4309@31.5, 5007@36.3 | 1.6 | 1295 |
+| Completed 0.15.13 cache, simulated reboot | 24 | 721@34.9, 721@30.6, 721@30.1 | 723@34.6, 741@32.1 | 2655@30.1, 2961@31.8, 4115@30.2 | 26.1 | 1098 |
+| Same | 22 | 721@36.1, 721@30.1, 721@30.1 | 723@37.9, 741@39.8 | 2631@30.2, 2979@30.8, 4448@30.1 | 17.8 | 1007 |
+| Completed 0.15.14 cache, simulated reboot | 24 / 22 | — | — | — | 0.2 / 0.2 | 211 / 170 |
+| Uncached reference | 24 / 22 | — | — | — | 383.9 / 402.0 | 1266 / 1329 |
+
+Every completed 0.15.14 series matched both uncached reads byte for byte, including row order: 5,959 parser buckets and 4,978 sessions, with zero Magpie attribution candidates. Both empty-cache first runs already matched the reference keys and hashes for all 13 of the day's upload buckets and all 16 sessions active that day.
+
+Across 78 budgeted runs, zero returned `skipped` and the longest took 51.3 s. Against the 16:05 +08:00 copy of `state.json` (3,960 Codex buckets, 4,977 sessions, projects hidden), the first update run on either runtime would send 4 buckets and 2 sessions. The completed read against that same copy would send 2 new buckets, 1 new session and 18 changed sessions. Restoring one growing rollout to its previous cached length and excluding one created after the state write removed all three new keys. On the same input, 0.15.13 and 0.15.14 returned identical token buckets. Only 17 existing sessions changed between versions: message count in all 17, active seconds and activity cells in 14.
+
+For the reboot comparison, 0.15.13 (`0c73082`) first completed from the copied cache in 0.4 / 0.5 s. Upgrading and rebooting together gave uploadable data in run 1 and a complete index in run 9 on both runtimes. This misses the general first-run completion condition for a predecessor's cache. Once algorithm 9 had completed, both reboot runs finished in run 1, as in the pre-merge check.
 
 ## Development & Testing
 
