@@ -92,6 +92,69 @@ export function antigravityConversationDirs(value) {
   ];
 }
 
+// Configured roots propagate read errors. Discovery warns and keeps scanning siblings.
+function antigravityEntries(dir, warnings) {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    if (!warnings) throw err;
+    warnings.push(`antigravity: cannot read directory ${dir}: ${err.message}`);
+    return null;
+  }
+}
+
+function hasCascadeDb(dir, warnings) {
+  return antigravityEntries(dir, warnings)?.some(entry =>
+    (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith('.db'));
+}
+
+// --app-data-dir is a name chosen by the launcher. Only check immediate
+// children of its --gemini-dir for the conversations/*.db layout.
+function acpConversationDirs(geminiDir, warnings) {
+  return (antigravityEntries(geminiDir, warnings) || [])
+    .filter(entry => entry.isDirectory())
+    .map(entry => join(geminiDir, entry.name, 'conversations'))
+    .filter(dir => hasCascadeDb(dir, warnings));
+}
+
+function configuredAntigravityDirs(root) {
+  const legacy = antigravityConversationDirs(root).filter(dir => antigravityEntries(dir));
+  if (legacy.length) return legacy;
+  if (basename(root) === 'conversations') return hasCascadeDb(root) ? [root] : [];
+  const direct = join(root, 'conversations');
+  if (hasCascadeDb(direct)) return [direct];
+  return acpConversationDirs(root);
+}
+
+// Only the offline usage reader consumes these directories. The default .pb
+// reader and quota activity fingerprint retain the three official stores.
+export function additionalAntigravityDbDirs(extraRoots) {
+  const dirs = new Set();
+  const warnings = [];
+  try {
+    for (const root of extraRoots) {
+      const path = normalizeExtraRoot(root);
+      const configured = configuredAntigravityDirs(path);
+      if (!configured.length) {
+        warnings.push(`antigravity: 额外根目录不可用，已跳过本次 Antigravity 同步: ${path}`);
+      }
+      for (const dir of configured) dirs.add(dir);
+    }
+  } catch (err) {
+    warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${err.path}`);
+  }
+  return { dirs: [...dirs], warnings };
+}
+
+export function t3AntigravityDbDirs(home, warnings = []) {
+  if (process.env.VIBE_USAGE_ANTIGRAVITY_DIRS?.trim()) return [];
+  const provider = join(home, '.t3', 'userdata', 'providers', 'antigravity');
+  return (antigravityEntries(provider, warnings) || [])
+    .filter(profile => profile.isDirectory())
+    .flatMap(profile => acpConversationDirs(join(provider, profile.name), warnings));
+}
+
 // Pi's own discoverable settings (PI_CODING_AGENT_SESSION_DIR, `sessionDir` in
 // settings.json) name a sessions directory directly, and a harness that calls
 // `pi --session <file>` writes bare session trees with no agent home above
@@ -333,14 +396,16 @@ export function validateExtraRoot(source, value) {
         : '需要包含可读的 state.db 或 profiles/*/state.db',
     };
   }
-  const dirs = source === 'grok'
-    ? [grokSessionsDir(path)]
-    : antigravityConversationDirs(path);
+  if (source === 'antigravity') {
+    const { dirs } = additionalAntigravityDbDirs([path]);
+    return {
+      ok: dirs.length > 0, path,
+      reason: '请选择包含 .gemini/antigravity*/conversations/ 的 Home，或选择 T3 的 --gemini-dir（配置哈希目录）、--app-data-dir 或其中存有 .db 的 conversations 目录',
+    };
+  }
   return {
-    ok: dirs.some(isReadableDirectory),
+    ok: isReadableDirectory(grokSessionsDir(path)),
     path,
-    reason: source === 'grok'
-      ? '需要包含 sessions/'
-      : '需要包含 .gemini/antigravity*/conversations/',
+    reason: '需要包含 sessions/',
   };
 }

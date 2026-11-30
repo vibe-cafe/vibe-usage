@@ -2,7 +2,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { antigravityConversationDirs, normalizeExtraRoot } from '../extra-roots.js';
+import { additionalAntigravityDbDirs, antigravityConversationDirs, t3AntigravityDbDirs } from '../extra-roots.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
   hasTokenUsage,
@@ -34,8 +34,6 @@ const ANTIGRAVITY_CACHE_ALGO = 1;
  */
 
 const SOURCE = 'antigravity';
-// App, CLI, and the standalone IDE each have their own conversation store.
-const CONVERSATIONS_DIRS = antigravityConversationDirs(homedir());
 
 // User sources → role 'user'; Model source → role 'assistant'; System sources → skip
 const USER_SOURCES = new Set([
@@ -341,6 +339,10 @@ function listPbCascades(conversationsDir) {
 // Antigravity adapter's id table, which decodes the same wire format; an id
 // outside this table falls through to the cascade's last named model rather
 // than inventing a placeholder nobody can price.
+// T3's ACP logs identify M535 as Gemini 4 Neon (XHigh) and M537 as
+// Orchestrator (Neon) (pingdotgg/t3code#41197; wire IDs 1535 and 1537).
+// Adding them here would re-key past id-only usage: ingest retains the old
+// bucket under 'unknown' or the previous model. See vibe-cafe/vibe-usage#225.
 const MODEL_ID_NAMES = {
   246: 'gemini-2.5-pro',
   312: 'gemini-2.5-flash',
@@ -482,49 +484,29 @@ function mergeCascadeUsage(genRecords, stepRows) {
   });
 }
 
-export async function parse({ extraRoots = [] } = {}) {
+export async function parse({ extraRoots = [], home = homedir() } = {}) {
   const entries = [];
   const sessionEvents = [];
   const warnings = [];
   const seenResponseIds = new Set();
-
-  const extraDirs = [];
-  for (const root of extraRoots) {
-    const dirs = antigravityConversationDirs(root);
-    let found = false;
-    for (const dir of dirs) {
-      try {
-        readdirSync(dir);
-        extraDirs.push(dir);
-        found = true;
-      } catch (err) {
-        if (err?.code === 'ENOENT') continue;
-        return {
-          buckets: [],
-          sessions: [],
-          skipped: true,
-          warnings: [`antigravity: 额外根目录读取失败，已保留上次同步数据: ${normalizeExtraRoot(root)}`],
-        };
-      }
-    }
-    if (!found) {
-      return {
-        buckets: [],
-        sessions: [],
-        skipped: true,
-        warnings: [`antigravity: 额外根目录不可用，已跳过本次 Antigravity 同步: ${normalizeExtraRoot(root)}`],
-      };
-    }
-  }
 
   // ── Path 1: offline .db parsing (App 2.0 + agy CLI, no process needed) ──
   const dbHandled = new Set();
   const fixtureDirs = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS?.trim();
   const defaultDirs = fixtureDirs
     ? fixtureDirs.split(delimiter).filter(Boolean)
-    : CONVERSATIONS_DIRS;
-  const strictDirs = new Set(extraDirs);
-  const conversationDirs = [...new Set([...defaultDirs, ...extraDirs])];
+    : antigravityConversationDirs(home);
+  const additional = additionalAntigravityDbDirs(extraRoots);
+  if (additional.warnings.length) {
+    return { buckets: [], sessions: [], skipped: true, warnings: additional.warnings };
+  }
+  // Keep the original paths first. An existing symlink wins a same-size
+  // cascade tie, including its cache key and the session identity it uploaded.
+  const strictDirs = new Set(additional.dirs);
+  const t3Warnings = [];
+  const t3Dirs = new Set(t3AntigravityDbDirs(home, t3Warnings));
+  const dedupDirs = new Set([...strictDirs, ...t3Dirs]);
+  const conversationDirs = [...new Set([...defaultDirs, ...dedupDirs])];
   const candidates = [];
   const scannedDirs = [];
   for (const dir of conversationDirs) {
@@ -536,18 +518,23 @@ export async function parse({ extraRoots = [] } = {}) {
       scannedDirs.push(dir);
     } catch (err) {
       if (!strict && err.code === 'ENOENT') continue;
+      const warning = `antigravity: cannot read directory ${dir}: ${err.message}`;
+      if (!strict && t3Dirs.has(dir)) {
+        t3Warnings.push(warning);
+        continue;
+      }
       return {
         buckets: [], sessions: [], skipped: true,
-        warnings: [`antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}`],
+        warnings: [strict ? `antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}` : warning],
       };
     }
   }
-  const configuredCascadeIds = new Set(
-    candidates.filter(candidate => candidate.strict).map(candidate => candidate.cascadeId),
+  const dedupIds = new Set(
+    candidates.filter(candidate => dedupDirs.has(candidate.dir)).map(candidate => candidate.cascadeId),
   );
-  const selectedConfiguredCopies = new Map();
+  const selectedCopies = new Map();
   for (const candidate of candidates) {
-    if (!configuredCascadeIds.has(candidate.cascadeId)) continue;
+    if (!dedupIds.has(candidate.cascadeId)) continue;
     let size = 0;
     try {
       size = statSync(join(candidate.dir, `${candidate.cascadeId}.db`)).size;
@@ -555,8 +542,8 @@ export async function parse({ extraRoots = [] } = {}) {
       // The DB may move between discovery and stat; the read below will fail
       // open in the existing offline reader.
     }
-    const previous = selectedConfiguredCopies.get(candidate.cascadeId);
-    if (!previous || size > previous.size) selectedConfiguredCopies.set(candidate.cascadeId, { ...candidate, size });
+    const previous = selectedCopies.get(candidate.cascadeId);
+    if (!previous || size > previous.size) selectedCopies.set(candidate.cascadeId, { ...candidate, size });
   }
 
   const cachedEntries = loadFileEntries(
@@ -568,7 +555,7 @@ export async function parse({ extraRoots = [] } = {}) {
   const cacheOn = parserCacheEnabled();
 
   for (const { dir, cascadeId, strict } of candidates) {
-    const selected = selectedConfiguredCopies.get(cascadeId);
+    const selected = selectedCopies.get(cascadeId);
     if (selected && selected.dir !== dir) continue;
     const dbPath = join(dir, `${cascadeId}.db`);
     const sig = cacheOn ? sqliteStatToken(dbPath) : null;
@@ -578,6 +565,8 @@ export async function parse({ extraRoots = [] } = {}) {
     if (cached && cached.sig === sig) {
       try {
         parsedCascade = JSON.parse(cached.payload);
+        // A schema accepted through discovery must pass strict reads if the user adds the path.
+        if (strict && parsedCascade.missingTables?.length !== 0) parsedCascade = null;
       } catch {
         parsedCascade = null;
       }
@@ -585,10 +574,10 @@ export async function parse({ extraRoots = [] } = {}) {
 
     if (!parsedCascade) {
       try {
-        const options = { strict };
+        const missingTables = [];
         // Single SQLite open reading steps, gen_metadata, and workspace URI
         // directly as raw BLOBs (avoiding 3x open/close + hex encoding).
-        const { stepRows, genRecords, workspaceUri } = readDbCascadeBundle(dir, cascadeId, options);
+        const { stepRows, genRecords, workspaceUri } = readDbCascadeBundle(dir, cascadeId, { strict, missingTables });
         const project = projectFromUri(workspaceUri) || 'unknown';
         const records = mergeCascadeUsage(genRecords, stepRows);
 
@@ -616,13 +605,15 @@ export async function parse({ extraRoots = [] } = {}) {
           hasRecords: records.length > 0,
           records: compactRecords,
           events: compactEvents,
+          missingTables,
         };
         if (sig) {
           cacheUpdates.push({ key: dbPath, sig, payload: parsedCascade });
         }
       } catch (err) {
         if (!strict) {
-          warnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
+          const fileWarnings = t3Dirs.has(dir) ? t3Warnings : warnings;
+          fileWarnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
           continue;
         }
         return {
@@ -633,6 +624,11 @@ export async function parse({ extraRoots = [] } = {}) {
     }
 
     const { project, hasRecords, records: compactRecords, events: compactEvents } = parsedCascade;
+    // A zero-byte file is an empty shell (creation interrupted); official stores skip it silently too.
+    if (t3Dirs.has(dir) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length
+      && statSync(dbPath, { throwIfNoEntry: false })?.size) {
+      t3Warnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
+    }
     if (hasRecords) {
       dbHandled.add(cascadeId);
       for (const rec of compactRecords) {
@@ -779,6 +775,7 @@ export async function parse({ extraRoots = [] } = {}) {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
-    ...(warnings.length > 0 ? { skipped: true, warnings } : {}),
+    ...(warnings.length > 0 ? { skipped: true } : {}),
+    ...(warnings.length || t3Warnings.length ? { warnings: [...warnings, ...t3Warnings] } : {}),
   };
 }

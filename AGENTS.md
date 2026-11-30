@@ -437,6 +437,15 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `g
 - **Read failures:** a configured root that is missing, unreadable, or no longer
   resolves must produce `skipped: true` with a warning, never an empty success.
   This prevents `sync.js` from pruning that source's prior incremental state.
+- **Antigravity:** T3 Code’s `~/.t3/userdata/providers/antigravity/<profile>/<app-data>/conversations/`
+  is a default scan location for offline `.db` usage. T3 and configured stores
+  participate in session ID deduplication. The larger copy wins, with official
+  paths first on a tie, including existing symlinks. T3 accepts the same partial
+  schemas as the official stores. A read error warns and skips the affected T3
+  file or directory without `skipped: true` (zero-byte shells stay silent), so
+  that session may be uploaded again later; the server keeps the larger value.
+  Explicitly configured directories keep strict reads.
+  Quota activity fingerprints and legacy `.pb` discovery use the official paths only.
 - **Fixture isolation:** overrides should isolate normal machine discovery.
   Grok ignores configured roots when `VIBE_USAGE_GROK_SESSIONS` is set. Pi
   currently still validates and appends explicit `extraRoots` when
