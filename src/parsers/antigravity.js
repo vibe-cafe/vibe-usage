@@ -2,7 +2,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { antigravityConversationDirs, normalizeExtraRoot } from '../extra-roots.js';
+import { additionalAntigravityDbDirs, antigravityConversationDirs } from '../extra-roots.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
   hasTokenUsage,
@@ -34,8 +34,6 @@ const ANTIGRAVITY_CACHE_ALGO = 1;
  */
 
 const SOURCE = 'antigravity';
-// App, CLI, and the standalone IDE each have their own conversation store.
-const CONVERSATIONS_DIRS = antigravityConversationDirs(homedir());
 
 // User sources → role 'user'; Model source → role 'assistant'; System sources → skip
 const USER_SOURCES = new Set([
@@ -341,6 +339,10 @@ function listPbCascades(conversationsDir) {
 // Antigravity adapter's id table, which decodes the same wire format; an id
 // outside this table falls through to the cascade's last named model rather
 // than inventing a placeholder nobody can price.
+// T3's ACP logs identify M535 as Gemini 4 Neon (XHigh) and M537 as
+// Orchestrator (Neon) (pingdotgg/t3code#41197; wire IDs 1535 and 1537).
+// Adding them here would re-key past id-only usage: ingest retains the old
+// bucket under 'unknown' or the previous model. See vibe-cafe/vibe-usage#225.
 const MODEL_ID_NAMES = {
   246: 'gemini-2.5-pro',
   312: 'gemini-2.5-flash',
@@ -482,49 +484,26 @@ function mergeCascadeUsage(genRecords, stepRows) {
   });
 }
 
-export async function parse({ extraRoots = [] } = {}) {
+export async function parse({ extraRoots = [], home = homedir() } = {}) {
   const entries = [];
   const sessionEvents = [];
   const warnings = [];
   const seenResponseIds = new Set();
-
-  const extraDirs = [];
-  for (const root of extraRoots) {
-    const dirs = antigravityConversationDirs(root);
-    let found = false;
-    for (const dir of dirs) {
-      try {
-        readdirSync(dir);
-        extraDirs.push(dir);
-        found = true;
-      } catch (err) {
-        if (err?.code === 'ENOENT') continue;
-        return {
-          buckets: [],
-          sessions: [],
-          skipped: true,
-          warnings: [`antigravity: 额外根目录读取失败，已保留上次同步数据: ${normalizeExtraRoot(root)}`],
-        };
-      }
-    }
-    if (!found) {
-      return {
-        buckets: [],
-        sessions: [],
-        skipped: true,
-        warnings: [`antigravity: 额外根目录不可用，已跳过本次 Antigravity 同步: ${normalizeExtraRoot(root)}`],
-      };
-    }
-  }
 
   // ── Path 1: offline .db parsing (App 2.0 + agy CLI, no process needed) ──
   const dbHandled = new Set();
   const fixtureDirs = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS?.trim();
   const defaultDirs = fixtureDirs
     ? fixtureDirs.split(delimiter).filter(Boolean)
-    : CONVERSATIONS_DIRS;
-  const strictDirs = new Set(extraDirs);
-  const conversationDirs = [...new Set([...defaultDirs, ...extraDirs])];
+    : antigravityConversationDirs(home);
+  const additional = additionalAntigravityDbDirs(extraRoots, home);
+  if (additional.warnings.length) {
+    return { buckets: [], sessions: [], skipped: true, warnings: additional.warnings };
+  }
+  // Keep the original paths first. An existing symlink wins a same-size
+  // cascade tie, including its cache key and the session identity it uploaded.
+  const strictDirs = new Set(additional.dirs);
+  const conversationDirs = [...new Set([...defaultDirs, ...strictDirs])];
   const candidates = [];
   const scannedDirs = [];
   for (const dir of conversationDirs) {

@@ -6,6 +6,7 @@ import { findClaudeCodeDataDirs } from './claude-roots.js';
 import { findCindyDataDirs, getCindyDataRoots } from './cindy-roots.js';
 import { codexSessionDirs, resolveCodexHomes } from './codex-roots.js';
 import {
+  additionalAntigravityDbDirs,
   antigravityConversationDirs,
   discoverCodexHomes,
   extraRootList,
@@ -283,10 +284,11 @@ export function getZcodeDbPath(env = process.env, home = homedir()) {
   return join(home, '.zcode', 'cli', 'db', 'db.sqlite');
 }
 
-export function findAntigravityDataDirs(extraRoots = []) {
+export function findAntigravityDataDirs(extraRoots = [], home = homedir()) {
+  const { dirs } = additionalAntigravityDbDirs(extraRoots, home);
   return [...new Set([
-    ...antigravityConversationDirs(homedir()).map(dirname),
-    ...extraRoots.flatMap(root => antigravityConversationDirs(root).map(dirname)),
+    ...antigravityConversationDirs(home).map(dirname),
+    ...dirs.map(dirname),
   ])].filter(existsSync);
 }
 

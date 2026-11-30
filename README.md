@@ -403,8 +403,13 @@ npx @vibe-cafe/vibe-usage config add-root grok /path/to/grok-home
 # This is in addition to ~/.hermes and $HERMES_HOME, not a replacement.
 npx @vibe-cafe/vibe-usage config add-root hermes /path/to/hermes-home
 
-# Antigravity expects an alternate HOME containing .gemini/antigravity*/conversations/.
+# Antigravity accepts an alternate HOME containing .gemini/antigravity*/conversations/.
 npx @vibe-cafe/vibe-usage config add-root antigravity /path/to/alternate-home
+
+# T3 Code stores under ~/.t3/userdata/providers/antigravity/<profile>/<app-data>/conversations/
+# are discovered automatically. For a relocated store, select the --gemini-dir profile,
+# the --app-data-dir folder, or its conversations folder containing the .db files.
+npx @vibe-cafe/vibe-usage config add-root antigravity /path/to/profile/antigravity-acp
 
 # Pi accepts a directory that holds session .jsonl files directly, or a Pi
 # agent directory containing sessions/. Use this when a harness starts Pi with

@@ -18,6 +18,7 @@ import {
 import { parse, parseWinProcessList } from '../src/parsers/antigravity.js';
 import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
+import { antigravityActivity } from '../src/quotas/providers/antigravity-state.js';
 
 const parserCacheDir = mkdtempSync(join(tmpdir(), 'vibe-parser-cache-test-'));
 const previousParserCacheDir = process.env.VIBE_USAGE_CACHE_DIR;
@@ -550,6 +551,106 @@ test('Antigravity detection and extra roots recognize a standalone IDE store', (
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('config add-root accepts all three T3 directory levels and rejects the provider container', t => {
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-config-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const provider = join(home, '.t3', 'userdata', 'providers', 'antigravity');
+  const profile = join(provider, 'a1b2');
+  const app = join(profile, 'custom-acp');
+  const conversations = join(app, 'conversations');
+  mkdirSync(conversations, { recursive: true });
+  // Config validation only needs the directory layout and a cascade filename.
+  writeFileSync(join(conversations, 'session.db'), '');
+  const config = (...args) => childProcess.spawnSync(process.execPath,
+    ['bin/vibe-usage.js', 'config', ...args], {
+      encoding: 'utf8', env: { HOME: home, USERPROFILE: home, VIBE_USAGE_CONFIG_DIR: home },
+    });
+  for (const path of [profile, app, conversations]) {
+    const result = config('add-root', 'antigravity', path);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(JSON.parse(config('roots').stdout).antigravity, [profile, app, conversations]);
+  const invalid = config('add-root', 'antigravity', provider);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /--gemini-dir/);
+  assert.match(invalid.stderr, /--app-data-dir/);
+  assert.match(invalid.stderr, /conversations/);
+  assert.equal(validateExtraRoot('antigravity', home).ok, false);
+  fs.unlinkSync(join(conversations, 'session.db'));
+  assert.equal(validateExtraRoot('antigravity', conversations).ok, false);
+});
+
+test('T3 discovers only offline cascades and preserves history from the symlink workaround', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-t3-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const legacy = antigravityConversationDirs(home)[0];
+  const provider = join(home, '.t3', 'userdata', 'providers', 'antigravity');
+  const profile = join(provider, 'a1b2');
+  const app = join(profile, 'antigravity-acp');
+  const conversations = join(app, 'conversations');
+  mkdirSync(conversations, { recursive: true });
+  mkdirSync(dirname(legacy), { recursive: true });
+  fs.symlinkSync(conversations, legacy, 'junction');
+  function cascade(dir, id, displayName, input) {
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, id + '.db'));
+    try {
+      db.exec('CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB)');
+      // No response ID: reading the same file twice would double its tokens.
+      db.prepare('INSERT INTO gen_metadata VALUES (1, ?)').run(buildBlob({
+        input, totalOutput: 10, seconds: 1783484000, displayName,
+      }));
+      const step = db.prepare('INSERT INTO steps VALUES (?, ?)');
+      step.run(1, buildStep({ source: 4, seconds: 1783484000 }));
+      step.run(2, buildStep({ source: 2, seconds: 1783484002 }));
+    } finally { db.close(); }
+  }
+  const hydrogen = 'Gemini 4 Hydrogen (Orchestrator)';
+  cascade(conversations, 'shared', hydrogen, 123);
+  // The fixture override reproduces the old release's discovery and cache key.
+  const previous = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+    else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previous;
+  });
+  process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = legacy;
+  const baseline = await parse({ home });
+  assert.equal(baseline.sessions.length, 1);
+  assert.equal(baseline.buckets[0].inputTokens, 123);
+  const extraRoots = [profile, app, conversations];
+  process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = join(home, 'empty-default');
+  for (const root of extraRoots) {
+    assert.deepEqual(await parse({ home, extraRoots: [root] }), baseline);
+  }
+  assert.deepEqual((await parse({ home })).buckets, []);
+  delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  assert.deepEqual(await parse({ home, extraRoots }), baseline);
+  fs.unlinkSync(legacy);
+  assert.deepEqual(await parse({ home }), baseline);
+  assert.ok(findAntigravityDataDirs([], home).includes(app));
+  assert.equal(antigravityActivity(home).files, 0);
+
+  const second = join(provider, 'c3d4', 'custom-app', 'conversations');
+  cascade(second, 'new-session', 'Orchestrator (Neon)', 45);
+  cascade(join(profile, 'other-acp', 'conversations'), 'third-session', 'Orchestrator (Argon)', 67);
+  fs.copyFileSync(join(conversations, 'shared.db'), join(second, 'shared.db'));
+  // Neither a sibling provider nor a deeper directory belongs to this scan.
+  cascade(join(dirname(provider), 'other', 'p', 'app', 'conversations'), 'other', 'unrelated', 500);
+  cascade(join(profile, 'nested', 'app', 'conversations'), 'deep', 'unrelated', 500);
+  writeFileSync(join(second, 'legacy-only.pb'), 'opaque fixture');
+  mockServers(t, []);
+  const result = await parse({ home, extraRoots });
+  assert.deepEqual(result.warnings, undefined);
+  assert.equal(result.sessions.length, 3);
+  assert.deepEqual(Object.fromEntries(result.buckets.map(b => [b.model, b.inputTokens])), {
+    [hydrogen]: 123, 'Orchestrator (Neon)': 45, 'Orchestrator (Argon)': 67,
+  });
+  assert.deepEqual(await parse({ home }), result);
 });
 
 function legacyFixture(t, stores) {
