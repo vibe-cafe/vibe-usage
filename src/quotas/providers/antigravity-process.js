@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -63,28 +64,45 @@ const HIDDEN_CONFIG_ENTRIES = new Set([
   'agents', 'agents.json', 'agents.md', 'gemini.md', 'global_workflows', 'hooks.json', 'mcp_config.json',
   'rules', 'rules.json', 'sidecars', 'skills', 'skills.json', 'workflows', 'workflows.json',
 ]);
+// agy moves customizations from its app data folder into `config/` until this marker exists.
+const MIGRATED = '.migrated';
 
 /**
  * macOS only (#229). agy scans its global skills at startup, and macOS
  * charges every file our child touches to the app that started us: one user's
  * ~70 skill links into iCloud Drive, which Vibe Usage may not open, became
- * dozens of privacy denials per read and hung sandboxd for 14 hours. The child
- * gets a mirror of agy's data directory (`ANTIGRAVITY_GEMINI_DIR`, else
- * `~/.gemini`): one link per entry, so its sign-in files, settings, plugins and
- * `config/config.json` are the same files, minus the customizations above.
- * Nothing behind a link is opened here; only the data directory and its
- * `config` are listed. agy looks its keychain sign-in up under fixed names,
- * not this path (our desktop engine reads quota under an empty one). Proxy
- * variables are untouched. Returns the mirror to remove afterwards, or null to
- * run agy on its own directory as before.
+ * dozens of privacy denials per read and hung sandboxd for 14 hours. `/usage`
+ * gets `--gemini_dir <mirror>` (plain `agy -p` reads only that flag, default
+ * `~/.gemini`, not `ANTIGRAVITY_GEMINI_DIR`): one link per entry of
+ * `~/.gemini`, so the sign-in files, settings, plugins and `config/config.json`
+ * agy reads are the same files, minus the customizations above.
+ *
+ * Only `~/.gemini` and its `config` are listed; nothing behind a link is
+ * opened. The two folders we create are made read-only before agy starts, so
+ * nothing of the user's can be moved into them (and then removed with them),
+ * and an atomic replace fails instead of leaving the original behind; writes
+ * into an existing file still reach it. Returns null, and agy runs on
+ * `~/.gemini` as before, when: not macOS; the user set
+ * `ANTIGRAVITY_GEMINI_DIR` (which directory agy then uses is not ours to
+ * guess); `~/.gemini` or its `config` cannot be listed; or `config` has no
+ * migration marker, since agy would then move the user's originals from
+ * `antigravity-cli/` into our `config` (agy's own run on `~/.gemini` migrates
+ * them in place, and the next read can use a mirror). The keychain sign-in is
+ * looked up under fixed names, not this path. Proxy variables are untouched.
  */
 export function mirrorAgyDataDir(env, platform) {
-  if (platform !== 'darwin') return null;
+  if (platform !== 'darwin' || env.ANTIGRAVITY_GEMINI_DIR?.trim()) return null;
   const home = env.HOME?.trim();
-  const source = env.ANTIGRAVITY_GEMINI_DIR?.trim() || (home ? join(home, '.gemini') : '');
-  if (!isAbsolute(source)) return null;
-  let names;
-  try { names = readdirSync(source); } catch { return null; }
+  if (!home || !isAbsolute(home)) return null;
+  const source = join(home, '.gemini');
+  let names, entries;
+  try {
+    names = readdirSync(source);
+    const config = names.find(name => name.toLowerCase() === 'config');
+    if (!config) return null;
+    entries = readdirSync(join(source, config));
+    if (!entries.some(entry => entry.toLowerCase() === MIGRATED)) return null;
+  } catch { return null; }
   let mirror;
   try {
     // Outside the child's cwd, which agy may treat as its workspace.
@@ -92,39 +110,58 @@ export function mirrorAgyDataDir(env, platform) {
     for (const name of names) {
       const lower = name.toLowerCase();
       if (HIDDEN_DATA_ENTRIES.has(lower)) continue;
-      const target = join(source, name);
       if (lower !== 'config') {
-        symlinkSync(target, join(mirror, name));
+        symlinkSync(join(source, name), join(mirror, name));
         continue;
-      }
-      let entries;
-      try {
-        entries = readdirSync(target);
-      } catch (error) {
-        // A dangling link or a plain file stays as agy would see it. A folder we
-        // may not list (macOS privacy) is one agy cannot read either.
-        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
-          symlinkSync(target, join(mirror, name));
-          continue;
-        }
-        entries = [];
       }
       mkdirSync(join(mirror, name), { mode: 0o700 });
       for (const entry of entries) {
-        if (!HIDDEN_CONFIG_ENTRIES.has(entry.toLowerCase())) symlinkSync(join(target, entry), join(mirror, name, entry));
+        if (!HIDDEN_CONFIG_ENTRIES.has(entry.toLowerCase())) {
+          symlinkSync(join(source, name, entry), join(mirror, name, entry));
+        }
       }
+      chmodSync(join(mirror, name), 0o500);
     }
+    chmodSync(mirror, 0o500);
   } catch {
-    // rmSync removes links, never what they point to.
-    if (mirror) try { rmSync(mirror, { recursive: true, force: true }); } catch {}
+    if (mirror) removeMirror(mirror);
     return null;
   }
-  setVariable(env, 'ANTIGRAVITY_GEMINI_DIR', mirror);
   return mirror;
 }
 
+/**
+ * Removes only what we made: the links (never followed) and the two folders.
+ * Anything else found inside is not ours and is left where it is.
+ */
+export function removeMirror(mirror) {
+  const folders = [mirror];
+  try {
+    for (const name of readdirSync(mirror)) {
+      if (name.toLowerCase() === 'config' && !lstatSync(join(mirror, name)).isSymbolicLink()) {
+        folders.unshift(join(mirror, name));
+      }
+    }
+  } catch { /* Listed again below. */ }
+  // Writable again first: removing config needs its parent writable too.
+  for (const folder of folders) try { chmodSync(folder, 0o700); } catch {}
+  for (const folder of folders) {
+    let names = [];
+    try { names = readdirSync(folder); } catch {}
+    for (const name of names) {
+      const path = join(folder, name);
+      try { if (lstatSync(path).isSymbolicLink()) unlinkSync(path); } catch {}
+    }
+    try { rmdirSync(folder); } catch {}
+  }
+}
+
+// An agy without --gemini_dir stops at Go's flag check, before it does anything else.
+export const rejectsDataDirFlag = ({ code, stdout = '', stderr = '' }) => code !== 0
+  && /flag provided but not defined: -{1,2}gemini_dir\b/.test(`${stderr}\n${stdout}`);
+
 function withAntigravityProcess(binary, argsFor, {
-  environment, timeoutMs, spawnImpl, desktopVersion, agy = false, platform = process.platform,
+  environment, timeoutMs, spawnImpl, desktopVersion, agy = false, isolate = false, platform = process.platform,
 }, read) {
   let browserMark, mirror;
   function configureEnv(env, directory) {
@@ -133,7 +170,7 @@ function withAntigravityProcess(binary, argsFor, {
       // The literal lowercase "true" is what agy honors (CodexBar #4739).
       setVariable(env, 'AGY_CLI_DISABLE_AUTO_UPDATE', 'true');
       browserMark = installBrowserStubs(directory, env, platform);
-      mirror = mirrorAgyDataDir(env, platform);
+      if (isolate) mirror = mirrorAgyDataDir(env, platform);
     }
     if (desktopVersion) {
       // Match --gemini_dir even when the caller set a login directory, so desktop migrations stay in our cwd.
@@ -141,7 +178,9 @@ function withAntigravityProcess(binary, argsFor, {
       env.ANTIGRAVITY_VSCODE_HOST = '1';
     }
   }
-  return withProcess(binary, argsFor, {
+  // configureEnv runs first, so the mirror is known when the arguments are built.
+  const args = directory => (mirror ? ['--gemini_dir', mirror, ...argsFor(directory)] : argsFor(directory));
+  return withProcess(binary, args, {
     prefix: OWN_DIRECTORY, configureEnv, environment, timeoutMs, spawnImpl,
     failureMessage: 'Antigravity quota service unavailable',
   }, context => {
@@ -154,16 +193,20 @@ function withAntigravityProcess(binary, argsFor, {
         }
       })();
     }
-    return read({ ...context, browserMark });
+    return read({ ...context, browserMark, isolated: Boolean(mirror) });
   }).finally(() => {
-    // The process tree is already stopped. Only links: removing never follows them.
-    if (mirror) try { rmSync(mirror, { recursive: true, force: true }); } catch {}
+    // The process tree is already stopped.
+    if (mirror) removeMirror(mirror);
   });
 }
 
-/** Runs one official `agy` command (`--version`, `-p /usage`) to completion. */
+/**
+ * Runs one official `agy` command (`--version`, `-p /usage`) to completion.
+ * `isolate` runs it on a mirror of its data directory when one can be made
+ * (`mirrorAgyDataDir`); the answer then says `isolated: true`.
+ */
 export function runAntigravityCommand(binary, args, options) {
-  return withAntigravityProcess(binary, () => args, { ...options, agy: true }, async ({ child, closed, abort, browserMark }) => {
+  return withAntigravityProcess(binary, () => args, { ...options, agy: true }, async ({ child, closed, abort, browserMark, isolated }) => {
     child.stdin.end();
     let bytes = 0;
     function capture(stream) {
@@ -187,7 +230,8 @@ export function runAntigravityCommand(binary, args, options) {
     const code = await closed;
     // agy can reach its launcher and exit before the next poll.
     if (existsSync(browserMark)) throw new LoginRequired();
-    return { code, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() };
+    return { code, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString(),
+      ...(isolated ? { isolated } : {}) };
   });
 }
 

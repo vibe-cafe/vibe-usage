@@ -47,7 +47,11 @@ export function loadAntigravityState(path) {
   if (Number.isInteger(raw.failures) && raw.failures > 0) state.failures = Math.min(raw.failures, 32);
   if (FAILURES.has(raw.failure)) state.failure = raw.failure;
   if (isRecord(raw.agyVersion) && typeof raw.agyVersion.binary === 'string'
-    && typeof raw.agyVersion.supported === 'boolean') state.agyVersion = raw.agyVersion;
+    && typeof raw.agyVersion.supported === 'boolean') {
+    // `dataDirFlag: false`: this agy refused --gemini_dir, so /usage runs without a mirror.
+    state.agyVersion = { binary: raw.agyVersion.binary, supported: raw.agyVersion.supported,
+      ...(raw.agyVersion.dataDirFlag === false ? { dataDirFlag: false } : {}) };
+  }
   if (isRecord(raw.agyLoginBlocked) && isHash(raw.agyLoginBlocked.cli)
     && typeof raw.agyLoginBlocked.binary === 'string') {
     state.agyLoginBlocked = { cli: raw.agyLoginBlocked.cli, binary: raw.agyLoginBlocked.binary,

@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { quotaResult } from '../schema.js';
 import {
   agyRequiresLogin, cleanupAllowanceMs, findRunningAntigravityServers, Interrupted, LoginRequired,
-  runAntigravityCommand, TimedOut, withAntigravitySession,
+  rejectsDataDirFlag, runAntigravityCommand, TimedOut, withAntigravitySession,
 } from './antigravity-process.js';
 import {
   antigravityActivity, antigravityStatePath, backoffMs, loadAntigravityState, saveAntigravityState, settledReading,
@@ -311,7 +311,16 @@ export async function readAntigravityQuota({
         if (desktop && found === undefined) await Promise.race([running, delay(300, undefined, { ref: false })]);
         const options = optionsFor({ reserve: reserveFor() });
         started = outcome.tried = true;
-        const usage = await commandImpl(binary, ['-p', '/usage', '--output-format', 'json'], options);
+        const args = ['-p', '/usage', '--output-format', 'json'];
+        // macOS: on a mirror without the user's skills (#229), unless this agy refused --gemini_dir before.
+        let usage = await commandImpl(binary, args, { ...options, isolate: outcome.agyVersion?.dataDirFlag !== false });
+        if (usage.isolated && rejectsDataDirFlag(usage)) {
+          // An older agy stopped at the flag before doing anything; ask it the way we always have.
+          if (outcome.agyVersion) outcome.agyVersion = { ...outcome.agyVersion, dataDirFlag: false };
+          let retry;
+          try { retry = optionsFor({ reserve: reserveFor() }); } catch { throw new Error('No time left for /usage'); }
+          usage = await commandImpl(binary, args, { ...retry, isolate: false });
+        }
         return done('ok', { meters: parseUsage(usage) });
       }
     } catch (error) {
