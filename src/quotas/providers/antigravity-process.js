@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, symlinkSync, unlinkSync,
-  writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, statSync, symlinkSync,
+  unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -98,10 +98,9 @@ export function mirrorAgyDataDir(env, platform) {
   let names, entries;
   try {
     names = readdirSync(source);
-    const config = names.find(name => name.toLowerCase() === 'config');
-    if (!config) return null;
-    entries = readdirSync(join(source, config));
-    if (!entries.some(entry => entry.toLowerCase() === MIGRATED)) return null;
+    // As agy checks it: a stat of this exact path, following links (a dangling one is no marker).
+    statSync(join(source, 'config', MIGRATED));
+    entries = readdirSync(join(source, 'config'));
   } catch { return null; }
   let mirror;
   try {
@@ -132,7 +131,9 @@ export function mirrorAgyDataDir(env, platform) {
 
 /**
  * Removes only what we made: the links (never followed) and the two folders.
- * Anything else found inside is not ours and is left where it is.
+ * Every link in those two folders is unlinked; while agy ran they were
+ * read-only (0500), so the links in them are ours. Anything else found inside
+ * is not ours and is left where it is.
  */
 export function removeMirror(mirror) {
   const folders = [mirror];
@@ -156,9 +157,19 @@ export function removeMirror(mirror) {
   }
 }
 
-// An agy without --gemini_dir stops at Go's flag check, before it does anything else.
-export const rejectsDataDirFlag = ({ code, stdout = '', stderr = '' }) => code !== 0
-  && /flag provided but not defined: -{1,2}gemini_dir\b/.test(`${stderr}\n${stdout}`);
+/**
+ * An agy without --gemini_dir stops at its flag check, before it does anything
+ * else. Go's flag package says `flag provided but not defined: -gemini_dir`;
+ * the parser agy's CLI uses lists every unknown flag, `flags provided but not
+ * defined: -a -gemini_dir`. Only the exact name counts.
+ */
+export function rejectsDataDirFlag({ code, stdout = '', stderr = '' }) {
+  if (code === 0) return false;
+  for (const [, listed] of `${stderr}\n${stdout}`.matchAll(/flags? provided but not defined:([^\n]*)/g)) {
+    if (listed.split(/[\s,]+/).some(token => token.replace(/^-+/, '').split('=')[0] === 'gemini_dir')) return true;
+  }
+  return false;
+}
 
 function withAntigravityProcess(binary, argsFor, {
   environment, timeoutMs, spawnImpl, desktopVersion, agy = false, isolate = false, platform = process.platform,

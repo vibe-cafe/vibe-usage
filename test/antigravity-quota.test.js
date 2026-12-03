@@ -969,9 +969,11 @@ const FAKE_AGY = `const fs = require('node:fs');
   const trace = seen => fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify(seen) + '\\n');
   const at = argv.indexOf('--gemini_dir');
   const rest = at < 0 ? argv : argv.filter((_, i) => i !== at && i !== at + 1);
-  if (at >= 0 && mode === 'old') {
+  if (at >= 0 && mode.startsWith('old')) {
     trace({ args: rest.join(' '), dataDirFlag: true, rejected: true });
-    process.stderr.write('flag provided but not defined: -gemini_dir\\nUsage of agy:\\n');
+    // Go's flag package, or the parser agy's CLI uses, which lists every unknown flag.
+    process.stderr.write(mode === 'old' ? 'flag provided but not defined: -gemini_dir\\nUsage of agy:\\n'
+      : 'flags provided but not defined: -gemini_dir\\n');
     process.exit(2);
   }
   const data = at < 0 ? join(process.env.HOME, '.gemini') : argv[at + 1];
@@ -1107,9 +1109,19 @@ test('a mirror is made only on macOS, for a migrated ~/.gemini, and never when t
       assert.equal(mirrorAgyDataDir(env, platform), null, JSON.stringify([env, platform]));
       assert.deepEqual(env, before);
     }
-    // Not migrated yet, config a plain file or a dangling link, or a config we may not list: agy keeps ~/.gemini.
+    // Not migrated yet (a dangling marker link is no marker either, as agy stats it), config a plain file or a
+    // dangling link, or a config we may not list: agy keeps ~/.gemini.
     const unmigrated = agyDataFixture(t, { migrated: false });
     assert.equal(mirrorAgyDataDir({ HOME: unmigrated.home }, 'darwin'), null);
+    symlinkSync(join(root, 'no-marker'), join(unmigrated.gemini, 'config', '.migrated'));
+    assert.equal(mirrorAgyDataDir({ HOME: unmigrated.home }, 'darwin'), null);
+    // A marker that is a link to a real file is one.
+    writeFileSync(join(root, 'no-marker'), '');
+    const linked = mirrorAgyDataDir({ HOME: unmigrated.home }, 'darwin');
+    assert.ok(linked);
+    removeMirror(linked);
+    rmSync(join(root, 'no-marker'));
+    rmSync(join(unmigrated.gemini, 'config', '.migrated'));
     for (const make of [path => writeFileSync(path, 'not a folder'), path => symlinkSync(join(root, 'gone'), path)]) {
       const odd = mkdtempSync(join(root, 'odd-'));
       mkdirSync(join(odd, '.gemini'));
@@ -1164,28 +1176,46 @@ test('on macOS a read through the mirror keeps agy\'s file-backed sign-in and pa
     intact(fixture);
   });
 
-test('an agy that refuses --gemini_dir is asked without it in the same read, and that is remembered',
-  { skip: process.platform === 'win32' }, async t => {
-    const fixture = agyDataFixture(t);
-    const { read, seen } = fakeAgy(fixture, 'old');
-    const first = await read('darwin');
-    assert.equal(first.result.status, 'ok');
-    assert.deepEqual(first.result.meters, usageMeters);
-    assert.deepEqual(seen().map(({ args, dataDirFlag, rejected = false }) => [args, dataDirFlag, rejected]), [
-      ['--version', false, false], [USAGE_ARGS, true, true], [USAGE_ARGS, false, false],
-    ]);
-    assert.equal(first.agyVersion.dataDirFlag, false);
-    const again = await read('darwin', { agyVersion: first.agyVersion });
-    assert.equal(again.result.status, 'ok');
-    assert.deepEqual(seen().map(({ args, dataDirFlag }) => [args, dataDirFlag]), [[USAGE_ARGS, false]]);
-    // The record keeps that answer, and nothing else it does not know.
-    const statePath = join(fixture.root, 'antigravity-quota.json');
-    saveAntigravityState(statePath, { agyVersion: { ...first.agyVersion, extra: 'dropped' } });
-    assert.deepEqual(loadAntigravityState(statePath).agyVersion, first.agyVersion);
-    assert.equal(rejectsDataDirFlag({ code: 0, stderr: 'flag provided but not defined: -gemini_dir' }), false);
-    assert.equal(rejectsDataDirFlag({ code: 2, stderr: 'flag provided but not defined: -print-timeout' }), false);
-    intact(fixture);
-  });
+for (const mode of ['old', 'old-plural']) {
+  test(`an agy that refuses --gemini_dir is asked without it in the same read, and that is remembered (${mode})`,
+    { skip: process.platform === 'win32' }, async t => {
+      const fixture = agyDataFixture(t);
+      const { read, seen } = fakeAgy(fixture, mode);
+      const first = await read('darwin');
+      assert.equal(first.result.status, 'ok');
+      assert.deepEqual(first.result.meters, usageMeters);
+      assert.deepEqual(seen().map(({ args, dataDirFlag, rejected = false }) => [args, dataDirFlag, rejected]), [
+        ['--version', false, false], [USAGE_ARGS, true, true], [USAGE_ARGS, false, false],
+      ]);
+      assert.equal(first.agyVersion.dataDirFlag, false);
+      // The same binary is not offered the flag again.
+      const again = await read('darwin', { agyVersion: first.agyVersion });
+      assert.equal(again.result.status, 'ok');
+      assert.deepEqual(seen().map(({ args, dataDirFlag }) => [args, dataDirFlag]), [[USAGE_ARGS, false]]);
+      assert.equal(again.agyVersion.dataDirFlag, false);
+      // The record keeps that answer, and nothing else it does not know.
+      const statePath = join(fixture.root, 'antigravity-quota.json');
+      saveAntigravityState(statePath, { agyVersion: { ...first.agyVersion, extra: 'dropped' } });
+      assert.deepEqual(loadAntigravityState(statePath).agyVersion, first.agyVersion);
+      intact(fixture);
+    });
+}
+
+test('only an unknown-flag error that names gemini_dir itself counts as a refusal', () => {
+  const refused = stderr => rejectsDataDirFlag({ code: 2, stderr });
+  for (const text of ['flag provided but not defined: -gemini_dir', 'flags provided but not defined: -gemini_dir',
+    'flags provided but not defined: -print_timeout -gemini_dir', 'flags provided but not defined: --gemini_dir=/tmp/x',
+    'Usage of agy:\nflags provided but not defined: -gemini_dir\n  -p string']) {
+    assert.equal(refused(text), true, text);
+  }
+  for (const text of ['flags provided but not defined: -print_timeout', 'flag provided but not defined: -gemini_dirs',
+    'flags provided but not defined: -my_gemini_dir', 'flags provided but not defined: -print_timeout\n-gemini_dir',
+    'invalid value "x" for flag -gemini_dir: bad', '']) {
+    assert.equal(refused(text), false, text);
+  }
+  assert.equal(rejectsDataDirFlag({ code: 0, stderr: 'flags provided but not defined: -gemini_dir' }), false);
+  assert.equal(rejectsDataDirFlag({ code: 2, stdout: 'flags provided but not defined: -gemini_dir' }), true);
+});
 
 test('a ~/.gemini agy has not migrated is never mirrored, so its originals cannot leave it (#229)',
   { skip: process.platform === 'win32' }, async t => {
