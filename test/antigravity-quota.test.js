@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, {
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,8 +15,8 @@ import {
   readAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
 } from '../src/quotas/providers/antigravity.js';
 import {
-  findRunningAntigravityServers, LoginRequired, parseLsofPorts, parseUnixProcessList, parseWindowsServers,
-  runAntigravityCommand, TimedOut,
+  findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
+  parseWindowsServers, runAntigravityCommand, TimedOut,
 } from '../src/quotas/providers/antigravity-process.js';
 import { discoverQuotaProducts, fetchQuotaProducts } from '../src/quotas/registry.js';
 import { quotaResult } from '../src/quotas/schema.js';
@@ -889,6 +892,185 @@ test('agy children turn off agy\'s self-update and get browser stubs first on PA
   await assert.rejects(withAntigravitySession('fixture-engine', null, { environment: {} }), /unavailable/);
 });
 
+// agy's data directory as #229 found it: 70 skill links into a synced cloud
+// folder beside the sign-in, settings and plugin files agy needs for /usage.
+function agyDataFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'vbu-agy-data-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const gemini = join(home, '.gemini');
+  const files = {
+    'antigravity-cli/settings.json': '{"fixture":true}',
+    'antigravity-cli/login': 'signed in',
+    'antigravity-cli/conversations/earlier.db': 'used before',
+    'sign-in-file': 'file-backed sign-in',
+    'GEMINI.md': 'global rules',
+    'skills/legacy/SKILL.md': 'legacy skill',
+    'Extensions/fixture/gemini-extension.json': '{}',
+    'config/config.json': '{"userSettings":{}}',
+    'config/keyring-marker-fixture': 'marker',
+    'config/projects/p.json': '{}',
+    'config/plugins/tasks/plugin.json': '{}',
+    'config/mcp_config.json': '{"mcpServers":{}}',
+    'config/hooks.json': '{}',
+    'config/skills.json': '[]',
+    'config/AGENTS.md': 'rules',
+    'config/rules/r.md': 'rule',
+    'config/workflows/w.md': 'workflow',
+    'config/global_workflows/w.md': 'workflow',
+    'config/agents/a.md': 'agent',
+    'config/sidecars/s/sidecar.json': '{}',
+  };
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(gemini, path)), { recursive: true });
+    writeFileSync(join(gemini, path), text);
+  }
+  const cloud = join(root, 'cloud');
+  mkdirSync(join(gemini, 'config', 'skills'));
+  for (let i = 0; i < 70; i++) {
+    mkdirSync(join(cloud, `skill-${i}`), { recursive: true });
+    writeFileSync(join(cloud, `skill-${i}`, 'SKILL.md'), `skill ${i}`);
+    symlinkSync(join(cloud, `skill-${i}`), join(gemini, 'config', 'skills', `skill-${i}`));
+  }
+  return { root, home, gemini, cloud };
+}
+
+const intact = ({ gemini, cloud }) => {
+  assert.equal(readdirSync(join(gemini, 'config', 'skills')).length, 70);
+  assert.equal(readdirSync(cloud).length, 70);
+  for (const path of ['GEMINI.md', 'sign-in-file', 'config/rules/r.md', 'config/mcp_config.json',
+    'config/plugins/tasks/plugin.json', 'antigravity-cli/login', 'config/skills/skill-0/SKILL.md']) {
+    assert.ok(existsSync(join(gemini, path)), path);
+  }
+};
+
+test('on macOS agy runs on a mirror of its data directory without the user\'s skills, rules, hooks and MCP servers (#229)',
+  { skip: process.platform === 'win32' }, async t => {
+    const fixture = agyDataFixture(t);
+    const { home, gemini } = fixture;
+    const stopAtSpawn = new Error('fixture stopped at spawn');
+    const listing = t.mock.method(fs, 'readdirSync');
+    syncBuiltinESMExports();
+    try {
+      for (const args of [['--version'], ['-p', '/usage', '--output-format', 'json']]) {
+        listing.mock.resetCalls();
+        let mirror, listed;
+        await assert.rejects(runAntigravityCommand('fixture-agy', args, {
+          environment: Object.freeze({ HOME: home, PATH: '/usr/bin', HTTPS_PROXY: 'http://proxy.invalid' }),
+          platform: 'darwin', timeoutMs: 3000,
+          spawnImpl(binary, received, { env, cwd }) {
+            // Only the data directory and its config were listed; no link was followed.
+            listed = listing.mock.calls.map(call => String(call.arguments[0]));
+            mirror = env.ANTIGRAVITY_GEMINI_DIR;
+            assert.deepEqual(received, args);
+            assert.equal(env.HOME, home);
+            assert.equal(env.HTTPS_PROXY, 'http://proxy.invalid');
+            assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+            assert.match(basename(mirror), /^vibe-usage-agy-quota-data-/);
+            assert.ok(!mirror.startsWith(cwd) && !cwd.startsWith(mirror), 'outside the child\'s workspace');
+            assert.deepEqual(readdirSync(mirror).sort(), ['antigravity-cli', 'config', 'sign-in-file']);
+            assert.ok(lstatSync(join(mirror, 'config')).isDirectory());
+            assert.ok(!lstatSync(join(mirror, 'config')).isSymbolicLink());
+            assert.deepEqual(readdirSync(join(mirror, 'config')).sort(),
+              ['config.json', 'keyring-marker-fixture', 'plugins', 'projects']);
+            // The sign-in, settings and plugins agy reads are the very same files.
+            assert.equal(readFileSync(join(mirror, 'antigravity-cli', 'login'), 'utf8'), 'signed in');
+            assert.equal(readFileSync(join(mirror, 'sign-in-file'), 'utf8'), 'file-backed sign-in');
+            assert.equal(realpathSync(join(mirror, 'antigravity-cli')), realpathSync(join(gemini, 'antigravity-cli')));
+            assert.equal(realpathSync(join(mirror, 'config', 'plugins')), realpathSync(join(gemini, 'config', 'plugins')));
+            // A setting agy saves lands where it always has.
+            writeFileSync(join(mirror, 'config', 'config.json'), `{"saved":"${args[0]}"}`);
+            throw stopAtSpawn;
+          },
+        }), stopAtSpawn);
+        assert.deepEqual(listed, [gemini, join(gemini, 'config')]);
+        assert.equal(existsSync(mirror), false, 'the mirror is removed with the child');
+        assert.equal(readFileSync(join(gemini, 'config', 'config.json'), 'utf8'), `{"saved":"${args[0]}"}`);
+        intact(fixture);
+      }
+    } finally {
+      listing.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+test('the mirror is made only on macOS, only for an existing data directory, and from the one the user chose',
+  { skip: process.platform === 'win32' }, t => {
+    const fixture = agyDataFixture(t);
+    const { root, home, gemini } = fixture;
+    for (const platform of ['linux', 'win32']) {
+      const env = { HOME: home };
+      assert.equal(mirrorAgyDataDir(env, platform), null);
+      assert.deepEqual(env, { HOME: home });
+    }
+    for (const env of [{}, { HOME: join(root, 'nobody') }, { HOME: home, ANTIGRAVITY_GEMINI_DIR: 'relative/dir' }]) {
+      const before = { ...env };
+      assert.equal(mirrorAgyDataDir(env, 'darwin'), null);
+      assert.deepEqual(env, before);
+    }
+    // The user's own ANTIGRAVITY_GEMINI_DIR is mirrored instead of ~/.gemini; only the child sees the mirror.
+    const chosen = join(root, 'chosen');
+    mkdirSync(join(chosen, 'antigravity-cli'), { recursive: true });
+    mkdirSync(join(chosen, 'config', 'skills', 'mine'), { recursive: true });
+    writeFileSync(join(chosen, 'config', 'config.json'), '{}');
+    const env = { HOME: home, ANTIGRAVITY_GEMINI_DIR: chosen };
+    const mirror = mirrorAgyDataDir(env, 'darwin');
+    t.after(() => rmSync(mirror, { recursive: true, force: true }));
+    assert.equal(env.ANTIGRAVITY_GEMINI_DIR, mirror);
+    assert.deepEqual(readdirSync(mirror).sort(), ['antigravity-cli', 'config']);
+    assert.deepEqual(readdirSync(join(mirror, 'config')), ['config.json']);
+    assert.ok(existsSync(join(chosen, 'config', 'skills', 'mine')));
+    // A config that is a plain file or a dangling link stays exactly as agy would see it.
+    for (const make of [path => writeFileSync(path, 'not a folder'), path => symlinkSync(join(root, 'gone'), path)]) {
+      const odd = mkdtempSync(join(root, 'odd-'));
+      make(join(odd, 'config'));
+      const oddEnv = { ANTIGRAVITY_GEMINI_DIR: odd };
+      const oddMirror = mirrorAgyDataDir(oddEnv, 'darwin');
+      assert.ok(lstatSync(join(oddMirror, 'config')).isSymbolicLink());
+      rmSync(oddMirror, { recursive: true, force: true });
+      assert.ok(lstatSync(join(odd, 'config')));
+    }
+    intact(fixture);
+    assert.ok(existsSync(gemini));
+  });
+
+test('on macOS a read through the mirror keeps agy signed in and parses the same quota (#229)',
+  { skip: process.platform === 'win32' }, async t => {
+    const fixture = agyDataFixture(t);
+    const trace = join(fixture.root, 'trace');
+    // Resolves its data directory the way agy does and reports what it could see there.
+    const script = `const { appendFileSync, existsSync, readdirSync } = require('node:fs');
+      const { join } = require('node:path');
+      const data = process.env.ANTIGRAVITY_GEMINI_DIR || join(process.env.HOME, '.gemini');
+      const list = dir => { try { return readdirSync(dir).length; } catch { return 0; } };
+      const seen = { args: process.argv.slice(1).join(' '), signedIn: existsSync(join(data, 'antigravity-cli', 'login')),
+        skills: list(join(data, 'config', 'skills')) + list(join(data, 'skills')), rules: list(join(data, 'config', 'rules')) };
+      appendFileSync(${JSON.stringify(trace)}, JSON.stringify(seen) + '\\n');
+      if (!seen.signedIn) { process.stderr.write('Print mode: not logged in\\n'); setInterval(() => {}, 1000); }
+      else console.log(seen.args === '--version' ? '1.5.13' : ${JSON.stringify(JSON.stringify(usage))});`;
+    const spawnImpl = (_, args, options) => spawn(process.execPath, ['-e', script, '--', ...args], options);
+    const read = platform => readAntigravityQuota({
+      environment: { HOME: fixture.home, PATH: '/usr/bin:/bin' }, platform, binary: 'fixture-agy',
+      discoverImpl: async () => [],
+      commandImpl: (binary, args, options) => runAntigravityCommand(binary, args, { ...options, spawnImpl }),
+    });
+    const seen = () => readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+
+    const mirrored = await read('darwin');
+    assert.equal(mirrored.result.status, 'ok');
+    assert.deepEqual(mirrored.result.meters, usageMeters);
+    assert.deepEqual(seen(), [
+      { args: '--version', signedIn: true, skills: 0, rules: 0 },
+      { args: '-p /usage --output-format json', signedIn: true, skills: 0, rules: 0 },
+    ]);
+    // Elsewhere agy keeps reading its own directory, as before.
+    writeFileSync(trace, '');
+    const direct = await read('linux');
+    assert.deepEqual(direct.result.meters, usageMeters);
+    assert.deepEqual(seen().map(({ skills, rules }) => [skills, rules]), [[71, 1], [71, 1]]);
+    intact(fixture);
+  });
+
 test('agy -p waits through silent auth but stops at a sign-in diagnostic', async () => {
   for (const [lines, expected] of [
     [[silentAuth, JSON.stringify(usage)], 'output'],
@@ -1007,7 +1189,8 @@ test('a locked temporary directory leaves the command result intact', async t =>
   });
   syncBuiltinESMExports();
   try {
-    const response = await runAntigravityCommand(process.execPath, ['-e', 'console.log("ok")'], { timeoutMs: 3000 });
+    const response = await runAntigravityCommand(process.execPath, ['-e', 'console.log("ok")'],
+      { timeoutMs: 3000, environment: {} });
     assert.deepEqual(response, output('ok\n'));
     assert.deepEqual(retryOptions, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     assert.ok(existsSync(leftover));
@@ -1097,7 +1280,7 @@ if (process.platform !== 'win32') {
     const parent = `const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}],
       { stdio: ['ignore', 'pipe', 'ignore'] });
       child.stdout.once('data', data => process.stdout.write(data, () => process.exit(0)));`;
-    const { stdout } = await runAntigravityCommand(process.execPath, ['-e', parent], { timeoutMs: 3000 });
+    const { stdout } = await runAntigravityCommand(process.execPath, ['-e', parent], { timeoutMs: 3000, environment: {} });
     const pid = Number(stdout.trim());
     assert.ok(Number.isInteger(pid) && pid > 0);
     try {

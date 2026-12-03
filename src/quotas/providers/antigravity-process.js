@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { setVariable, withProcess } from './child-process.js';
 
@@ -53,16 +56,84 @@ function installBrowserStubs(directory, env, platform) {
   return mark;
 }
 
+// The user's own customizations in agy's data directory, which agy discovers
+// at startup even for `-p /usage`. Matched case-insensitively (Mac volumes are).
+const HIDDEN_DATA_ENTRIES = new Set(['agents.md', 'commands', 'extensions', 'gemini.md', 'skills']);
+const HIDDEN_CONFIG_ENTRIES = new Set([
+  'agents', 'agents.json', 'agents.md', 'gemini.md', 'global_workflows', 'hooks.json', 'mcp_config.json',
+  'rules', 'rules.json', 'sidecars', 'skills', 'skills.json', 'workflows', 'workflows.json',
+]);
+
+/**
+ * macOS only (#229). agy scans its global skills at startup, and macOS
+ * charges every file our child touches to the app that started us: one user's
+ * ~70 skill links into iCloud Drive, which Vibe Usage may not open, became
+ * dozens of privacy denials per read and hung sandboxd for 14 hours. The child
+ * gets a mirror of agy's data directory (`ANTIGRAVITY_GEMINI_DIR`, else
+ * `~/.gemini`): one link per entry, so its sign-in files, settings, plugins and
+ * `config/config.json` are the same files, minus the customizations above.
+ * Nothing behind a link is opened here; only the data directory and its
+ * `config` are listed. agy looks its keychain sign-in up under fixed names,
+ * not this path (our desktop engine reads quota under an empty one). Proxy
+ * variables are untouched. Returns the mirror to remove afterwards, or null to
+ * run agy on its own directory as before.
+ */
+export function mirrorAgyDataDir(env, platform) {
+  if (platform !== 'darwin') return null;
+  const home = env.HOME?.trim();
+  const source = env.ANTIGRAVITY_GEMINI_DIR?.trim() || (home ? join(home, '.gemini') : '');
+  if (!isAbsolute(source)) return null;
+  let names;
+  try { names = readdirSync(source); } catch { return null; }
+  let mirror;
+  try {
+    // Outside the child's cwd, which agy may treat as its workspace.
+    mirror = mkdtempSync(join(tmpdir(), `${OWN_DIRECTORY}data-`));
+    for (const name of names) {
+      const lower = name.toLowerCase();
+      if (HIDDEN_DATA_ENTRIES.has(lower)) continue;
+      const target = join(source, name);
+      if (lower !== 'config') {
+        symlinkSync(target, join(mirror, name));
+        continue;
+      }
+      let entries;
+      try {
+        entries = readdirSync(target);
+      } catch (error) {
+        // A dangling link or a plain file stays as agy would see it. A folder we
+        // may not list (macOS privacy) is one agy cannot read either.
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+          symlinkSync(target, join(mirror, name));
+          continue;
+        }
+        entries = [];
+      }
+      mkdirSync(join(mirror, name), { mode: 0o700 });
+      for (const entry of entries) {
+        if (!HIDDEN_CONFIG_ENTRIES.has(entry.toLowerCase())) symlinkSync(join(target, entry), join(mirror, name, entry));
+      }
+    }
+  } catch {
+    // rmSync removes links, never what they point to.
+    if (mirror) try { rmSync(mirror, { recursive: true, force: true }); } catch {}
+    return null;
+  }
+  setVariable(env, 'ANTIGRAVITY_GEMINI_DIR', mirror);
+  return mirror;
+}
+
 function withAntigravityProcess(binary, argsFor, {
   environment, timeoutMs, spawnImpl, desktopVersion, agy = false, platform = process.platform,
 }, read) {
-  let browserMark;
+  let browserMark, mirror;
   function configureEnv(env, directory) {
     if (agy) {
       // Only in this child: the user's own agy keeps updating itself as configured.
       // The literal lowercase "true" is what agy honors (CodexBar #4739).
       setVariable(env, 'AGY_CLI_DISABLE_AUTO_UPDATE', 'true');
       browserMark = installBrowserStubs(directory, env, platform);
+      mirror = mirrorAgyDataDir(env, platform);
     }
     if (desktopVersion) {
       // Match --gemini_dir even when the caller set a login directory, so desktop migrations stay in our cwd.
@@ -84,6 +155,9 @@ function withAntigravityProcess(binary, argsFor, {
       })();
     }
     return read({ ...context, browserMark });
+  }).finally(() => {
+    // The process tree is already stopped. Only links: removing never follows them.
+    if (mirror) try { rmSync(mirror, { recursive: true, force: true }); } catch {}
   });
 }
 
