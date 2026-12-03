@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { antigravityConversationDirs } from '../../extra-roots.js';
+import { antigravityConversationDirs, t3AntigravityDbDirs } from '../../extra-roots.js';
 import { normalizeMeter } from '../schema.js';
 
 /**
@@ -97,12 +97,15 @@ function fingerprint(directories) {
 
 /**
  * "Used since the last read" in local terms: names, sizes and modification
- * times of the desktop, agy and IDE conversation stores. Nothing is opened.
- * `cli` covers agy's own store, which says whether agy itself worked again.
+ * times of the desktop, agy and IDE conversation stores, and of the stores
+ * T3 Code's Antigravity provider keeps (sync already reads those for usage).
+ * Nothing is opened. `cli` covers agy's own store, which says whether agy
+ * itself worked again.
  */
 export function antigravityActivity(home) {
   const [desktop, cli, ide] = antigravityConversationDirs(home);
-  const all = fingerprint([desktop, cli, ide]);
+  // After the official stores, so a machine without T3 stores hashes exactly as before.
+  const all = fingerprint([desktop, cli, ide, ...t3AntigravityDbDirs(home).sort()]);
   return { all: all.hash, files: all.files, cli: fingerprint([cli]).hash };
 }
 

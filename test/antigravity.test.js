@@ -634,7 +634,8 @@ test('T3 discovers only offline cascades and preserves history from the symlink 
   fs.unlinkSync(legacy);
   assert.deepEqual(await parse({ home }), baseline);
   assert.ok(findAntigravityDataDirs([], home).includes(app));
-  assert.equal(antigravityActivity(home).files, 0);
+  // The quota read's "used since" check sees the T3 store too, without the symlink.
+  assert.equal(antigravityActivity(home).files, 1);
 
   const second = join(provider, 'c3d4', 'custom-app', 'conversations');
   cascade(second, 'new-session', 'Orchestrator (Neon)', 45);
