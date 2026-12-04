@@ -18,7 +18,9 @@ import {
   findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
   parseWindowsServers, rejectsDataDirFlag, removeMirror, runAntigravityCommand, TimedOut,
 } from '../src/quotas/providers/antigravity-process.js';
-import { loadAntigravityState, saveAntigravityState } from '../src/quotas/providers/antigravity-state.js';
+import {
+  antigravityActivity, loadAntigravityState, saveAntigravityState,
+} from '../src/quotas/providers/antigravity-state.js';
 import { discoverQuotaProducts, fetchQuotaProducts } from '../src/quotas/registry.js';
 import { quotaResult } from '../src/quotas/schema.js';
 
@@ -551,6 +553,54 @@ test('a computer where Antigravity was never used asks nothing until a conversat
   m.use('ide');
   assert.equal((await m.fetch(m.at(1))).status, 'ok');
   assert.equal(m.reads.length, 1);
+});
+
+test('Antigravity used through T3 Code counts as use, like the official stores', async t => {
+  const m = machine(t);
+  rmSync(join(m.stores.desktop, 'earlier.db'));
+  const officialOnly = antigravityActivity(m.home);
+  const t3 = join(m.home, '.t3', 'userdata', 'providers', 'antigravity', 'profile', 'antigravity-acp', 'conversations');
+  mkdirSync(t3, { recursive: true });
+  // A T3 folder without a conversation changes nothing, and neither does a machine without T3.
+  assert.deepEqual(antigravityActivity(m.home), officialOnly);
+  assert.equal((await m.fetch(m.at(0))).emptyReason, 'noLocalRecord');
+  assert.equal(m.reads.length, 0);
+  // Used only through T3 Code: the first read. Here agy asks for sign-in.
+  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'login' }));
+  writeFileSync(join(t3, 'session.db'), 'one turn');
+  assert.equal((await m.fetch(m.at(1))).status, 'ok');
+  assert.equal(m.reads.length, 1);
+  // Used again in T3 Code: read again once the 5 minutes are up. T3's store is
+  // not agy's own, so agy stays skipped.
+  m.answer(options => ({ result: m.reading(options.now) }));
+  writeFileSync(join(t3, 'session.db'), 'two turns');
+  await m.fetch(m.at(3));
+  assert.equal(m.reads.length, 1);
+  assert.equal((await m.fetch(m.at(6))).fetchedAt, m.at(6).toISOString());
+  assert.equal(m.reads.length, 2);
+  assert.equal(m.reads[1].skipAgy, true);
+  // Unused since, or only opened read-only by our own sync: answered from the record.
+  writeFileSync(join(t3, 'session.db-shm'), 'opened');
+  assert.equal((await m.fetch(m.at(30))).dataAsOf, m.at(6).toISOString());
+  assert.equal(m.reads.length, 2);
+});
+
+test('without T3 stores the fingerprint is the one earlier releases recorded, so upgrading asks nothing', t => {
+  const home = mkdtempSync(join(tmpdir(), 'vbu-agy-fingerprint-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const files = { 'antigravity/conversations/a.db': 'abc', 'antigravity/conversations/a.db-wal': '',
+    'antigravity/conversations/a.db-shm': 'x', 'antigravity/conversations/notes.json': '{}',
+    'antigravity-cli/conversations/b.db': 'hello', 'antigravity-ide/conversations/c.pb': 'pb' };
+  for (const [name, body] of Object.entries(files)) {
+    const path = join(home, '.gemini', name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, body);
+    fs.utimesSync(path, 1795000000, 1795000000);
+  }
+  // Computed by 0.15.13 and 0.15.14 on the same files.
+  assert.deepEqual(antigravityActivity(home), { files: 4,
+    all: 'f431a298b217ac15e075099976abacec000b461851c9497e0deae81902cb13fa',
+    cli: '3062f9147c5ba835896cbf45fcc94a3339a64ad7455b9dbc55c413127de8042c' });
 });
 
 test('failed reads back off from 5 minutes to an hour, with or without use', async t => {
