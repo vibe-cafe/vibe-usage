@@ -231,6 +231,17 @@ export async function requestGrokBilling(binary, {
     configureEnv: env => {
       setVariable(env, 'GROK_DISABLE_AUTOUPDATER', '1');
       setVariable(env, 'GROK_WORKTREE_AUTO_GC', '0');
+      // Compatibility paths can point into protected folders such as iCloud Drive.
+      setVariable(env, 'GROK_CLAUDE_SKILLS_ENABLED', 'false');
+      setVariable(env, 'GROK_CURSOR_SKILLS_ENABLED', 'false');
+      setVariable(env, 'GROK_CLAUDE_MCPS_ENABLED', 'false');
+      setVariable(env, 'GROK_CURSOR_MCPS_ENABLED', 'false');
+      setVariable(env, 'GROK_CLAUDE_HOOKS_ENABLED', 'false');
+      setVariable(env, 'GROK_CURSOR_HOOKS_ENABLED', 'false');
+      setVariable(env, 'GROK_CLAUDE_RULES_ENABLED', 'false');
+      setVariable(env, 'GROK_CURSOR_RULES_ENABLED', 'false');
+      setVariable(env, 'GROK_CLAUDE_AGENTS_ENABLED', 'false');
+      setVariable(env, 'GROK_CURSOR_AGENTS_ENABLED', 'false');
     },
     failureMessage: BILLING_UNAVAILABLE,
   }, async ({ child, abort, signal }) => {
