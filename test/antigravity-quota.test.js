@@ -556,6 +556,13 @@ test('a computer where Antigravity was never used asks nothing until a conversat
 });
 
 test('Antigravity used through T3 Code counts as use, like the official stores', async t => {
+  // An explicit directory list turns T3 discovery off, as it does for sync.
+  const previous = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+    else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previous;
+  });
   const m = machine(t);
   rmSync(join(m.stores.desktop, 'earlier.db'));
   const officialOnly = antigravityActivity(m.home);
