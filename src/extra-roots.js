@@ -128,7 +128,8 @@ function configuredAntigravityDirs(root) {
 }
 
 // Only the offline usage reader consumes these directories. The default .pb
-// reader and quota activity fingerprint retain the three official stores.
+// reader uses the three official stores; the quota activity fingerprint adds
+// only the automatically discovered T3 stores to them.
 export function additionalAntigravityDbDirs(extraRoots) {
   const dirs = new Set();
   const warnings = [];
