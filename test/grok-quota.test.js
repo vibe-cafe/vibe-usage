@@ -72,6 +72,8 @@ const fake = String.raw`
   const reply = (id, fields) => console.log(JSON.stringify({ jsonrpc: '2.0', id, ...fields }));
   trace({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid,
     envKeys: Object.keys(process.env), updater: process.env.GROK_DISABLE_AUTOUPDATER, gc: process.env.GROK_WORKTREE_AUTO_GC,
+    disabledCompat: Object.keys(process.env)
+      .filter(key => /^GROK_(CLAUDE|CURSOR)_/.test(key) && process.env[key] === 'false').sort(),
     proxy: process.env.HTTPS_PROXY, bypass: process.env.NO_PROXY });
   const lines = require('node:readline').createInterface({ input: process.stdin });
   lines.on('line', line => {
@@ -145,6 +147,7 @@ function fixture(t) {
 
 test('a live read sends exactly two ACP requests, isolates the child and returns only quota fields', async t => {
   const f = fixture(t);
+  f.environment.Grok_Claude_Skills_Enabled = 'true';
   f.environment.ANSWER = JSON.stringify({ result: { subscription_tier: 'Live plan',
     config: { currentPeriod, creditUsagePercent: 17, subscriptionTier: 'Other', prepaidBalance: { val: 123 } } } });
   const result = await f.fetch();
@@ -160,11 +163,25 @@ test('a live read sends exactly two ACP requests, isolates the child and returns
   ]);
   assert.equal(child.updater, '1');
   assert.equal(child.gc, '0');
+  assert.deepEqual(child.disabledCompat, [
+    'GROK_CLAUDE_AGENTS_ENABLED',
+    'GROK_CLAUDE_HOOKS_ENABLED',
+    'GROK_CLAUDE_MCPS_ENABLED',
+    'GROK_CLAUDE_RULES_ENABLED',
+    'GROK_CLAUDE_SKILLS_ENABLED',
+    'GROK_CURSOR_AGENTS_ENABLED',
+    'GROK_CURSOR_HOOKS_ENABLED',
+    'GROK_CURSOR_MCPS_ENABLED',
+    'GROK_CURSOR_RULES_ENABLED',
+    'GROK_CURSOR_SKILLS_ENABLED',
+  ]);
   assert.deepEqual(child.envKeys.filter(key => /^(bigmodel_api_key|z_ai_api_key|grok_disable_autoupdater)$/i.test(key)),
     ['GROK_DISABLE_AUTOUPDATER']);
+  assert.equal(child.envKeys.includes('Grok_Claude_Skills_Enabled'), false);
   assert.equal(child.proxy, f.environment.HTTPS_PROXY);
   assert.equal(child.bypass, f.environment.NO_PROXY);
   assert.equal(f.environment.Grok_Disable_Autoupdater, '0');
+  assert.equal(f.environment.Grok_Claude_Skills_Enabled, 'true');
   assert.match(basename(child.cwd), /^vibe-usage-grok-quota-/);
   assert.equal(realpathSync(dirname(child.cwd)), realpathSync(tmpdir()));
   assert.equal(existsSync(child.cwd), false);
