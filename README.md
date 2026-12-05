@@ -1,6 +1,6 @@
 # vibe-usage
 
-Track your AI coding tool token usage and sync to [VibeCafé](https://vibefriends.com).
+Track your AI coding tool token usage and sync to [VibeFriends](https://vibefriends.com).
 
 ## Quick Start
 
@@ -153,7 +153,7 @@ To relabel old history, the maintainer needs the old bucket keys, raw per-tool t
 - Parses local session logs from each AI coding tool
 - Aggregates token usage into 30-minute buckets
 - Extracts session metadata where the source safely exposes user/assistant timing: model time, total duration, and message counts. Model time counts only the time a model spends on its replies: each reply from the moment its request went out to the moment it was written, at most 30 seconds plus one second per 20 output tokens (2 minutes for tools that record no per-reply output tokens). Running tools, waiting for a tool or a sub-agent, and idle time between prompts are not counted. Alma intentionally emits buckets only; Cindy's daily-ledger augmentation adds no timing data to the native Codex/pi sessions because doing so would require reading Cindy chat records.
-- Uploads buckets + sessions to your VibeCafé dashboard (always gzip-compressed, ~94% smaller)
+- Uploads buckets + sessions to your VibeFriends dashboard (always gzip-compressed, ~94% smaller)
 - Mac App 仅在已链接账号、开启同步且有用量数据要上传时，随数据上传当前界面样式，用来统计新旧外观各有多少人在用。
 - Uploads model time per 5 minutes: for each tool, project name and computer name, how many seconds of model time each 5-minute slot of a half-hour holds (numbers only, no content; with project names hidden the project is `unknown`). The dashboard uses them to show active time (any model working, counted once however many run at the same time), AI work time (every session's model time added up) and how many agents ran at once on average. Sent only when the server's settings ask for it
 - Incremental upload: every parser emits a complete local snapshot, then only buckets/sessions that are new or changed since the last successful upload are sent — a quiet machine uploads nothing. Upload state remains in `~/.vibe-usage/state.json`; failed or still-indexing parsers retain their prior state, while deleted local logs are pruned. Deleting the state file triggers a one-time full re-upload, and `reset` clears it automatically after deleting cloud data
