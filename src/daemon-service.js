@@ -541,19 +541,93 @@ export function daemonSummary() {
   };
 }
 
-function unescapeXml(value) {
-  return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+const XML_NAMED_REFERENCES = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+
+// The text of one plist <string>, decoded in a single pass: the five named
+// references and numeric ones (`&#45;`, `&#x4E2D;` -- plistlib, for one, writes
+// characters that way). `null` when it holds anything else starting with `&`
+// (an unknown or invalid reference), which the caller treats as unknown.
+function decodeXmlText(value) {
+  let invalid = false;
+  const decoded = value.replace(/&(?:#([0-9]+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));|&/g, (match, dec, hex, named) => {
+    if (named) return XML_NAMED_REFERENCES[named];
+    const code = dec !== undefined ? Number(dec) : hex !== undefined ? parseInt(hex, 16) : NaN;
+    if (code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) return String.fromCodePoint(code);
+    invalid = true;
+    return match;
+  });
+  return invalid ? null : decoded;
+}
+
+// One word of a systemd command line: unquoted, or wholly in single or double
+// quotes. Escapes, specifiers (`%h`) and variables (`$X`) are not interpreted
+// here, so a word that uses them makes the line unknown.
+const SYSTEMD_WORD = /(?:"([^"\\%$]*)"|'([^'\\%$]*)'|([^\s"'\\%$]+))(?=\s|$)/y;
+
+function systemdWords(value) {
+  const words = [];
+  let index = 0;
+  while (index < value.length) {
+    if (/\s/.test(value[index])) {
+      index++;
+      continue;
+    }
+    SYSTEMD_WORD.lastIndex = index;
+    const match = SYSTEMD_WORD.exec(value);
+    if (!match) return null;
+    words.push(match[1] ?? match[2] ?? match[3]);
+    index = SYSTEMD_WORD.lastIndex;
+  }
+  return words;
+}
+
+function systemdArgv(text) {
+  const lines = text.split(/\r?\n/);
+  // A continued line could carry more of the command than this line shows.
+  if (lines.some(line => /\\\s*$/.test(line))) return null;
+  const exec = lines.filter(line => /^\s*ExecStart\s*=/.test(line));
+  if (exec.length !== 1) return null;
+  return systemdWords(exec[0].replace(/^\s*ExecStart\s*=/, '').trim());
+}
+
+function launchdArgv(text) {
+  // `Program` would replace the executable that ProgramArguments names.
+  if (/<key>Program<\/key>/.test(text)) return null;
+  const blocks = [...text.matchAll(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/g)];
+  if (blocks.length !== 1) return null;
+  const body = blocks[0][1];
+  // Only <string> elements: another type, a comment or CDATA is not ours.
+  if (body.replace(/<string>[^<]*<\/string>/g, '').trim() !== '') return null;
+  const argv = [...body.matchAll(/<string>([^<]*)<\/string>/g)].map(match => decodeXmlText(match[1]));
+  return argv.includes(null) ? null : argv;
+}
+
+/**
+ * The files a launchd / systemd service starts, from the two invocations this
+ * CLI has ever generated (`serviceArgv()`): npx mode
+ * `[<npx>, --yes, @vibe-cafe/vibe-usage[@<version>], daemon]` -> the npx;
+ * pinned `[<runtime>, <bin>, daemon]` -> both, every path absolute. Anything
+ * else -- a prefix such as `-` or `@`, a shell, `env`, extra runtime flags --
+ * was written or edited by hand and is unknown (`null`): a sync then keeps
+ * waiting for that service rather than calling it broken (#238).
+ */
+export function generatedLaunchPaths(argv) {
+  if (!Array.isArray(argv)) return null;
+  const absolute = value => typeof value === 'string' && posixPath.isAbsolute(value);
+  if (argv.length === 4 && absolute(argv[0]) && argv[1] === '--yes'
+    && /^@vibe-cafe\/vibe-usage(?:@\S+)?$/.test(argv[2]) && argv[3] === 'daemon') {
+    return [argv[0]];
+  }
+  if (argv.length === 3 && absolute(argv[0]) && absolute(argv[1]) && argv[2] === 'daemon') {
+    return [argv[0], argv[1]];
+  }
+  return null;
 }
 
 /**
  * The files an installed unit starts, read back from the unit text: the npx
  * binary in npx mode, the runtime and the bin script when pinned. `null` when
- * the text has no recognizable invocation.
+ * the text holds no invocation in a form this CLI generates.
  */
 export function launchPathsFromText(plat, text) {
   if (plat === 'taskscheduler') {
@@ -561,24 +635,19 @@ export function launchPathsFromText(plat, text) {
     if (!invocation) return null;
     return invocation.mode === 'npx' ? [invocation.npxPath] : [invocation.runtimePath, invocation.binPath];
   }
-  let argv = null;
-  if (plat === 'launchd') {
-    const block = text.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/);
-    if (block) argv = [...block[1].matchAll(/<string>([^<]*)<\/string>/g)].map(match => unescapeXml(match[1]));
-  } else if (plat === 'systemd') {
-    const line = text.match(/^ExecStart=(.+)$/m);
-    if (line) argv = line[1].trim().split(/\s+/);
-  }
-  if (!argv?.length) return null;
-  return installedModeFromText(text) === 'npx' ? [argv[0]] : argv.slice(0, 2);
+  if (plat === 'launchd') return generatedLaunchPaths(launchdArgv(text));
+  if (plat === 'systemd') return generatedLaunchPaths(systemdArgv(text));
+  return null;
 }
 
 /**
  * Registered launch paths that no longer exist (e.g. the versioned node an
  * upgrade deleted): `[]` when all are there, `null` when the unit cannot be
- * read or parsed. A service with a missing path cannot start at all.
+ * read, is not in a generated form, or (systemd) has a drop-in directory that
+ * may override its command. A service with a missing path cannot start at all.
  */
 export function missingLaunchPaths(plat, paths, exists = existsSync) {
+  if (plat === 'systemd' && exists(`${paths.file}.d`)) return null;
   let text;
   try {
     text = readFileSync(plat === 'taskscheduler' ? paths.cmd : paths.file, 'utf-8');
@@ -590,6 +659,7 @@ export function missingLaunchPaths(plat, paths, exists = existsSync) {
 }
 
 const REINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon install';
+const UNINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon uninstall';
 
 // How an installed service starts the daemon, read back from the unit itself
 // so `status` tells the truth about machines set up by older versions. The
@@ -768,9 +838,9 @@ function status() {
     else if (mode === 'pinned') console.log(dim('  运行方式: 固定路径（升级后需 daemon uninstall 再重跑一条命令）'));
     const missing = missingLaunchPaths(plat, paths);
     if (missing?.length) {
-      console.log(warn('后台服务的启动路径已失效，下次启动时（如重启电脑后）会失败；正在运行的后台进程可能还在跑。'));
+      console.log(warn('后台服务已失效：登记的启动路径不存在，下次启动时（如重启电脑后）会失败；已在运行的旧后台进程可能还能撑到那时。'));
       for (const path of missing) console.log(dim(`  找不到: ${path}`));
-      console.log(dim(`  常见于升级或卸载 Node 之后。运行 \`${REINSTALL_COMMAND}\` 重新注册。`));
+      console.log(dim(`  常见于升级或卸载 Node、删掉旧安装之后。要后台同步，运行 \`${REINSTALL_COMMAND}\` 重新安装；只用桌面端，运行 \`${UNINSTALL_COMMAND}\` 删除。`));
     }
   };
 

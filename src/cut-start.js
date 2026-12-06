@@ -13,9 +13,10 @@ export function splitBucketKey(key) {
 
 /**
  * Where a per-machine attribution cut goes, from this machine's own upload
- * state: `undefined` (this run may not choose one -- a background service is
- * installed and this is not it, so an older resident collector may still be
- * uploading), the end of the current half hour right after the upload identity
+ * state: `undefined` (this run may not choose one -- a background service that
+ * can still start is installed and this is not it, so an older resident
+ * collector may still be uploading; the caller decides "can still start"), the
+ * end of the current half hour right after the upload identity
  * changed (the local state no longer says what the account already holds), the
  * end of the latest uploaded window of `sources`, or 'none' (nothing uploaded:
  * all local history).

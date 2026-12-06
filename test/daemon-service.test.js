@@ -488,7 +488,86 @@ test('launch paths are read back from every generated unit form', () => {
   for (const plat of ['launchd', 'systemd', 'taskscheduler']) assert.equal(launchPathsFromText(plat, 'not a unit'), null);
 });
 
-test('missing launch paths: none, some, or unknown when the unit is unreadable', () => {
+test('only the generated invocations are read; anything hand-written is unknown, not broken (#238)', () => {
+  // systemd strips quotes: a quoted path with a space is the same generated form.
+  const unit = execStart => generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace(/^ExecStart=.*$/m, () => `ExecStart=${execStart}`);
+  assert.deepEqual(launchPathsFromText('systemd', unit('"/usr/bin/node" "/opt/my vibe/bin.js" daemon')), ['/usr/bin/node', '/opt/my vibe/bin.js']);
+  assert.deepEqual(launchPathsFromText('systemd', unit("'/usr/bin/node' '/opt/vibe/bin.js' daemon")), ['/usr/bin/node', '/opt/vibe/bin.js']);
+  // npx with a pinned version, or none, is still npx: only the npx is a launch path.
+  for (const spec of ['@vibe-cafe/vibe-usage@0.15.0', '@vibe-cafe/vibe-usage']) {
+    assert.deepEqual(launchPathsFromText('systemd', unit(`/usr/bin/npx --yes ${spec} daemon`)), ['/usr/bin/npx']);
+  }
+  for (const execStart of [
+    '-/usr/bin/node /opt/vibe/bin.js daemon', '@/usr/bin/node node /opt/vibe/bin.js daemon',
+    '/usr/bin/node --use-env-proxy /opt/vibe/bin.js daemon', '/usr/bin/env node /opt/vibe/bin.js daemon',
+    "/bin/sh -c '/usr/bin/node /opt/vibe/bin.js daemon'", '/usr/bin/node /opt/vibe/bin.js daemon --verbose',
+    '%h/node /opt/vibe/bin.js daemon', '$NODE /opt/vibe/bin.js daemon', '/usr/bin/node /opt/vi\\x20be/bin.js daemon',
+    '"/usr/bin/node"/x /opt/vibe/bin.js daemon', 'node /opt/vibe/bin.js daemon', '/usr/bin/npx --yes other-package daemon',
+  ]) assert.equal(launchPathsFromText('systemd', unit(execStart)), null, execStart);
+  assert.equal(launchPathsFromText('systemd', unit('\nExecStart=/usr/bin/node /opt/vibe/bin.js daemon')), null, 'reset and redefined');
+  assert.equal(launchPathsFromText('systemd', unit('/usr/bin/node \\\n  /opt/vibe/bin.js daemon')), null, 'continued line');
+
+  const plist = argv => generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace(
+    /(<key>ProgramArguments<\/key>\s*<array>)[\s\S]*?(<\/array>)/, (_, open, close) => `${open}${argv}${close}`);
+  const strings = (...args) => plist(args.map(arg => `<string>${arg}</string>`).join('\n'));
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/npx', '--yes', '@vibe-cafe/vibe-usage@0.15.0', 'daemon')), ['/usr/bin/npx']);
+  for (const text of [
+    strings('/usr/bin/node', '--use-env-proxy', '/opt/vibe/bin.js', 'daemon'),
+    strings('/usr/bin/env', 'node', '/opt/vibe/bin.js', 'daemon'),
+    strings('/bin/sh', '-c', '/usr/bin/node /opt/vibe/bin.js daemon'),
+    strings('/usr/bin/node', '/opt/vibe/bin.js'),
+    plist('<string>/usr/bin/node</string><integer>1</integer><string>/opt/vibe/bin.js</string><string>daemon</string>'),
+    plist('<string>/usr/bin/node</string><!-- edited --><string>/opt/vibe/bin.js</string><string>daemon</string>'),
+    generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace('<key>ProgramArguments</key>', '<key>Program</key>\n    <string>/usr/local/bin/node</string>\n    <key>ProgramArguments</key>'),
+  ]) assert.equal(launchPathsFromText('launchd', text), null, text);
+
+  // XML character references are decoded once; one that cannot be is unknown.
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/opt/vibe&#45;usage/bin&#x2E;js', 'daemon')), ['/usr/bin/node', '/opt/vibe-usage/bin.js']);
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/Users/a/&#20013;&#25991;/vibe-usage.js', 'daemon')), ['/usr/bin/node', '/Users/a/中文/vibe-usage.js']);
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/opt/a&amp;#45;b.js', 'daemon')), ['/usr/bin/node', '/opt/a&#45;b.js']);
+  for (const bad of ['&#0;', '&#x110000;', '&#xD800;', '&nbsp;', 'a&b']) {
+    assert.equal(launchPathsFromText('launchd', strings('/usr/bin/node', `/opt/${bad}.js`, 'daemon')), null, bad);
+  }
+});
+
+// launchd and systemd units hold POSIX paths and exist only on macOS / Linux;
+// on Windows a temp directory is no such path, so these read real files there.
+const posixUnits = process.platform === 'win32' ? 'launchd / systemd units hold POSIX paths' : false;
+
+test('a systemd drop-in directory or a plist with character references, on a real filesystem (#238)', { skip: posixUnits }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-dropin-'));
+  try {
+    // A systemd drop-in may override ExecStart, so the main file alone cannot tell.
+    const file = join(root, 'vibe-usage.service');
+    writeFileSync(file, generateSystemdUnit(join(root, 'gone-node'), join(root, 'gone.js'), undefined, {}));
+    assert.equal(missingLaunchPaths('systemd', { file }).length, 2);
+    mkdirSync(`${file}.d`);
+    assert.equal(missingLaunchPaths('systemd', { file }), null);
+    // A healthy service whose plist writes a non-ASCII directory as numeric references.
+    const script = join(root, '中文', 'vibe-usage.js');
+    mkdirSync(dirname(script));
+    writeFileSync(script, '');
+    const encoded = [...script].map(char => (char.codePointAt(0) > 127 || char === '-' ? `&#${char.codePointAt(0)};` : char)).join('');
+    const plist = join(root, 'service.plist');
+    writeFileSync(plist, generateLaunchdPlist(process.execPath, script, undefined, {}).replace(`<string>${script}</string>`, () => `<string>${encoded}</string>`));
+    assert.ok(readFileSync(plist, 'utf8').includes('&#20013;'));
+    assert.deepEqual(missingLaunchPaths('launchd', { file: plist }), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('missing launch paths are unknown when the unit is absent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-launch-'));
+  try {
+    for (const plat of ['launchd', 'systemd']) assert.equal(missingLaunchPaths(plat, { file: join(root, 'absent') }), null);
+    assert.equal(missingLaunchPaths('taskscheduler', { cmd: join(root, 'absent.cmd') }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('missing launch paths: none, some, or unknown when the unit is unreadable', { skip: posixUnits }, () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-launch-'));
   try {
     const node = join(root, 'node');
@@ -566,14 +645,14 @@ test('daemon status reports a registered launch path that no longer exists', { s
       { mode: 'npx', npxPath: goneNpx, nodeDir: dirname(goneNpx) });
     const broken = run('daemon', 'status');
     assert.equal(broken.status, 0, broken.stderr);
-    assert.match(broken.stdout, /后台服务的启动路径已失效，下次启动时（如重启电脑后）会失败/);
+    assert.match(broken.stdout, /后台服务已失效：登记的启动路径不存在，下次启动时（如重启电脑后）会失败；已在运行的旧后台进程可能还能撑到那时/);
     assert.ok(broken.stdout.includes(goneNpx), broken.stdout);
-    assert.match(broken.stdout, /daemon install` 重新注册/);
+    assert.match(broken.stdout, /daemon install` 重新安装；只用桌面端，运行 `npx @vibe-cafe\/vibe-usage daemon uninstall` 删除/);
 
     writeUnit(unitFile, process.execPath, bin);
     const healthy = run('daemon', 'status');
     assert.equal(healthy.status, 0, healthy.stderr);
-    assert.doesNotMatch(healthy.stdout, /启动路径已失效/);
+    assert.doesNotMatch(healthy.stdout, /后台服务已失效/);
   });
 });
 

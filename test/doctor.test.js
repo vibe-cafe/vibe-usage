@@ -480,16 +480,16 @@ test('doctor reports an installed service whose launch path is gone', {
       assertContract(broken);
       assert.deepEqual(broken.daemon, { platform: launchd ? 'launchd' : 'systemd', installed: true, mode: 'npx', launchPathExists: false });
       const text = renderDoctorText(broken);
-      assert.match(text, /后台：CLI 后台服务：已安装（[^\n]*） · 后台服务的启动路径已失效，下次启动时会失败[^\n]*daemon install` 重新注册/);
+      assert.match(text, /后台：CLI 后台服务：已安装（[^\n]*） · 后台服务已失效：登记的启动路径不存在，下次启动时会失败（[^\n]*已在运行的旧进程可能还能撑到那时）[^\n]*daemon install` 重新安装；只用桌面端，运行 `npx @vibe-cafe\/vibe-usage daemon uninstall` 删除/);
       const plain = (await execFileAsync(process.execPath, [bin, 'doctor'], { env })).stdout;
-      assert.match(plain, /后台服务的启动路径已失效，下次启动时会失败/);
+      assert.match(plain, /后台服务已失效：登记的启动路径不存在，下次启动时会失败/);
       assert.ok(!plain.includes(root), 'no temporary path in the report');
 
       writeFileSync(unitFile, generate(process.execPath, bin, undefined, {}));
       const healthy = JSON.parse((await execFileAsync(process.execPath, [bin, 'doctor', '--json'], { env })).stdout);
       assert.equal(healthy.daemon.launchPathExists, true);
       assert.equal(healthy.daemon.mode, 'pinned');
-      assert.doesNotMatch(renderDoctorText(healthy), /启动路径已失效/);
+      assert.doesNotMatch(renderDoctorText(healthy), /后台服务已失效/);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });

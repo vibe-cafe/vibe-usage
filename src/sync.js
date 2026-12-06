@@ -15,7 +15,7 @@ import { extraRootList } from './extra-roots.js';
 import { bucketStartRange, planKikiMigration } from './kiki-migration.js';
 import { MAGPIE_SOURCES, chooseMagpieStartAt, planMagpieMigration } from './magpie-migration.js';
 import { createMagpieContext } from './parsers/magpie.js';
-import { isDaemonInstalled } from './daemon-service.js';
+import { isDaemonInstalled, isDaemonLaunchBroken } from './daemon-service.js';
 import {
   CODEX_ULTRAFAST_ALL_HISTORY, CODEX_ULTRAFAST_HOLD_FAILURE, CODEX_ULTRAFAST_HOLD_WARNING,
   proposeCodexUltrafastStart, resolveCodexUltrafastCut,
@@ -411,9 +411,12 @@ async function runSyncPasses({
   // and avoid re-uploading already-known history under a different model id).
   const state = loadState(identity);
   // Asked by both cut rules below, at most once per sync and only if one of
-  // them needs it: on Windows the answer is a PowerShell call.
+  // them needs it: on Windows the answer is a PowerShell call. Only a service
+  // that can still start counts (#238): one whose registered node/npx/bin is
+  // gone never runs a `surface=daemon` sync, so waiting for it kept the cuts
+  // unset for good. A unit that cannot be read or parsed still counts.
   let daemonInstalledAnswer;
-  const daemonInstalled = () => (daemonInstalledAnswer ??= isDaemonInstalled());
+  const daemonInstalled = () => (daemonInstalledAnswer ??= isDaemonInstalled() && !isDaemonLaunchBroken());
   const magpie = createMagpieContext({
     startAt: config.magpieStartAt,
     onPossible() {
