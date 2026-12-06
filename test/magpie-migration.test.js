@@ -261,6 +261,46 @@ test('an installed daemon leaves manual sync unrenamed until a daemon run sets t
   assert.equal(received.length, 1);
 });
 
+const servicePlatform = process.platform === 'darwin' ? 'launchd'
+  : process.platform === 'linux' && existsSync('/run/systemd/system') ? 'systemd' : null;
+async function writeService(f, script) {
+  const { generateLaunchdPlist, generateSystemdUnit } = await import('../src/daemon-service.js');
+  const file = servicePlatform === 'launchd'
+    ? join(f.root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist')
+    : join(f.root, '.config', 'systemd', 'user', 'vibe-usage.service');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, (servicePlatform === 'launchd' ? generateLaunchdPlist : generateSystemdUnit)(process.execPath, script, undefined, {}));
+}
+
+test('a service whose launch path is gone no longer holds the cut back (#238)', { skip: !servicePlatform }, async t => {
+  const f = fixture(t);
+  const { apiUrl, received } = await server(t, f);
+  f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host' });
+  seedOmp(f); seedLedger(f);
+  const command = surface => restrict(['omp']) + `const { runSync } = await import('./src/sync.js'); await runSync({ quiet: true, surface: '${surface}', throws: true });`;
+  // A service that can still start: the app waits for it, as before.
+  await writeService(f, join(process.cwd(), 'bin', 'vibe-usage.js'));
+  await f.run(command('mac-app'));
+  assert.equal(f.read('config.json').magpieStartAt, undefined);
+  assert.deepEqual(received.flatMap(p => p.buckets).map(b => b.model), ['group/lab']);
+  // Its CLI script is deleted ("Cannot find module"): it never runs a daemon
+  // sync again, so the app sets the cut after what was uploaded unrenamed.
+  await writeService(f, join(f.root, 'gone', 'bin', 'vibe-usage.js'));
+  const cut = await f.run(command('mac-app'));
+  assert.match(cut.stderr, /已确定切点 2026-11-05T09:30:00.000Z/);
+  assert.equal(f.read('config.json').magpieStartAt, NEXT);
+  assert.equal(received.length, 1, 'the uploaded window keeps its original name');
+  // New usage after the cut is restored; the old window is not re-sent.
+  const later = '2026-11-05T09:40:00Z';
+  writeFileSync(join(f.env.VIBE_USAGE_OMP_SESSION_DIRS, 'session.jsonl'), readFileSync(join(f.env.VIBE_USAGE_OMP_SESSION_DIRS, 'session.jsonl'), 'utf8')
+    + JSON.stringify({ type: 'message', id: 'reply-later', timestamp: later, message: { role: 'assistant', provider: 'magpie', model: 'group/lab',
+      responseId: 'reply-later', usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 0 } } }) + '\n');
+  writeFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, readFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, 'utf8') + JSON.stringify({ t: later, agent: 'omp',
+    provider: 'deepseek', model: 'deepseek-flash', response_id: 'reply-later', status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0 }) + '\n');
+  await f.run(command('cli'));
+  assert.deepEqual(received.slice(1).flatMap(p => p.buckets).map(b => `${b.model}@${b.bucketStart}`), [`magpie/deepseek/deepseek-flash@${NEXT}`]);
+});
+
 test('init preserves a dated or none cut while rebuilding config', async t => {
   const f = fixture(t);
   const { apiUrl } = await server(t, f);

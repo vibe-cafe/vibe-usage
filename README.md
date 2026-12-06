@@ -154,6 +154,7 @@ To relabel old history, the maintainer needs the old bucket keys, raw per-tool t
 - Aggregates token usage into 30-minute buckets
 - Extracts session metadata where the source safely exposes user/assistant timing: model time, total duration, and message counts. Model time counts only the time a model spends on its replies: each reply from the moment its request went out to the moment it was written, at most 30 seconds plus one second per 20 output tokens (2 minutes for tools that record no per-reply output tokens). Running tools, waiting for a tool or a sub-agent, and idle time between prompts are not counted. Alma intentionally emits buckets only; Cindy's daily-ledger augmentation adds no timing data to the native Codex/pi sessions because doing so would require reading Cindy chat records.
 - Uploads buckets + sessions to your VibeFriends dashboard (always gzip-compressed, ~94% smaller)
+- Codex Ultrafast cut: every sync's settings request tells our server this computer's name (`hostname`) so it can answer with the computer's Ultrafast cut. While there is none, one sync per computer posts a proposed cut (a timestamp, the computer name and the same client details an upload carries) to `/api/usage/codex-ultrafast-start`; the server keeps the first one. From the cut on, Codex usage on the Ultrafast tier uploads as `<model>-ultrafast` and is priced at that rate. Both requests go only to our own server, authenticate only with your `vbu_` key (never an AI-vendor account), and follow the same proxy rules as uploads. With a background service that can still start, only that service registers, as for the Magpie cut
 - Mac App 仅在已链接账号、开启同步且有用量数据要上传时，随数据上传当前界面样式，用来统计新旧外观各有多少人在用。
 - Uploads model time per 5 minutes: for each tool, project name and computer name, how many seconds of model time each 5-minute slot of a half-hour holds (numbers only, no content; with project names hidden the project is `unknown`). The dashboard uses them to show active time (any model working, counted once however many run at the same time), AI work time (every session's model time added up) and how many agents ran at once on average. Sent only when the server's settings ask for it
 - Incremental upload: every parser emits a complete local snapshot, then only buckets/sessions that are new or changed since the last successful upload are sent — a quiet machine uploads nothing. Upload state remains in `~/.vibe-usage/state.json`; failed or still-indexing parsers retain their prior state, while deleted local logs are pruned. Deleting the state file triggers a one-time full re-upload, and `reset` clears it automatically after deleting cloud data
@@ -309,8 +310,9 @@ names and continue updating; records at or after it can be restored. `init`
 preserves the cut. An established cut cannot be moved to another time.
 
 **Upgrade every collector and keep `state.json` before upgrading.** If a
-background service is installed, only a sync from the daemon itself can set
-the automatic cut. After upgrading, restart it or reboot your computer:
+background service that can still start is installed, only a sync from the
+daemon itself can set the automatic cut. After upgrading, restart it or reboot
+your computer:
 
 ```bash
 npx @vibe-cafe/vibe-usage daemon restart
@@ -319,12 +321,19 @@ npx @vibe-cafe/vibe-usage daemon restart
 npx @vibe-cafe/vibe-usage config set magpieStartAt 2026-11-06T12:30:00Z
 ```
 
+A service whose registered launch path is gone (`daemon status` and `doctor`
+report 「后台服务已失效」) can never start, so it does not hold the cut back: the
+next desktop-app or terminal sync sets it. Remove such a service with
+`daemon uninstall`, or replace it with `daemon install`.
+
 `config set magpieStartAt none` is always allowed and saves `none` as a value.
 Use it only if this machine has never uploaded the original model names:
 otherwise restoring historical names can double-count usage. To rebuild
 history, `reset` first deletes cloud data, then clears local upload state and
-the cut, and finally re-uploads available logs. With an installed service, the
-immediate re-upload uses original names until the daemon sets a new cut.
+the cut, and finally re-uploads available logs. With a working installed
+service, the immediate re-upload uses original names until the daemon sets a
+new cut; to restore the history, run `daemon uninstall` before `reset` (and
+`daemon install` afterwards if you want the service back).
 
 For windows that still contain at least one current row, if a previously
 uploaded `magpie/` row disappears, or a new one would replace a missing original
@@ -447,7 +456,7 @@ npx @vibe-cafe/vibe-usage daemon install    # only needed after --no-daemon, uni
 
 **How the service starts the CLI.** When you ran the CLI through `npx`, the service is registered as `npx --yes @vibe-cafe/vibe-usage@latest daemon`, so it survives `npm cache clean` and picks up the newest release at every login. When the CLI was installed globally (`npm install -g @vibe-cafe/vibe-usage`) or run from a checkout, the service pins that exact `node <bin> daemon` path instead — upgrade the package and `daemon restart` to pick up a new version. `daemon status` prints which of the two forms a machine has. A service installed by a CLI older than 0.10.25 keeps its pinned npx-cache path; to switch it to the self-updating form run `daemon uninstall` and then the bare command once.
 
-**After upgrading Node.** When your `PATH` has a stable entry pointing at the very same `node` binary — e.g. Homebrew's `/opt/homebrew/bin/node`, which `brew upgrade` re-points — the service is registered with that entry and the `npx` next to it, so an upgrade does not break it. Without such an entry (nvm, fnm, Volta and similar version managers) it still records the versioned path, as does any service installed by an older CLI; removing that Node version then breaks the service. `daemon status` and `doctor` warn when a registered path is gone: the service fails the next time it starts, even if a daemon that was already running keeps syncing until then. 升级 Node 后如果后台同步停了，运行 `npx @vibe-cafe/vibe-usage daemon install` 重新注册。
+**After upgrading Node.** When your `PATH` has a stable entry pointing at the very same `node` binary — e.g. Homebrew's `/opt/homebrew/bin/node`, which `brew upgrade` re-points — the service is registered with that entry and the `npx` next to it, so an upgrade does not break it. Without such an entry (nvm, fnm, Volta and similar version managers) it still records the versioned path, as does any service installed by an older CLI; removing that Node version then breaks the service. `daemon status` and `doctor` warn when a registered path is gone: the service fails the next time it starts, even if a daemon that was already running keeps syncing until then. 升级 Node 后如果后台同步停了，运行 `npx @vibe-cafe/vibe-usage daemon install` 重新注册；只用桌面 App 的话，也可以运行 `npx @vibe-cafe/vibe-usage daemon uninstall` 删掉它。
 
 **Foreground mode** (no service, Ctrl+C to stop):
 

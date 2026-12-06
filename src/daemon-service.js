@@ -590,6 +590,7 @@ export function missingLaunchPaths(plat, paths, exists = existsSync) {
 }
 
 const REINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon install';
+const UNINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon uninstall';
 
 // How an installed service starts the daemon, read back from the unit itself
 // so `status` tells the truth about machines set up by older versions. The
@@ -768,9 +769,9 @@ function status() {
     else if (mode === 'pinned') console.log(dim('  运行方式: 固定路径（升级后需 daemon uninstall 再重跑一条命令）'));
     const missing = missingLaunchPaths(plat, paths);
     if (missing?.length) {
-      console.log(warn('后台服务的启动路径已失效，下次启动时（如重启电脑后）会失败；正在运行的后台进程可能还在跑。'));
+      console.log(warn('后台服务已失效：登记的启动路径不存在，下次启动时（如重启电脑后）会失败；已在运行的旧后台进程可能还能撑到那时。'));
       for (const path of missing) console.log(dim(`  找不到: ${path}`));
-      console.log(dim(`  常见于升级或卸载 Node 之后。运行 \`${REINSTALL_COMMAND}\` 重新注册。`));
+      console.log(dim(`  常见于升级或卸载 Node、删掉旧安装之后。要后台同步，运行 \`${REINSTALL_COMMAND}\` 重新安装；只用桌面端，运行 \`${UNINSTALL_COMMAND}\` 删除。`));
     }
   };
 

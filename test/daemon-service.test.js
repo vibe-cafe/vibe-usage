@@ -566,14 +566,14 @@ test('daemon status reports a registered launch path that no longer exists', { s
       { mode: 'npx', npxPath: goneNpx, nodeDir: dirname(goneNpx) });
     const broken = run('daemon', 'status');
     assert.equal(broken.status, 0, broken.stderr);
-    assert.match(broken.stdout, /后台服务的启动路径已失效，下次启动时（如重启电脑后）会失败/);
+    assert.match(broken.stdout, /后台服务已失效：登记的启动路径不存在，下次启动时（如重启电脑后）会失败；已在运行的旧后台进程可能还能撑到那时/);
     assert.ok(broken.stdout.includes(goneNpx), broken.stdout);
-    assert.match(broken.stdout, /daemon install` 重新注册/);
+    assert.match(broken.stdout, /daemon install` 重新安装；只用桌面端，运行 `npx @vibe-cafe\/vibe-usage daemon uninstall` 删除/);
 
     writeUnit(unitFile, process.execPath, bin);
     const healthy = run('daemon', 'status');
     assert.equal(healthy.status, 0, healthy.stderr);
-    assert.doesNotMatch(healthy.stdout, /启动路径已失效/);
+    assert.doesNotMatch(healthy.stdout, /后台服务已失效/);
   });
 });
 

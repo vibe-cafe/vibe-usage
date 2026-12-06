@@ -20,6 +20,7 @@ import { gunzipSync } from 'node:zlib';
 import {
   MODEL, W1000, W1030, W1100, at, mixedSession, tokenCount, turnContext, usage, ULTRAFAST_TIER_VALUE,
 } from './fixtures/codex-ultrafast/rollout.js';
+import { generateLaunchdPlist, generateSystemdUnit } from '../src/daemon-service.js';
 
 const exec = promisify(execFile);
 const UF = `${MODEL}-ultrafast`;
@@ -215,12 +216,20 @@ function machine(t, server) {
         const { runReset } = await import('./src/reset.js');
         await runReset(${JSON.stringify(args)}, { prompt: async () => 'y' });`);
     },
-    /** Pretend a background service is registered for this HOME. */
-    installService() {
-      for (const file of [
-        join(root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist'),
-        join(root, '.config', 'systemd', 'user', 'vibe-usage.service'),
-      ]) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, 'fixture'); }
+    /**
+     * Pretend a background service is registered for this HOME: a unit that
+     * cannot be parsed by default, or a generated one whose CLI script exists
+     * (`'working'`) or is gone (`'broken'`, #238).
+     */
+    installService(launch) {
+      const script = launch === 'working' ? join(process.cwd(), 'bin', 'vibe-usage.js') : join(root, 'gone', 'bin', 'vibe-usage.js');
+      for (const [file, generate] of [
+        [join(root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist'), generateLaunchdPlist],
+        [join(root, '.config', 'systemd', 'user', 'vibe-usage.service'), generateSystemdUnit],
+      ]) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, launch ? generate(process.execPath, script, undefined, {}) : 'fixture');
+      }
     },
     async serviceDetected() {
       const { stdout } = await run(`const { isDaemonInstalled } = await import('./src/daemon-service.js'); process.stdout.write(String(isDaemonInstalled()));`);
@@ -340,6 +349,32 @@ test('with a background service installed only the service registers; other coll
   assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100, [`${UF}@11:00`]: 9 });
   // The app falls back to its cached old CLI: refused, nothing changes.
   assert.equal(legacyUpload(server, [legacyBucket(W1100, 9)]).status, 409);
+  assert.equal(server.total(), 164);
+});
+
+test('a background service whose launch path is gone no longer keeps the registration waiting (#238)', async (t) => {
+  const server = await startServer(t);
+  const m = machine(t, server);
+  m.installService('working');
+  if (!await m.serviceDetected()) return t.skip('no supported service manager on this platform');
+  m.write(mixedSession());
+
+  // A service that can still start holds the registration back, as before.
+  await m.sync({ surface: 'cli' });
+  assert.equal(server.sent('POST', '/api/usage/codex-ultrafast-start').length, 0);
+  assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100 });
+
+  // The CLI script it starts is deleted ("Cannot find module"): it can never
+  // run a daemon sync again, so a desktop or terminal sync registers. The cut
+  // lands after what was uploaded merged; those windows are not split again.
+  m.installService('broken');
+  const registered = await m.sync({ surface: 'mac-app' });
+  assert.match(registered.stderr, /已登记这台设备的 Ultrafast 档位起点，2026-11-10T11:00:00.000Z 之前保持原名/);
+  assert.equal(server.cuts.get(HOST), W1100);
+  assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100 });
+  m.append([turnContext(at('11:05'), { model: MODEL, serviceTier: ULTRAFAST_TIER_VALUE }), tokenCount(at('11:06'), usage(9), 164)]);
+  await m.sync({ surface: 'cli' });
+  assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100, [`${UF}@11:00`]: 9 });
   assert.equal(server.total(), 164);
 });
 
