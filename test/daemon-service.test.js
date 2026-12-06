@@ -488,6 +488,52 @@ test('launch paths are read back from every generated unit form', () => {
   for (const plat of ['launchd', 'systemd', 'taskscheduler']) assert.equal(launchPathsFromText(plat, 'not a unit'), null);
 });
 
+test('only the generated invocations are read; anything hand-written is unknown, not broken (#238)', () => {
+  // systemd strips quotes: a quoted path with a space is the same generated form.
+  const unit = execStart => generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace(/^ExecStart=.*$/m, () => `ExecStart=${execStart}`);
+  assert.deepEqual(launchPathsFromText('systemd', unit('"/usr/bin/node" "/opt/my vibe/bin.js" daemon')), ['/usr/bin/node', '/opt/my vibe/bin.js']);
+  assert.deepEqual(launchPathsFromText('systemd', unit("'/usr/bin/node' '/opt/vibe/bin.js' daemon")), ['/usr/bin/node', '/opt/vibe/bin.js']);
+  // npx with a pinned version, or none, is still npx: only the npx is a launch path.
+  for (const spec of ['@vibe-cafe/vibe-usage@0.15.0', '@vibe-cafe/vibe-usage']) {
+    assert.deepEqual(launchPathsFromText('systemd', unit(`/usr/bin/npx --yes ${spec} daemon`)), ['/usr/bin/npx']);
+  }
+  for (const execStart of [
+    '-/usr/bin/node /opt/vibe/bin.js daemon', '@/usr/bin/node node /opt/vibe/bin.js daemon',
+    '/usr/bin/node --use-env-proxy /opt/vibe/bin.js daemon', '/usr/bin/env node /opt/vibe/bin.js daemon',
+    "/bin/sh -c '/usr/bin/node /opt/vibe/bin.js daemon'", '/usr/bin/node /opt/vibe/bin.js daemon --verbose',
+    '%h/node /opt/vibe/bin.js daemon', '$NODE /opt/vibe/bin.js daemon', '/usr/bin/node /opt/vi\\x20be/bin.js daemon',
+    '"/usr/bin/node"/x /opt/vibe/bin.js daemon', 'node /opt/vibe/bin.js daemon', '/usr/bin/npx --yes other-package daemon',
+  ]) assert.equal(launchPathsFromText('systemd', unit(execStart)), null, execStart);
+  assert.equal(launchPathsFromText('systemd', unit('\nExecStart=/usr/bin/node /opt/vibe/bin.js daemon')), null, 'reset and redefined');
+  assert.equal(launchPathsFromText('systemd', unit('/usr/bin/node \\\n  /opt/vibe/bin.js daemon')), null, 'continued line');
+
+  const plist = argv => generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace(
+    /(<key>ProgramArguments<\/key>\s*<array>)[\s\S]*?(<\/array>)/, (_, open, close) => `${open}${argv}${close}`);
+  const strings = (...args) => plist(args.map(arg => `<string>${arg}</string>`).join('\n'));
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/npx', '--yes', '@vibe-cafe/vibe-usage@0.15.0', 'daemon')), ['/usr/bin/npx']);
+  for (const text of [
+    strings('/usr/bin/node', '--use-env-proxy', '/opt/vibe/bin.js', 'daemon'),
+    strings('/usr/bin/env', 'node', '/opt/vibe/bin.js', 'daemon'),
+    strings('/bin/sh', '-c', '/usr/bin/node /opt/vibe/bin.js daemon'),
+    strings('/usr/bin/node', '/opt/vibe/bin.js'),
+    plist('<string>/usr/bin/node</string><integer>1</integer><string>/opt/vibe/bin.js</string><string>daemon</string>'),
+    plist('<string>/usr/bin/node</string><!-- edited --><string>/opt/vibe/bin.js</string><string>daemon</string>'),
+    generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace('<key>ProgramArguments</key>', '<key>Program</key>\n    <string>/usr/local/bin/node</string>\n    <key>ProgramArguments</key>'),
+  ]) assert.equal(launchPathsFromText('launchd', text), null, text);
+
+  // A systemd drop-in may override ExecStart, so the main file alone cannot tell.
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-dropin-'));
+  try {
+    const file = join(root, 'vibe-usage.service');
+    writeFileSync(file, generateSystemdUnit(join(root, 'gone-node'), join(root, 'gone.js'), undefined, {}));
+    assert.equal(missingLaunchPaths('systemd', { file }).length, 2);
+    mkdirSync(`${file}.d`);
+    assert.equal(missingLaunchPaths('systemd', { file }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('missing launch paths: none, some, or unknown when the unit is unreadable', () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-launch-'));
   try {

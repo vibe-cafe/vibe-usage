@@ -21,6 +21,7 @@ import {
   MODEL, W1000, W1030, W1100, at, mixedSession, tokenCount, turnContext, usage, ULTRAFAST_TIER_VALUE,
 } from './fixtures/codex-ultrafast/rollout.js';
 import { generateLaunchdPlist, generateSystemdUnit } from '../src/daemon-service.js';
+import { handEditedUnits } from './fixtures/service-units.js';
 
 const exec = promisify(execFile);
 const UF = `${MODEL}-ultrafast`;
@@ -218,10 +219,21 @@ function machine(t, server) {
     },
     /**
      * Pretend a background service is registered for this HOME: a unit that
-     * cannot be parsed by default, or a generated one whose CLI script exists
-     * (`'working'`) or is gone (`'broken'`, #238).
+     * cannot be parsed by default, a generated one whose CLI script exists
+     * (`'working'`) or is gone (`'broken'`, #238), or the given unit texts
+     * (`{ launchd, systemd }`).
      */
     installService(launch) {
+      if (launch && typeof launch === 'object') {
+        for (const [plat, text] of Object.entries(launch)) {
+          const file = plat === 'launchd'
+            ? join(root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist')
+            : join(root, '.config', 'systemd', 'user', 'vibe-usage.service');
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, text);
+        }
+        return;
+      }
       const script = launch === 'working' ? join(process.cwd(), 'bin', 'vibe-usage.js') : join(root, 'gone', 'bin', 'vibe-usage.js');
       for (const [file, generate] of [
         [join(root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist'), generateLaunchdPlist],
@@ -376,6 +388,26 @@ test('a background service whose launch path is gone no longer keeps the registr
   await m.sync({ surface: 'cli' });
   assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100, [`${UF}@11:00`]: 9 });
   assert.equal(server.total(), 164);
+});
+
+test('a service unit not in a generated form keeps the registration waiting, whatever it points at (#238)', async (t) => {
+  const plat = process.platform === 'darwin' ? 'launchd' : 'systemd';
+  const unitsFor = root => handEditedUnits({ node: process.execPath, script: join(process.cwd(), 'bin', 'vibe-usage.js'),
+    npx: join(root, 'nodebin', 'npx'), spacedScript: join(root, 'my tools', 'vibe-usage.js'), goneScript: join(root, 'gone', 'vibe-usage.js') })[plat];
+  for (const name of Object.keys(unitsFor('/x'))) {
+    const server = await startServer(t);
+    const m = machine(t, server);
+    for (const file of [join(m.root, 'nodebin', 'npx'), join(m.root, 'my tools', 'vibe-usage.js')]) {
+      mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, '');
+    }
+    m.installService({ [plat]: unitsFor(m.root)[name] });
+    if (!await m.serviceDetected()) return t.skip('no supported service manager on this platform');
+    m.write(mixedSession());
+    await m.sync({ surface: 'mac-app' });
+    assert.equal(server.sent('POST', '/api/usage/codex-ultrafast-start').length, 0, name);
+    assert.equal(server.sent('POST', '/api/usage/ingest').at(-1).payload.client.codexUltrafastStartAt, null, name);
+    assert.deepEqual(server.codex(), { [`${MODEL}@10:00`]: 55, [`${MODEL}@10:30`]: 100 }, name);
+  }
 });
 
 test('losing state.json and config.json, or changing the API key, never moves the cut or adds a key', async (t) => {

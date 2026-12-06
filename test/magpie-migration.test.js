@@ -301,6 +301,30 @@ test('a service whose launch path is gone no longer holds the cut back (#238)', 
   assert.deepEqual(received.slice(1).flatMap(p => p.buckets).map(b => `${b.model}@${b.bucketStart}`), [`magpie/deepseek/deepseek-flash@${NEXT}`]);
 });
 
+test('a service unit not in a generated form keeps the app waiting, whatever it points at (#238)', { skip: !servicePlatform }, async t => {
+  const { handEditedUnits } = await import('./fixtures/service-units.js');
+  const command = restrict(['omp']) + `const { runSync } = await import('./src/sync.js'); await runSync({ quiet: true, surface: 'mac-app', throws: true });`;
+  const unitsFor = root => handEditedUnits({ node: process.execPath, script: join(process.cwd(), 'bin', 'vibe-usage.js'),
+    npx: join(root, 'nodebin', 'npx'), spacedScript: join(root, 'my tools', 'vibe-usage.js'), goneScript: join(root, 'gone', 'vibe-usage.js') });
+  for (const name of Object.keys(unitsFor('/x')[servicePlatform])) {
+    const f = fixture(t);
+    const { apiUrl, received } = await server(t, f);
+    f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host' });
+    seedOmp(f); seedLedger(f);
+    for (const file of [join(f.root, 'nodebin', 'npx'), join(f.root, 'my tools', 'vibe-usage.js')]) {
+      mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, '');
+    }
+    const unitFile = servicePlatform === 'launchd'
+      ? join(f.root, 'Library', 'LaunchAgents', 'ai.vibecafe.vibe-usage.plist')
+      : join(f.root, '.config', 'systemd', 'user', 'vibe-usage.service');
+    mkdirSync(dirname(unitFile), { recursive: true });
+    writeFileSync(unitFile, unitsFor(f.root)[servicePlatform][name]);
+    await f.run(command);
+    assert.equal(f.read('config.json').magpieStartAt, undefined, name);
+    assert.deepEqual(received.flatMap(p => p.buckets).map(b => b.model), ['group/lab'], name);
+  }
+});
+
 test('init preserves a dated or none cut while rebuilding config', async t => {
   const f = fixture(t);
   const { apiUrl } = await server(t, f);

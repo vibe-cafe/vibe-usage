@@ -324,7 +324,9 @@ npx @vibe-cafe/vibe-usage config set magpieStartAt 2026-11-06T12:30:00Z
 A service whose registered launch path is gone (`daemon status` and `doctor`
 report 「后台服务已失效」) can never start, so it does not hold the cut back: the
 next desktop-app or terminal sync sets it. Remove such a service with
-`daemon uninstall`, or replace it with `daemon install`.
+`daemon uninstall`, or replace it with `daemon install`. Only service files in
+the form `daemon install` writes are judged; one edited by hand still counts
+as working, and the cut keeps waiting for it.
 
 `config set magpieStartAt none` is always allowed and saves `none` as a value.
 Use it only if this machine has never uploaded the original model names:
