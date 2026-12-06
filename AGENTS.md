@@ -428,8 +428,10 @@ Focused fixtures: `test/kiki.test.js`, `test/kiki-migration.test.js` and
 `grokSessionsDir()`, `antigravityConversationDirs()`, and `piSessionsDir()`.
 Hermes homes are checked with `inspectHermesHome()` in `hermes-roots.js`
 (readable `state.db` or `profiles/<name>/state.db` under the configured path).
+Kiki homes are checked with `inspectKikiHome()` in `kiki-roots.js` (a readable
+`<home>/sessions` directory, plus readable `session_index.jsonl` when present).
 The currently supported source ids are `antigravity`, `claude-code`, `codex`, `grok`,
-`opencode`, `pi-coding-agent`, and `hermes`.
+`opencode`, `pi-coding-agent`, `hermes`, and `kiki`.
 
 - **Config routing:** `config roots` lists `config.extraRoots` as JSON;
   `config add-root <source> <path>` validates and persists a normalized path;
@@ -450,7 +452,7 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `g
   the same records. Per source: OpenCode session id + message id, grok session
   id, pi message id, claude-code logical session id + request id, codex
   cross-file copy suppression, hermes session id + `(session, role, timestamp)`
-  message triple. Path-only dedup is not sufficient — it silently double-counts
+  message triple, kiki session + agent + allow-listed wire payload + occurrence. Path-only dedup is not sufficient — it silently double-counts
   every token of a copied store while the timing stream, grouped by session
   hash, still reports a single session, so the two tracks disagree (issue #118).
 - **Read failures:** a configured root that is missing, unreadable, or no longer
@@ -483,6 +485,7 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `g
 - Validation for #81 includes a read-only comparison against an actual default OpenCode store: buckets and sessions matched pre-change main exactly. Synthetic SQLite/JSON stores cover cross-root copying, model fallback, failures, and the full config → detection → parser route. No production upload was performed.
 
 - **Hermes roots (2026-10-07, PR #118):** `hermes` is an extra-root source driven by `extraRoots.hermes`; `inspectHermesHome()` in `hermes-roots.js` validates a configured home (a readable `state.db`, or at least one `profiles/<name>/state.db`), and a configured home that is missing or unreadable yields `skipped: true` with a warning rather than an empty success. Default discovery (`~/.hermes`, Windows `LOCALAPPDATA/hermes`) and `HERMES_HOME` stay additive and are never masked. Each profile is an independent store, and `profile` — `'default'` for `<home>/state.db`, else the directory name under `profiles/` — is the project label, which a copied home preserves. The parser applies the record-identity rule above: the `sessions` table holds cumulative per-session totals, so it keeps the richest row per session `id`, and the `messages` timing stream is deduped by `(session_id, role, timestamp)`. Verifying `state.db` by realpath only stops one file being read twice; a *copy* at a second path is a different path and is caught by the record rule instead. `HERMES_HOME` was already in `PRESERVED_SERVICE_ENV`, and extra roots live in `config.json`, which the daemon reads through `runSync`, so this needs no service-env change. Coverage: `test/hermes.test.js` (copied store, richest-copy-wins, symlinked root) and `test/hermes-discovery.test.js` (additive discovery, skip-on-missing).
+- **Kiki roots:** `kiki` is an extra-root source driven by `extraRoots.kiki`; `inspectKikiHome()` in `kiki-roots.js` validates a configured home (a readable `<home>/sessions` directory, plus readable `session_index.jsonl` when present). Missing or unreadable configured roots return `skipped: true` with a warning before parsing so prior Kiki state is never pruned and project keys never fall back silently. Default discovery (`~/.kiki`, `$KIKI_HOME`, `VIBE_USAGE_KIKI_DIR`) stays additive and precedes extra roots so first-copy attribution wins ties under `deduplicateCopies: true`; physical home paths and physical `sessions/` paths owned by Kimi Code or already scanned remain excluded via `independentKikiRoots()`. Coverage: `test/kiki.test.js`, `test/cli.test.js`, `test/warning-codes.test.js`.
 
 ## Architecture: Two-Track Data Model
 
@@ -821,6 +824,7 @@ Extra-root regression coverage:
 | `test/grok.test.js` | Default-plus-extra stores, copied sessions, missing/unreadable configured roots, `usage.json` ledger (1.0) incl. no-double-count with ACP usage, signals-based format canary |
 | `test/pi-compatible.test.js` | Extra-root layouts, overlapping paths, copied records, missing/unreadable roots |
 | `test/hermes-discovery.test.js`, `test/hermes.test.js` | Custom Hermes homes beside the default/`HERMES_HOME`, dedup, missing/unreadable roots |
+| `test/kiki.test.js` | Extra Kiki homes beside default/`$KIKI_HOME`, physical home & `sessions/` symlink/copy/Kimi-Code dedup, missing/unreadable roots and `session_index.jsonl` read failures |
 | `test/state.test.js` | Pruning only sources whose parsers succeeded |
 
 Run the focused checks locally:

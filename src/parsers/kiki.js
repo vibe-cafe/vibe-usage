@@ -1,4 +1,5 @@
-import { KIKI_SOURCE_ID, independentKikiRoots } from '../kiki-roots.js';
+import { KIKI_SOURCE_ID, independentKikiRoots, inspectKikiHome, resolveKikiRoots } from '../kiki-roots.js';
+import { normalizeExtraRoot } from '../extra-roots.js';
 import { parseCurrentKimiRoots } from './kimi-code.js';
 import { resolveKimiCodeRoots } from '../kimi-roots.js';
 
@@ -20,10 +21,42 @@ export function normalizeKikiModel(model, prefixes = KIKI_MODEL_PREFIXES) {
   }
 }
 
-export async function parse({ excludeRoots = [] } = {}) {
-  return parseCurrentKimiRoots(independentKikiRoots([...resolveKimiCodeRoots(), ...excludeRoots]), {
+export async function parse({ excludeRoots = [], extraRoots = [] } = {}) {
+  const extraHomes = [];
+  for (const root of extraRoots) {
+    const path = normalizeExtraRoot(root);
+    const inspected = inspectKikiHome(path);
+    if (inspected.error) {
+      return {
+        buckets: [],
+        sessions: [],
+        skipped: true,
+        warnings: [`kiki: 额外根目录读取失败，已保留上次同步数据: ${path}`],
+      };
+    }
+    if (!inspected.ok) {
+      return {
+        buckets: [],
+        sessions: [],
+        skipped: true,
+        warnings: [`kiki: 额外根目录不可用，已跳过本次 Kiki 同步: ${path}`],
+      };
+    }
+    extraHomes.push(inspected.home);
+  }
+  const allRoots = [...resolveKikiRoots(), ...extraHomes];
+  const result = parseCurrentKimiRoots(independentKikiRoots([...resolveKimiCodeRoots(), ...excludeRoots], allRoots), {
     source: KIKI_SOURCE_ID,
     normalizeModel: normalizeKikiModel,
     deduplicateCopies: true,
-  }) ?? { buckets: [], sessions: [] };
+  });
+  if (result?.skipped) {
+    return {
+      buckets: [],
+      sessions: [],
+      skipped: true,
+      warnings: result.warnings ?? [],
+    };
+  }
+  return result ?? { buckets: [], sessions: [] };
 }

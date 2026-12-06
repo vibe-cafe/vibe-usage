@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const bin = join(testDir, '..', 'bin', 'vibe-usage.js');
@@ -176,6 +181,7 @@ test('help --all documents the extra Codex home option', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /--extra-codex-home <path>/);
   assert.match(result.stdout, /--no-daemon/);
+  assert.match(result.stdout, /config add-root <tool> <path>.*Kiki/);
 });
 
 test('default help advertises the bare command and hides the command matrix', () => {
@@ -486,4 +492,229 @@ test('Claude Code and OpenCode added roots route from saved config into their pa
     assert.equal(runWithEnv(['config', 'remove-root', 'opencode', opencode], env).status, 0);
     assert.deepEqual(JSON.parse(runWithEnv(['config', 'roots'], env).stdout), {});
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('config add-root, roots, status, doctor, parser, and remove-root support Kiki homes and reject bare sessions directories', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-cli-kiki-root-'));
+  const home = join(root, 'home');
+  const configDir = join(root, 'config');
+  const stateDir = join(root, 'state');
+  const kikiHome = join(root, 'extra-kiki-home');
+  const kikiSessionsDir = join(kikiHome, 'sessions');
+  const invalidDir = join(root, 'invalid-kiki');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(invalidDir, { recursive: true });
+  const writeKikiFixture = (toolHome, session, project) => {
+    const sessionDir = join(toolHome, 'sessions', 'wd_fallback_abcd', session);
+    const agentDir = join(sessionDir, 'agents', 'main');
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(toolHome, 'session_index.jsonl'), JSON.stringify({ sessionDir, workDir: join(root, project) }) + '\n');
+    writeFileSync(join(agentDir, 'wire.jsonl'), JSON.stringify({
+      type: 'usage.record',
+      time: Date.parse('2026-09-12T00:05:00Z'),
+      model: 'axon/gpt-6.1-sol',
+      usageScope: 'turn',
+      usage: { inputOther: 10, output: 2, inputCacheRead: 0, inputCacheCreation: 0 },
+    }) + '\n');
+  };
+  writeKikiFixture(kikiHome, 'session_home', 'kiki-home-proj');
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_test', apiUrl: 'http://127.0.0.1:1' }));
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'localappdata'),
+    XDG_DATA_HOME: join(home, 'data'),
+    VIBE_USAGE_CONFIG_DIR: configDir,
+    VIBE_USAGE_STATE_DIR: stateDir,
+    VIBE_USAGE_KIKI_DIR: join(home, 'absent-default-kiki'),
+    VIBE_USAGE_KIMI_CODE_DIR: join(home, 'absent-kimi'),
+  };
+  try {
+    const addSessions = runWithEnv(['config', 'add-root', 'kiki', kikiSessionsDir], env);
+    assert.equal(addSessions.status, 1);
+    assert.match(addSessions.stderr, /需要包含可读的 sessions\/ 目录/);
+
+    const addHome = runWithEnv(['config', 'add-root', 'kiki', kikiHome], env);
+    assert.equal(addHome.status, 0, addHome.stderr);
+
+    const listed = runWithEnv(['config', 'roots'], env);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout), { kiki: [kikiHome] });
+
+    const status = runWithEnv(['status'], env);
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, new RegExp(`Extra kiki Root: ${kikiHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(status.stdout, /Detected tools:[\s\S]*Kiki/);
+    assert.match(status.stdout, /Kiki: installed/);
+
+    const verifyCode = `
+      import { loadConfig } from './src/config.js';
+      import { extraRootList } from './src/extra-roots.js';
+      import { parse } from './src/parsers/kiki.js';
+      import { collectDoctorReport } from './src/doctor.js';
+      const config = loadConfig();
+      const parsed = await parse({ extraRoots: extraRootList(config.extraRoots?.kiki) });
+      const report = await collectDoctorReport({
+        probe: async () => ({ ok: true, ms: 1 }),
+        daemon: () => ({ platform: process.platform, installed: false, mode: null, launchPathExists: null }),
+      });
+      const kikiTool = report.tools.find(t => t.id === 'kiki');
+      console.log(JSON.stringify({
+        projects: parsed.buckets.map(b => b.project).sort(),
+        settingsExtraRoots: report.settings.extraRoots,
+        kikiTool: kikiTool ? { detected: kikiTool.detected, extraRoots: kikiTool.extraRoots } : null,
+      }));
+    `;
+    const verified = spawnSync(process.execPath, ['--input-type=module', '-e', verifyCode], {
+      cwd: join(testDir, '..'), env: { ...process.env, ...env }, encoding: 'utf8',
+    });
+    assert.equal(verified.status, 0, verified.stderr);
+    assert.deepEqual(JSON.parse(verified.stdout), {
+      projects: ['kiki-home-proj'],
+      settingsExtraRoots: 1,
+      kikiTool: { detected: true, extraRoots: 1 },
+    });
+
+    const invalid = runWithEnv(['config', 'add-root', 'kiki', invalidDir], env);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /需要包含可读的 sessions\/ 目录/);
+
+    const missing = runWithEnv(['config', 'add-root', 'kiki', join(root, 'missing-kiki')], env);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /需要包含可读的 sessions\/ 目录/);
+
+    const removeHome = runWithEnv(['config', 'remove-root', 'kiki', kikiHome], env);
+    assert.equal(removeHome.status, 0, removeHome.stderr);
+    assert.deepEqual(JSON.parse(runWithEnv(['config', 'roots'], env).stdout), {});
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runSync with extraRoots.kiki uploads, preserves kiki state when an extra root disappears, and avoids duplicate upload on recovery', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-cli-kiki-sync-'));
+  const home = join(root, 'home');
+  const configDir = join(root, 'config');
+  const stateDir = join(root, 'state');
+  const cacheDir = join(root, 'cache');
+  const defaultKiki = join(root, 'default-kiki');
+  const extraKiki = join(root, 'extra-kiki');
+  const movedExtraKiki = join(root, 'extra-kiki-moved');
+  for (const dir of [home, configDir, stateDir, cacheDir]) mkdirSync(dir, { recursive: true });
+
+  const writeKikiSession = (toolHome, session, project, inputOther) => {
+    const sessionDir = join(toolHome, 'sessions', 'wd_fallback_abcd', session);
+    const agentDir = join(sessionDir, 'agents', 'main');
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(toolHome, 'session_index.jsonl'), JSON.stringify({ sessionDir, workDir: join(root, project) }) + '\n');
+    const startMs = Date.parse('2026-09-12T00:05:00Z');
+    writeFileSync(join(agentDir, 'wire.jsonl'), [
+      { type: 'turn.prompt', origin: { kind: 'user' }, time: startMs },
+      {
+        type: 'usage.record',
+        time: startMs + 1000,
+        model: 'axon/gpt-6.1-sol',
+        usageScope: 'turn',
+        usage: { inputOther, output: 2, inputCacheRead: 0, inputCacheCreation: 0 },
+      },
+    ].map(JSON.stringify).join('\n') + '\n');
+  };
+  writeKikiSession(defaultKiki, 'session_default', 'default-proj', 10);
+  writeKikiSession(extraKiki, 'session_extra', 'extra-proj', 25);
+
+  const received = [];
+  const server = createServer((req, res) => {
+    if (req.url.split('?')[0] === '/api/usage/settings') {
+      res.end(JSON.stringify({ uploadProject: true }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      assert.equal(req.url, '/api/usage/ingest');
+      assert.equal(req.headers['content-encoding'], 'gzip');
+      const payload = JSON.parse(gunzipSync(Buffer.concat(chunks)));
+      received.push(payload);
+      res.end(JSON.stringify({ ingested: payload.buckets.length, sessions: payload.sessions?.length ?? 0 }));
+    });
+  });
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'localappdata'),
+    XDG_DATA_HOME: join(home, 'data'),
+    VIBE_USAGE_DEV: '0',
+    VIBE_USAGE_CONFIG_DIR: configDir,
+    VIBE_USAGE_STATE_DIR: stateDir,
+    VIBE_USAGE_CACHE_DIR: cacheDir,
+    VIBE_USAGE_KIKI_DIR: defaultKiki,
+    VIBE_USAGE_KIMI_CODE_DIR: join(root, 'absent-kimi-code'),
+    VIBE_USAGE_KIMI_DIR: join(root, 'absent-kimi-legacy'),
+  };
+  const repoRoot = join(testDir, '..');
+  const syncScript = `
+    import { parsers } from './src/parsers/index.js';
+    for (const source of Object.keys(parsers)) if (source !== 'kiki') delete parsers[source];
+    const { runSync } = await import('./src/sync.js');
+    await runSync({ quiet: true, throws: true });
+  `;
+  const runKikiSync = () => execFileAsync(process.execPath, ['--input-type=module', '-e', syncScript], {
+    cwd: repoRoot,
+    env,
+  });
+
+  try {
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+      apiKey: 'vbu_synthetic_kiki_extra',
+      apiUrl: `http://127.0.0.1:${server.address().port}`,
+      hostname: 'fixture-host',
+    }));
+    const added = runWithEnv(['config', 'add-root', 'kiki', extraKiki], env);
+    assert.equal(added.status, 0, added.stderr);
+
+    // 1. Initial sync uploads both default and extra Kiki homes.
+    await runKikiSync();
+    const initialBuckets = received.flatMap(p => p.buckets);
+    assert.deepEqual(
+      initialBuckets.map(b => [b.source, b.project, b.inputTokens]).sort((a, b) => a[1].localeCompare(b[1])),
+      [['kiki', 'default-proj', 10], ['kiki', 'extra-proj', 25]],
+    );
+    const initialSessions = received.flatMap(p => p.sessions || []);
+    assert.equal(initialSessions.length, 2);
+
+    const stateAfterInitial = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'));
+    const kikiBucketKeys = Object.keys(stateAfterInitial.buckets).filter(k => k.startsWith('kiki|')).sort();
+    const kikiSessionKeys = Object.keys(stateAfterInitial.sessions).filter(k => k.startsWith('kiki|')).sort();
+    assert.equal(kikiBucketKeys.length, 2);
+    assert.equal(kikiSessionKeys.length, 2);
+
+    // 2. Move the configured extra root away: sync skips Kiki and preserves all kiki| state.
+    const uploadsBeforeDisappear = received.length;
+    renameSync(extraKiki, movedExtraKiki);
+    const skippedRun = await runKikiSync();
+    assert.match(skippedRun.stderr, /额外根目录不可用/);
+    assert.equal(received.length, uploadsBeforeDisappear);
+    const stateAfterSkipped = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'));
+    assert.deepEqual(stateAfterSkipped.buckets, stateAfterInitial.buckets);
+    assert.deepEqual(stateAfterSkipped.sessions, stateAfterInitial.sessions);
+
+    // 3. Restore the extra root: sync sees matching state hashes and uploads nothing again.
+    renameSync(movedExtraKiki, extraKiki);
+    const recoveredRun = await runKikiSync();
+    assert.equal(recoveredRun.stderr, '');
+    assert.equal(received.length, uploadsBeforeDisappear);
+  } finally {
+    if (!existsSync(extraKiki) && existsSync(movedExtraKiki)) {
+      renameSync(movedExtraKiki, extraKiki);
+    }
+    await new Promise(resolveClose => server.close(resolveClose));
+    rmSync(root, { recursive: true, force: true });
+  }
 });

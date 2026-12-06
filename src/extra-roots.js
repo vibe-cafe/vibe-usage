@@ -4,8 +4,9 @@ import { basename, join, resolve } from 'node:path';
 import { openCodeStore } from './opencode-roots.js';
 import { codexSessionDirs } from './codex-roots.js';
 import { inspectHermesHome } from './hermes-roots.js';
+import { inspectKikiHome } from './kiki-roots.js';
 
-export const EXTRA_ROOT_SOURCES = ['antigravity', 'claude-code', 'codex', 'grok', 'opencode', 'pi-coding-agent', 'hermes'];
+export const EXTRA_ROOT_SOURCES = ['antigravity', 'claude-code', 'codex', 'grok', 'opencode', 'pi-coding-agent', 'hermes', 'kiki'];
 
 // Probing a candidate Pi store has three outcomes, never two: a confirmed
 // session, a directory proven to hold none, and one that could not be read.
@@ -395,6 +396,16 @@ export function validateExtraRoot(source, value) {
       reason: inspected.error
         ? `无法读取 Hermes 目录: ${inspected.error.message}`
         : '需要包含可读的 state.db 或 profiles/*/state.db',
+    };
+  }
+  if (source === 'kiki') {
+    const inspected = inspectKikiHome(path);
+    return {
+      ok: inspected.ok,
+      path,
+      reason: inspected.error
+        ? `无法读取 Kiki 目录: ${inspected.error.message}`
+        : '需要包含可读的 sessions/ 目录',
     };
   }
   if (source === 'antigravity') {
