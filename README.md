@@ -330,12 +330,15 @@ as working, and the cut keeps waiting for it.
 
 `config set magpieStartAt none` is always allowed and saves `none` as a value.
 Use it only if this machine has never uploaded the original model names:
-otherwise restoring historical names can double-count usage. To rebuild
-history, `reset` first deletes cloud data, then clears local upload state and
-the cut, and finally re-uploads available logs. With a working installed
+otherwise restoring historical names can double-count usage. To rebuild this
+machine's history, run `reset --local`: it deletes only this computer's cloud
+data, clears its local upload state and the Magpie cut, then re-uploads from
+the logs still on this computer; usage whose logs are no longer on it
+disappears. Plain `reset` deletes the whole account's data, other computers
+included, and they do not upload theirs again. With a working installed
 service, the immediate re-upload uses original names until the daemon sets a
-new cut; to restore the history, run `daemon uninstall` before `reset` (and
-`daemon install` afterwards if you want the service back).
+new cut; to restore the history, run `daemon uninstall` before
+`reset --local` (and `daemon install` afterwards if you want the service back).
 
 For windows that still contain at least one current row, if a previously
 uploaded `magpie/` row disappears, or a new one would replace a missing original
