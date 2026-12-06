@@ -211,7 +211,7 @@ function handleConfig(args) {
           const time = magpieStartTime(value);
           if (value !== 'none' && config.magpieStartAt !== undefined
             && magpieStartTime(config.magpieStartAt) !== time) {
-            throw new Error('已保存的 Magpie 切点不能直接更改；如需重建历史，请先 reset 删除云端数据并重传。');
+            throw new Error('已保存的 Magpie 切点不能直接更改；如需重建这台电脑的历史，请先 `npx @vibe-cafe/vibe-usage reset --local`（只删这台电脑的云端数据并按本机日志重传）。');
           }
           value = value === 'none' ? 'none' : new Date(time).toISOString();
           if (value === 'none') console.error(warn('Magpie 将对全部历史还原模型；仅适合确认这台机器从未按原名上传过的人，否则可能双计。'));
