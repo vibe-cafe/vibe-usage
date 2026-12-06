@@ -521,20 +521,53 @@ test('only the generated invocations are read; anything hand-written is unknown,
     generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, {}).replace('<key>ProgramArguments</key>', '<key>Program</key>\n    <string>/usr/local/bin/node</string>\n    <key>ProgramArguments</key>'),
   ]) assert.equal(launchPathsFromText('launchd', text), null, text);
 
-  // A systemd drop-in may override ExecStart, so the main file alone cannot tell.
+  // XML character references are decoded once; one that cannot be is unknown.
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/opt/vibe&#45;usage/bin&#x2E;js', 'daemon')), ['/usr/bin/node', '/opt/vibe-usage/bin.js']);
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/Users/a/&#20013;&#25991;/vibe-usage.js', 'daemon')), ['/usr/bin/node', '/Users/a/中文/vibe-usage.js']);
+  assert.deepEqual(launchPathsFromText('launchd', strings('/usr/bin/node', '/opt/a&amp;#45;b.js', 'daemon')), ['/usr/bin/node', '/opt/a&#45;b.js']);
+  for (const bad of ['&#0;', '&#x110000;', '&#xD800;', '&nbsp;', 'a&b']) {
+    assert.equal(launchPathsFromText('launchd', strings('/usr/bin/node', `/opt/${bad}.js`, 'daemon')), null, bad);
+  }
+});
+
+// launchd and systemd units hold POSIX paths and exist only on macOS / Linux;
+// on Windows a temp directory is no such path, so these read real files there.
+const posixUnits = process.platform === 'win32' ? 'launchd / systemd units hold POSIX paths' : false;
+
+test('a systemd drop-in directory or a plist with character references, on a real filesystem (#238)', { skip: posixUnits }, () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-dropin-'));
   try {
+    // A systemd drop-in may override ExecStart, so the main file alone cannot tell.
     const file = join(root, 'vibe-usage.service');
     writeFileSync(file, generateSystemdUnit(join(root, 'gone-node'), join(root, 'gone.js'), undefined, {}));
     assert.equal(missingLaunchPaths('systemd', { file }).length, 2);
     mkdirSync(`${file}.d`);
     assert.equal(missingLaunchPaths('systemd', { file }), null);
+    // A healthy service whose plist writes a non-ASCII directory as numeric references.
+    const script = join(root, '中文', 'vibe-usage.js');
+    mkdirSync(dirname(script));
+    writeFileSync(script, '');
+    const encoded = [...script].map(char => (char.codePointAt(0) > 127 || char === '-' ? `&#${char.codePointAt(0)};` : char)).join('');
+    const plist = join(root, 'service.plist');
+    writeFileSync(plist, generateLaunchdPlist(process.execPath, script, undefined, {}).replace(`<string>${script}</string>`, () => `<string>${encoded}</string>`));
+    assert.ok(readFileSync(plist, 'utf8').includes('&#20013;'));
+    assert.deepEqual(missingLaunchPaths('launchd', { file: plist }), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('missing launch paths: none, some, or unknown when the unit is unreadable', () => {
+test('missing launch paths are unknown when the unit is absent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-launch-'));
+  try {
+    for (const plat of ['launchd', 'systemd']) assert.equal(missingLaunchPaths(plat, { file: join(root, 'absent') }), null);
+    assert.equal(missingLaunchPaths('taskscheduler', { cmd: join(root, 'absent.cmd') }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('missing launch paths: none, some, or unknown when the unit is unreadable', { skip: posixUnits }, () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-launch-'));
   try {
     const node = join(root, 'node');

@@ -541,13 +541,22 @@ export function daemonSummary() {
   };
 }
 
-function unescapeXml(value) {
-  return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+const XML_NAMED_REFERENCES = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+
+// The text of one plist <string>, decoded in a single pass: the five named
+// references and numeric ones (`&#45;`, `&#x4E2D;` -- plistlib, for one, writes
+// characters that way). `null` when it holds anything else starting with `&`
+// (an unknown or invalid reference), which the caller treats as unknown.
+function decodeXmlText(value) {
+  let invalid = false;
+  const decoded = value.replace(/&(?:#([0-9]+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));|&/g, (match, dec, hex, named) => {
+    if (named) return XML_NAMED_REFERENCES[named];
+    const code = dec !== undefined ? Number(dec) : hex !== undefined ? parseInt(hex, 16) : NaN;
+    if (code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) return String.fromCodePoint(code);
+    invalid = true;
+    return match;
+  });
+  return invalid ? null : decoded;
 }
 
 // One word of a systemd command line: unquoted, or wholly in single or double
@@ -589,7 +598,8 @@ function launchdArgv(text) {
   const body = blocks[0][1];
   // Only <string> elements: another type, a comment or CDATA is not ours.
   if (body.replace(/<string>[^<]*<\/string>/g, '').trim() !== '') return null;
-  return [...body.matchAll(/<string>([^<]*)<\/string>/g)].map(match => unescapeXml(match[1]));
+  const argv = [...body.matchAll(/<string>([^<]*)<\/string>/g)].map(match => decodeXmlText(match[1]));
+  return argv.includes(null) ? null : argv;
 }
 
 /**
