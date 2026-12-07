@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { gunzipSync } from 'node:zlib';
-import { encodeIngestBody, fetchAccount, fetchSettings, retryDelayMs } from '../src/api.js';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { encodeIngestBody, fetchAccount, fetchSettings, getJson, retryDelayMs } from '../src/api.js';
 
 async function withServer(handler, run) {
   const server = createServer(handler);
@@ -126,5 +126,45 @@ test('fetchAccount still surfaces an invalid key', async () => {
     res.writeHead(401).end('nope');
   }, async url => {
     await assert.rejects(() => fetchAccount(url, 'vbu_bad'), /UNAUTHORIZED/);
+  });
+});
+
+test('getJson advertises Accept-Encoding: gzip and decodes gzip JSON and error bodies', async () => {
+  let seenAcceptEncoding = null;
+  const payload = { days: 7, totals: { tokens: 12345 } };
+  const okBody = await withServer((req, res) => {
+    seenAcceptEncoding = req.headers['accept-encoding'];
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    res.end(gzipSync(Buffer.from(JSON.stringify(payload))));
+  }, url => getJson(url, 'vbu_test', '/api/usage?days=7'));
+
+  assert.equal(seenAcceptEncoding, 'gzip');
+  assert.deepEqual(okBody, payload);
+
+  const plainBody = await withServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  }, url => getJson(url, 'vbu_test', '/api/usage?days=7'));
+  assert.deepEqual(plainBody, payload);
+
+  await withServer((_req, res) => {
+    res.writeHead(401, { 'content-encoding': 'gzip' });
+    res.end(gzipSync(Buffer.from('{"error":"Unauthorized"}')));
+  }, async url => {
+    await assert.rejects(() => getJson(url, 'vbu_bad', '/api/usage'), /UNAUTHORIZED/);
+  });
+
+  await withServer((_req, res) => {
+    res.writeHead(500, { 'content-encoding': 'gzip' });
+    res.end(gzipSync(Buffer.from('upstream exploded')));
+  }, async url => {
+    await assert.rejects(() => getJson(url, 'vbu_test', '/api/usage'), /HTTP 500: upstream exploded/);
+  });
+
+  await withServer((_req, res) => {
+    res.writeHead(200, { 'content-encoding': 'gzip' });
+    res.end(Buffer.from('not-gzip-bytes'));
+  }, async url => {
+    await assert.rejects(() => getJson(url, 'vbu_test', '/api/usage'), /Invalid gzip response/);
   });
 });

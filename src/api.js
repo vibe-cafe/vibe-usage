@@ -1,7 +1,7 @@
 import https from 'node:https';
 import http from 'node:http';
 import { URL } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 const MAX_RETRIES = 3;
 const INITIAL_DELAY = 1000;
@@ -265,11 +265,27 @@ export function getJson(apiUrl, apiKey, path, { timeoutMs = 15_000 } = {}) {
     const req = mod.request(url, {
       method: 'GET',
       timeout: timeoutMs,
-      headers: { 'Authorization': `Bearer ${apiKey}` },
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Accept-Encoding': 'gzip',
+      },
     }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => { data += chunk; });
+      const chunks = [];
+      res.on('data', (chunk) => { chunks.push(chunk); });
       res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const encodings = String(res.headers['content-encoding'] ?? '')
+          .toLowerCase()
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean);
+        let data;
+        try {
+          data = (encodings.includes('gzip') && raw.length > 0 ? gunzipSync(raw) : raw).toString('utf8');
+        } catch {
+          reject(new Error('Invalid gzip response'));
+          return;
+        }
         if (res.statusCode === 401) {
           const err = new Error('UNAUTHORIZED');
           err.statusCode = 401;
