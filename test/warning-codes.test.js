@@ -71,7 +71,7 @@ const CASES = [
   [`cline: 跳过无法读取的会话目录 ${HOME}/.cline/data/sessions/s2: EACCES`, 'dir_unreadable'],
   [`cline: 不支持或不一致的会话文件 ${HOME}/.cline/data/sessions/s1/a.messages.json: session id mismatch`, 'unsupported_format'],
   [`cline: 跳过无法读取的会话文件 ${HOME}/.cline/data/sessions/s1/a.messages.json: Unexpected end of JSON input`, 'read_failed'],
-  // Extra roots (Codex, Grok, Hermes, Antigravity)
+  // Extra roots (Codex, Grok, Hermes, Kiki, Antigravity)
   [`codex: 额外 Codex Home 不可用，已跳过本次 Codex 同步: ${HOME}/old/.codex`, 'extra_root_unavailable'],
   [`codex: 额外根目录不可用，已跳过本次 Codex 同步: ${HOME}/old/.codex`, 'extra_root_unavailable'],
   [`codex: 额外根目录读取失败，已保留上次同步数据: ${HOME}/.codex`, 'extra_root_read_failed'],
@@ -88,6 +88,8 @@ const CASES = [
   ['grok: 2 个会话有已完成轮次但未读到用量（例如 s-秘密，3 轮），可能是 Grok 又更改了用量落盘格式，请反馈；本次未上传这些会话的用量。', 'usage_missing'],
   ['hermes: 额外根目录读取失败，已保留上次同步数据: /Volumes/备份/.hermes', 'extra_root_read_failed'],
   ['hermes: 额外根目录不可用，已跳过本次 Hermes 同步: /Volumes/备份/.hermes', 'extra_root_unavailable'],
+  ['kiki: 额外根目录读取失败，已保留上次同步数据: /Volumes/备份/.kiki', 'extra_root_read_failed'],
+  ['kiki: 额外根目录不可用，已跳过本次 Kiki 同步: /Volumes/备份/.kiki', 'extra_root_unavailable'],
   ['antigravity: 额外根目录读取失败，已保留上次同步数据: /Volumes/备份/antigravity', 'extra_root_read_failed'],
   ['antigravity: 额外根目录不可用，已跳过本次 Antigravity 同步: /Volumes/备份/antigravity', 'extra_root_unavailable'],
   ['antigravity: 3 个旧格式会话未能读取，请打开对应的 Antigravity IDE/App 后重新同步；已保留上次同步状态。', 'legacy_sessions_pending'],

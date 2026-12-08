@@ -510,7 +510,9 @@ export const TOOLS = [
     name: 'Kiki',
     id: KIKI_SOURCE_ID,
     dataDir: join(resolveKikiRoots()[0], 'sessions'),
-    detectDataDirs: findKikiDataDirs,
+    detectDataDirs: ({ extraRoots } = {}) => findKikiDataDirs(
+      extraRootList(extraRoots?.[KIKI_SOURCE_ID]).map(root => normalizeExtraRoot(root)),
+    ),
   },
   {
     name: 'Kilo',

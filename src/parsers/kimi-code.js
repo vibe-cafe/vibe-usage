@@ -59,18 +59,19 @@ function projectNameFromPath(path) {
 
 /**
  * Map each session directory (absolute path) to a project name, read from the
- * home's session_index.jsonl. Falls back gracefully if the file is missing or
- * malformed — callers default to the wd_ bucket name.
+ * home's session_index.jsonl. A missing index file is normal (callers default
+ * to the wd_ bucket name); any other read failure is recorded in `failures` so
+ * the caller skips that root instead of emitting fallback project keys.
  */
-function loadSessionIndex(indexPath) {
+function loadSessionIndex(indexPath, failures) {
   const map = new Map();
-  if (!existsSync(indexPath)) return map;
-
   let content;
   try {
     content = readFileSync(indexPath, 'utf-8');
-  } catch {
-    return map;
+  } catch (err) {
+    if (err.code === 'ENOENT') return { map, failed: false };
+    failures.push({ path: indexPath, code: err.code || err.message });
+    return { map, failed: true };
   }
 
   for (const line of content.split('\n')) {
@@ -81,7 +82,7 @@ function loadSessionIndex(indexPath) {
     const project = projectNameFromPath(entry?.workDir);
     if (typeof dir === 'string' && dir && project) map.set(dir, project);
   }
-  return map;
+  return { map, failed: false };
 }
 
 // Strip the trailing _<hash> from a "wd_<slug>_<hash>" bucket name so the slug
@@ -168,7 +169,8 @@ function findKimiCodeWireFilesInAllRoots(roots, failures) {
   const results = [];
   const seen = new Set();
   for (const root of roots) {
-    const sessionIndex = loadSessionIndex(join(root, 'session_index.jsonl'));
+    const { map: sessionIndex, failed } = loadSessionIndex(join(root, 'session_index.jsonl'), failures);
+    if (failed) continue;
     for (const { wireFile, sessionDir, bucketProject } of findKimiCodeWireFiles(join(root, 'sessions'), failures)) {
       let identity = wireFile;
       try { identity = realpathSync(wireFile); } catch { /* keep the literal path */ }
