@@ -13,7 +13,8 @@ const SOURCE = 'devin';
 // Devin (the CLI and the Desktop app's embedded agent share one backend) keeps
 // every session in a single WAL SQLite database,
 // $XDG_DATA_HOME/devin/cli/sessions.db (default ~/.local/share/devin/cli/
-// sessions.db). Per-request token usage lives inside
+// sessions.db; on Windows %APPDATA%\Devin\cli\sessions.db, see
+// getDevinDbPath()). Per-request token usage lives inside
 // message_nodes.chat_message → metadata.metrics on assistant rows:
 // input_tokens is the uncached prompt portion, cache_creation_tokens and
 // cache_read_tokens are separate counters, and output_tokens is the full

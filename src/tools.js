@@ -253,10 +253,10 @@ export function getMcodeDbPaths(env = process.env, home = homedir()) {
 }
 
 // Devin (CLI and Desktop share one agent backend) keeps all sessions in a
-// single WAL database: $XDG_DATA_HOME/devin/cli/sessions.db, defaulting to
-// ~/.local/share/devin/cli/sessions.db. Fixture override: VIBE_USAGE_DEVIN_DB.
-// Devin keeps one WAL store shared by its CLI and Desktop: XDG data home on
-// macOS / Linux, %APPDATA%\Devin\cli on Windows (issues #104, #244).
+// single WAL database: on macOS / Linux $XDG_DATA_HOME/devin/cli/sessions.db,
+// defaulting to ~/.local/share/devin/cli/sessions.db; on Windows
+// %APPDATA%\Devin\cli\sessions.db (issues #104, #244). Fixture override:
+// VIBE_USAGE_DEVIN_DB, on every platform.
 export function getDevinDbPath(env = process.env, home = homedir(), platform = process.platform) {
   const pathImpl = platform === 'win32' ? win32 : posix;
   const override = env.VIBE_USAGE_DEVIN_DB?.trim();

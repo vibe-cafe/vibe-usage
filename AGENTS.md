@@ -798,7 +798,7 @@ For the reboot comparison, 0.15.13 (`0c73082`) first completed from the copied c
 ## Development & Testing
 
 ```bash
-# Run the test suite (node:test; CI runs it on Node 20/22/24 × ubuntu/macos via .github/workflows/test.yml)
+# Run the test suite (node:test; CI runs it on Node 20/22/24 × ubuntu/macos and Node 22/24 × windows-2022 via .github/workflows/test.yml)
 npm test
 
 # Official CLI quota protocols, process cleanup and egress gates (isolated fixtures)
