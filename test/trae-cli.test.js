@@ -363,3 +363,136 @@ test('parse skips the full source after a rollout directory or file read error',
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function rolloutFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-trae-replay-'));
+  const previous = process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+  process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+    else process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  return (id, records) => {
+    const path = join(root, `rollout-${id}.jsonl`);
+    writeFileSync(path, records.map(record => JSON.stringify(record)).join('\n'));
+    return path;
+  };
+}
+
+const fixtureMeta = (id, forkedFromId) => ({
+  type: 'session_meta',
+  payload: { id, forked_from_id: forkedFromId, cwd: `/fixture/${id}` },
+});
+
+const fixtureNative = (timestamp, threadId, input, total) => ({
+  timestamp,
+  type: 'token_usage_record',
+  payload: {
+    thread_id: threadId,
+    turn_id: 'turn',
+    response_id: 'same-response',
+    model_identity: { model: 'fixture-model' },
+    usage: { input_tokens: input, output_tokens: input / 10 },
+    thread_token_usage: { total_tokens: total },
+  },
+});
+
+const fixtureDisplay = (timestamp, input, total) => ({
+  timestamp,
+  type: 'event_msg',
+  payload: {
+    type: 'token_count',
+    context: { model: 'fixture-model' },
+    info: {
+      last_token_usage: { input_tokens: input, output_tokens: input / 10 },
+      total_token_usage: { total_tokens: total },
+    },
+  },
+});
+
+test('parse matches each display mirror by request usage after an interrupted call', async t => {
+  const writeRollout = rolloutFixture(t);
+  writeRollout('interrupted', [
+    fixtureMeta('interrupted'),
+    fixtureNative('2026-12-08T00:01:00Z', 'interrupted', 100, 110),
+    fixtureDisplay('2026-12-08T00:01:01Z', 100, 110),
+    fixtureNative('2026-12-08T00:02:00Z', 'interrupted', 200, 330),
+    fixtureNative('2026-12-08T00:03:00Z', 'interrupted', 300, 660),
+    fixtureDisplay('2026-12-08T00:03:01Z', 300, 440),
+    fixtureNative('2026-12-08T00:04:00Z', 'interrupted', 400, 1100),
+    fixtureDisplay('2026-12-08T00:04:01Z', 400, 880),
+  ]);
+  const { buckets } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].inputTokens, 1000);
+  assert.equal(buckets[0].outputTokens, 100);
+});
+
+for (const withNativeReplay of [true, false]) {
+  test(`parse keeps one copy of re-stamped fork history when native replay is ${withNativeReplay ? 'present' : 'absent'}`, async t => {
+    const writeRollout = rolloutFixture(t);
+    const parentMeta = fixtureMeta('parent');
+    const parentPath = writeRollout('parent', [
+      parentMeta,
+      fixtureNative('2026-12-08T00:01:00Z', 'parent', 100, 110),
+      fixtureDisplay('2026-12-08T00:01:01Z', 100, 110),
+    ]);
+    const replay = [parentMeta];
+    if (withNativeReplay) {
+      replay.push(fixtureNative('2026-12-08T02:01:00Z', 'parent', 100, 110));
+    }
+    replay.push(fixtureDisplay('2026-12-08T02:01:01Z', 100, 110));
+    writeRollout('child', [
+      fixtureMeta('child', 'parent'),
+      ...replay,
+      { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: 'child' } },
+      fixtureDisplay('2026-12-08T03:01:00Z', 100, 220),
+    ]);
+
+    const totals = async () => (await parse()).buckets.map(bucket =>
+      [bucket.project, bucket.bucketStart, bucket.totalTokens]);
+    assert.deepEqual(await totals(), [
+      ['parent', '2026-12-08T00:00:00.000Z', 110],
+      ['child', '2026-12-08T03:00:00.000Z', 110],
+    ]);
+    rmSync(parentPath);
+    assert.deepEqual((await totals()).sort((a, b) => a[1].localeCompare(b[1])), [
+      ['parent', '2026-12-08T02:00:00.000Z', 110],
+      ['child', '2026-12-08T03:00:00.000Z', 110],
+    ]);
+  });
+}
+
+test('parse reconciles native and display-only copies of a missing parent across forks', async t => {
+  const writeRollout = rolloutFixture(t);
+  const parent = fixtureMeta('missing-parent');
+  writeRollout('display-fork', [
+    fixtureMeta('display-fork', 'missing-parent'),
+    parent,
+    fixtureDisplay('2026-12-08T01:00:00Z', 100, 110),
+  ]);
+  writeRollout('native-fork', [
+    fixtureMeta('native-fork', 'missing-parent'),
+    parent,
+    fixtureNative('2026-12-08T02:00:00Z', 'missing-parent', 100, 110),
+    fixtureDisplay('2026-12-08T02:00:01Z', 100, 110),
+  ]);
+  const { buckets } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].totalTokens, 110);
+});
+
+test('parse keeps distinct fork replay events stamped within the same millisecond', async t => {
+  const writeRollout = rolloutFixture(t);
+  writeRollout('fork', [
+    fixtureMeta('fork', 'missing-parent'),
+    fixtureMeta('missing-parent'),
+    fixtureDisplay('2026-12-08T01:00:00.123100Z', 100, 110),
+    fixtureDisplay('2026-12-08T01:00:00.123200Z', 0, 0),
+    fixtureDisplay('2026-12-08T01:00:00.123300Z', 100, 110),
+  ]);
+  const { buckets } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].totalTokens, 220);
+});

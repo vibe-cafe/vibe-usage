@@ -140,7 +140,9 @@ function tokenCounts(entry) {
 
 function mirrorsNative(previousNative, total, entry) {
   if (!previousNative || !entry || total === 0) return false;
-  if (previousNative.total > 0 && total > 0) return total === previousNative.total;
+  // An interrupted request can advance the native ledger without emitting a
+  // display event. Later calls can still match even after the totals diverge.
+  if (total > 0 && total === previousNative.total) return true;
   return tokenCounts(entry).every((value, index) => value === previousNative.counts[index]);
 }
 
@@ -149,73 +151,146 @@ function copyKey(threadId, fingerprint) {
 }
 
 async function readRollout(path, nativeRows, displayRows) {
+  const fileId = basename(path);
   let sessionId;
   let forkedFromId;
   let hasSessionMeta = false;
   let project = 'unknown';
   let model;
   let previousNative = null;
+  const replayProjects = new Map();
+  let replayThreadId;
 
   await forEachJsonl(path, ({ type, timestamp, payload }) => {
     if (!payload) return;
     if (type === 'session_meta') {
-      if (hasSessionMeta) return;
+      if (hasSessionMeta) {
+        // Forks replay the source header and usage with fresh timestamps. The
+        // source's thread is active until a thread's settings take over.
+        const replayId = payload.id || payload.session_id;
+        if (replayId && (replayId === forkedFromId || replayThreadId)) {
+          replayProjects.set(replayId, projectFromCwd(payload.cwd));
+          replayThreadId = replayId;
+        }
+        return;
+      }
       hasSessionMeta = true;
       sessionId = payload.id || payload.session_id;
       forkedFromId = payload.forked_from_id;
       project = projectFromCwd(payload.cwd);
     } else if (type === 'turn_context') {
       model = payload.model;
+    } else if (replayThreadId && type === 'event_msg' && payload.type === 'thread_settings_applied') {
+      if (payload.thread_id === sessionId) {
+        replayThreadId = undefined;
+        previousNative = null;
+      } else if (replayProjects.has(payload.thread_id)) {
+        replayThreadId = payload.thread_id;
+      }
     } else if (type === 'token_usage_record') {
-      const entry = rolloutEntry(timestamp, payload.model_identity?.model || model, project, payload.usage);
+      const threadId = payload.thread_id || replayThreadId || sessionId || fileId;
+      const originProject = replayProjects.get(threadId) || project;
+      const entry = rolloutEntry(timestamp, payload.model_identity?.model || model, originProject, payload.usage);
       if (!entry) return;
       const total = readTotal(payload.thread_token_usage);
       const counts = tokenCounts(entry);
       previousNative = { total, counts };
-      // Forks can replay the parent's ledger. A subagent has its own rollout
-      // and thread ID, even when its payload.session_id names the root.
-      if (sessionId && payload.thread_id && payload.thread_id !== sessionId) return;
-      const threadId = payload.thread_id || sessionId || basename(path);
-      // Response IDs can repeat on separate calls. Match the event itself
-      // across live/archive copies, including calls within the same turn.
-      const key = JSON.stringify([threadId, timestamp, payload.turn_id, payload.response_id,
-        total, entry.model, ...counts]);
-      if (!nativeRows.has(key)) nativeRows.set(key, entry);
+      const replayed = Boolean(sessionId && threadId !== sessionId);
+      const identity = [threadId, payload.turn_id, payload.response_id, total, entry.model, ...counts];
+      const key = JSON.stringify([timestamp, ...identity]);
+      // The cumulative count separates distinct calls that reuse a response
+      // ID, and lets a replay match its original even if it was re-stamped.
+      const replayKey = total > 0 && payload.turn_id && payload.response_id ? JSON.stringify(identity) : key;
+      const existing = nativeRows.get(key);
+      if (!existing || (existing.replayed && !replayed)) {
+        nativeRows.set(key, { entry, replayed, replayKey });
+      }
     } else if (type === 'event_msg' && payload.type === 'token_count') {
-      if (sessionId && payload.thread_id && payload.thread_id !== sessionId) return;
       if (typeof timestamp !== 'string') return;
       const timeMs = Date.parse(timestamp);
       if (!Number.isFinite(timeMs)) return;
       const total = readTotal(payload.info?.total_token_usage);
-      const entry = rolloutEntry(timestamp, payload.context?.model || model, project, payload.info?.last_token_usage);
+      const threadId = sessionId || payload.thread_id || fileId;
+      const originThreadId = payload.thread_id || replayThreadId || threadId;
+      const originProject = replayProjects.get(originThreadId) || project;
+      const entry = rolloutEntry(timestamp, payload.context?.model || model, originProject, payload.info?.last_token_usage);
       if (!entry && total === null) return;
       const mirrored = mirrorsNative(previousNative, total, entry);
       // Consume the match on the next display observation, including a reset.
       previousNative = null;
-      const threadId = payload.thread_id || sessionId || basename(path);
-      const fingerprint = JSON.stringify([timeMs, total, entry?.model, ...(entry ? tokenCounts(entry) : [])]);
+      const usageFingerprint = JSON.stringify([total, entry?.model, ...(entry ? tokenCounts(entry) : [])]);
+      // Fork replay stamps multiple records within the same millisecond.
+      // Keep the raw timestamp for identity and use milliseconds for order.
+      const fingerprint = JSON.stringify([timestamp, usageFingerprint]);
       const key = copyKey(threadId, fingerprint);
       const existing = displayRows.get(key);
       if (existing) {
         existing.mirrored ||= mirrored;
       } else {
-        displayRows.set(key, { threadId, forkedFromId, fingerprint, timeMs, total, entry, mirrored });
+        displayRows.set(key, {
+          threadId, originThreadId, forkedFromId, fingerprint, usageFingerprint, timeMs, total, entry, mirrored,
+        });
       }
     }
   }, { optional: false });
 }
 
+function addNativeUsage(entries, nativeRows) {
+  const retained = new Set();
+  for (const row of nativeRows.values()) {
+    if (row.replayed) continue;
+    entries.push(row.entry);
+    retained.add(row.replayKey);
+  }
+  // Originals provide the real timestamp/project. If the original was
+  // removed, retain the earliest remaining replay of each accounting row.
+  const replays = [...nativeRows.values()].filter(row => row.replayed)
+    .sort((a, b) => a.entry.timestamp - b.entry.timestamp);
+  for (const row of replays) {
+    if (retained.has(row.replayKey)) continue;
+    entries.push(row.entry);
+    retained.add(row.replayKey);
+  }
+}
+
 function addDisplayUsage(entries, displayRows) {
   const lastTotalByThread = new Map();
+  const originals = new Map();
+  const replays = [];
   for (const row of [...displayRows.values()].sort((a, b) => a.timeMs - b.timeMs)) {
-    const { threadId, forkedFromId, fingerprint, total, entry, mirrored } = row;
+    const { threadId, originThreadId, forkedFromId, fingerprint, usageFingerprint, total, entry, mirrored } = row;
     const previous = lastTotalByThread.get(threadId);
     if (total !== null) lastTotalByThread.set(threadId, total);
     // Copied history sets the fork's baseline without contributing usage.
     if (forkedFromId && forkedFromId !== threadId && displayRows.has(copyKey(forkedFromId, fingerprint))) continue;
     // UI bookkeeping can re-emit the last call at the same cumulative total.
     // An explicit zero resets the comparison, even without a usage delta.
-    if (entry && !mirrored && total !== 0 && (total === null || total !== previous)) entries.push(entry);
+    if (!entry || total === 0 || (total !== null && total === previous)) continue;
+    const originKey = copyKey(originThreadId, usageFingerprint);
+    if (originThreadId === threadId) {
+      originals.set(originKey, (originals.get(originKey) || 0) + 1);
+      if (!mirrored) entries.push(entry);
+    } else {
+      replays.push({ originKey, threadId, entry, mirrored });
+    }
+  }
+  // Pair occurrences per fork so a new call with the same usage after a
+  // counter reset remains distinct, and several retained forks count once.
+  const copies = new Map();
+  const retained = new Map();
+  for (const replay of replays) {
+    const { originKey, threadId, mirrored } = replay;
+    const key = copyKey(threadId, originKey);
+    const occurrence = (copies.get(key) || 0) + 1;
+    copies.set(key, occurrence);
+    if (occurrence <= (originals.get(originKey) || 0)) continue;
+    const occurrenceKey = copyKey(originKey, occurrence);
+    const firstCopy = retained.get(occurrenceKey);
+    // A mirror in any fork proves the native replay supplies this occurrence.
+    if (!firstCopy || mirrored) retained.set(occurrenceKey, replay);
+  }
+  for (const { entry, mirrored } of retained.values()) {
+    if (!mirrored) entries.push(entry);
   }
 }
 
@@ -296,7 +371,7 @@ async function parseTraeCli() {
     }
   }
 
-  for (const entry of nativeRows.values()) entries.push(entry);
+  addNativeUsage(entries, nativeRows);
   addDisplayUsage(entries, displayRows);
 
   return {
