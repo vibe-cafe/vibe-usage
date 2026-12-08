@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse, selectTraeUsageSpans } from '../src/parsers/trae-cli.js';
@@ -206,6 +206,160 @@ test('parse sums sequential LLM calls that share one session traceID', async () 
   } finally {
     if (prev) process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = prev;
     else delete process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parse merges early and native 2.0 usage, suppresses copies, and handles counter resets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-trae-rollout-'));
+  const runtime = join(root, 'cli-runtime');
+  const live = join(runtime, 'sessions', '2026', '12', '08');
+  const archive = join(runtime, 'archived_sessions');
+  mkdirSync(live, { recursive: true });
+  mkdirSync(archive, { recursive: true });
+
+  const meta = (id, forkedFromId) => ({
+    type: 'session_meta',
+    payload: { id, forked_from_id: forkedFromId, cwd: 'C:\\workspace\\demo' },
+  });
+  const first = {
+    input_tokens: 100, cached_input_tokens: 70, output_tokens: 15, reasoning_output_tokens: 6,
+  };
+  const second = {
+    input_tokens: 60, cached_input_tokens: 10, output_tokens: 10, reasoning_output_tokens: 3,
+  };
+  const standalone = { input_tokens: 40, output_tokens: 0 };
+  const usage = (timestamp, thread, counts, total) => ({
+    timestamp,
+    type: 'token_usage_record',
+    payload: {
+      thread_id: thread,
+      session_id: 'main',
+      turn_id: 'same-turn',
+      response_id: 'reused-id',
+      model_identity: { model: 'native-model' },
+      usage: counts,
+      thread_token_usage: { total_tokens: total },
+    },
+  });
+  const status = (timestamp, total, counts) => ({
+    timestamp,
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      context: { model: 'display-model' },
+      info: { last_token_usage: counts, total_token_usage: { total_tokens: total } },
+    },
+  });
+  const writeRollout = (dir, id, rows) => {
+    writeFileSync(join(dir, `rollout-${id}.jsonl`), rows.map(row => JSON.stringify(row)).join('\n'));
+  };
+  const beforeUpgrade = status('2026-12-07T23:40:00Z', 40, standalone);
+  const call1 = usage('2026-12-08T00:05:00Z', 'main', first, 155);
+  const call2 = usage('2026-12-08T00:40:00Z', 'main', second, 225);
+  const child = usage('2026-12-08T00:41:00Z', 'child', second, 70);
+  const mirror = status('2026-12-08T00:05:01Z', 155, first);
+  const native = [meta('main'), beforeUpgrade, call1, mirror, call2];
+  writeRollout(live, 'main', native);
+  writeRollout(archive, 'main', native);
+  writeRollout(live, 'fork', [meta('fork', 'main'), beforeUpgrade, call1, mirror]);
+  writeRollout(live, 'child', [meta('child'), child]);
+  const earlyCall = status('2026-12-08T01:05:00Z', 115, first);
+  writeRollout(archive, 'early', [
+    meta('early'),
+    status('invalid', 115, first),
+    earlyCall,
+    status('2026-12-08T01:05:01Z', 115, first),
+    status('2026-12-08T01:07:00Z', 185, second),
+  ]);
+  writeRollout(live, 'early-fork', [
+    meta('early-fork', 'early'),
+    earlyCall,
+    status('2026-12-08T01:05:02Z', 115, first),
+    status('2026-12-08T01:31:00Z', 155, standalone),
+  ]);
+  writeRollout(live, 'reset', [
+    meta('reset'),
+    status('2026-12-08T02:01:00Z', 40, standalone),
+    status('2026-12-08T02:05:00Z', 0),
+    status('2026-12-08T02:31:00Z', 40, standalone),
+  ]);
+
+  const previousRuntime = process.env.TRAECLI_HOME;
+  const previousOverride = process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+  process.env.TRAECLI_HOME = runtime;
+  delete process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+  try {
+    // Use the public parser through the same layout override as other tests so
+    // the fixture stays isolated from the real legacy cache.
+    const { findTraeCliDataDirs } = await import('../src/tools.js');
+    const dirs = findTraeCliDataDirs();
+    assert.ok(dirs.includes(join(runtime, 'sessions')));
+    assert.ok(dirs.includes(archive));
+    const fixtureRoot = join(root, 'fixture');
+    mkdirSync(fixtureRoot);
+    cpSync(join(runtime, 'sessions', '2026'), join(fixtureRoot, '2026'), { recursive: true });
+    cpSync(archive, fixtureRoot, { recursive: true });
+    process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = fixtureRoot;
+    const { buckets, sessions } = await parse();
+    assert.equal(sessions.length, 0);
+    assert.deepEqual(buckets.map(bucket => [
+      bucket.source, bucket.project, bucket.model, bucket.bucketStart,
+      bucket.inputTokens, bucket.outputTokens, bucket.cachedInputTokens,
+      bucket.reasoningOutputTokens, bucket.totalTokens,
+    ]).sort((a, b) => a[3].localeCompare(b[3])), [
+      ['trae-cli', 'demo', 'display-model', '2026-12-07T23:30:00.000Z', 40, 0, 0, 0, 40],
+      ['trae-cli', 'demo', 'native-model', '2026-12-08T00:00:00.000Z', 30, 9, 70, 6, 45],
+      ['trae-cli', 'demo', 'native-model', '2026-12-08T00:30:00.000Z', 100, 14, 20, 6, 120],
+      ['trae-cli', 'demo', 'display-model', '2026-12-08T01:00:00.000Z', 80, 16, 80, 9, 105],
+      ['trae-cli', 'demo', 'display-model', '2026-12-08T01:30:00.000Z', 40, 0, 0, 0, 40],
+      ['trae-cli', 'demo', 'display-model', '2026-12-08T02:00:00.000Z', 40, 0, 0, 0, 40],
+      ['trae-cli', 'demo', 'display-model', '2026-12-08T02:30:00.000Z', 40, 0, 0, 0, 40],
+    ]);
+  } finally {
+    if (previousRuntime === undefined) delete process.env.TRAECLI_HOME;
+    else process.env.TRAECLI_HOME = previousRuntime;
+    if (previousOverride === undefined) delete process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+    else process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = previousOverride;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parse skips the full source after a rollout directory or file read error', {
+  skip: typeof process.getuid !== 'function' || process.getuid() === 0,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-trae-unreadable-'));
+  const previousOverride = process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+  process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = root;
+  try {
+    const visible = join(root, 'rollout-visible.jsonl');
+    const day = join(root, '2026', '12', '08');
+    const nested = join(day, 'rollout-nested.jsonl');
+    mkdirSync(day, { recursive: true });
+    const body = JSON.stringify({
+      type: 'token_usage_record',
+      timestamp: '2026-12-08T00:00:00Z',
+      payload: { usage: { input_tokens: 40 } },
+    });
+    writeFileSync(visible, body);
+    writeFileSync(nested, body);
+    assert.equal((await parse()).buckets[0].inputTokens, 80);
+
+    for (const path of [day, nested]) {
+      chmodSync(path, 0);
+      try {
+        const { buckets, sessions, skipped, warnings } = await parse();
+        assert.deepEqual(buckets, []);
+        assert.deepEqual(sessions, []);
+        assert.equal(skipped, true);
+        assert.equal(warnings.length, 1);
+      } finally {
+        chmodSync(path, 0o700);
+      }
+    }
+  } finally {
+    if (previousOverride === undefined) delete process.env.VIBE_USAGE_TRAE_CLI_SESSIONS;
+    else process.env.VIBE_USAGE_TRAE_CLI_SESSIONS = previousOverride;
     rmSync(root, { recursive: true, force: true });
   }
 });
