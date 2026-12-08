@@ -253,13 +253,23 @@ export function getMcodeDbPaths(env = process.env, home = homedir()) {
 }
 
 // Devin (CLI and Desktop share one agent backend) keeps all sessions in a
-// single WAL database: $XDG_DATA_HOME/devin/cli/sessions.db, defaulting to
-// ~/.local/share/devin/cli/sessions.db. Fixture override: VIBE_USAGE_DEVIN_DB.
-export function getDevinDbPath(env = process.env, home = homedir()) {
+// single WAL database: on macOS / Linux $XDG_DATA_HOME/devin/cli/sessions.db,
+// defaulting to ~/.local/share/devin/cli/sessions.db; on Windows
+// %APPDATA%\Devin\cli\sessions.db (issues #104, #244). Fixture override:
+// VIBE_USAGE_DEVIN_DB, on every platform.
+export function getDevinDbPath(env = process.env, home = homedir(), platform = process.platform) {
+  const pathImpl = platform === 'win32' ? win32 : posix;
   const override = env.VIBE_USAGE_DEVIN_DB?.trim();
-  if (override) return isAbsolute(override) ? override : resolve(override);
-  const dataHome = env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share');
-  return join(dataHome, 'devin', 'cli', 'sessions.db');
+  if (override) {
+    if (platform !== process.platform) return pathImpl.resolve(override);
+    return isAbsolute(override) ? override : resolve(override);
+  }
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim() || pathImpl.join(home, 'AppData', 'Roaming');
+    return pathImpl.join(appData, 'Devin', 'cli', 'sessions.db');
+  }
+  const dataHome = env.XDG_DATA_HOME?.trim() || pathImpl.join(home, '.local', 'share');
+  return pathImpl.join(dataHome, 'devin', 'cli', 'sessions.db');
 }
 
 export function getMimocodeDbPath(env = process.env) {
