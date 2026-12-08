@@ -119,6 +119,43 @@ test('devin is registered and resolves env/XDG paths', () => {
   );
 });
 
+// #244: Windows keeps the store under %APPDATA%\Devin\cli, not the XDG data home.
+test('devin resolves the Windows store under APPDATA and keeps other platforms as they were', () => {
+  const home = 'C:\\Users\\u';
+  assert.equal(
+    resolveDevinDbPath({ APPDATA: 'D:\\Roaming' }, home, 'win32'),
+    'D:\\Roaming\\Devin\\cli\\sessions.db',
+  );
+  assert.equal(
+    resolveDevinDbPath({}, home, 'win32'),
+    'C:\\Users\\u\\AppData\\Roaming\\Devin\\cli\\sessions.db',
+  );
+  // XDG_DATA_HOME is not where Devin writes on Windows.
+  assert.equal(
+    resolveDevinDbPath({ APPDATA: 'D:\\Roaming', XDG_DATA_HOME: 'D:\\xdg' }, home, 'win32'),
+    'D:\\Roaming\\Devin\\cli\\sessions.db',
+  );
+  // The override still wins on every platform.
+  assert.equal(
+    resolveDevinDbPath({ VIBE_USAGE_DEVIN_DB: 'E:\\devin.db', APPDATA: 'D:\\Roaming' }, home, 'win32'),
+    'E:\\devin.db',
+  );
+  assert.equal(
+    resolveDevinDbPath({ VIBE_USAGE_DEVIN_DB: '/tmp/devin.db', XDG_DATA_HOME: '/tmp/xdg' }, '/home/u', 'linux'),
+    '/tmp/devin.db',
+  );
+  for (const platform of ['linux', 'darwin']) {
+    assert.equal(
+      resolveDevinDbPath({ APPDATA: '/ignored' }, '/home/u', platform),
+      '/home/u/.local/share/devin/cli/sessions.db',
+    );
+    assert.equal(
+      resolveDevinDbPath({ XDG_DATA_HOME: '/tmp/xdg', APPDATA: '/ignored' }, '/home/u', platform),
+      '/tmp/xdg/devin/cli/sessions.db',
+    );
+  }
+});
+
 test('devin aggregates metrics with cache creation folded into input', async () => {
   const db = await fixtureDb(schema, `
     ${insertSession('s1', '/Users/x/Coding/proj-a')}

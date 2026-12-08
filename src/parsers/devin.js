@@ -49,8 +49,8 @@ const USAGE_SQL = `
   LEFT JOIN sessions AS s ON s.id = m.session_id
 `;
 
-export function resolveDevinDbPath(env = process.env, home) {
-  return getDevinDbPath(env, home);
+export function resolveDevinDbPath(env = process.env, home, platform) {
+  return getDevinDbPath(env, home, platform);
 }
 
 /**
