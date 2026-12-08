@@ -109,13 +109,14 @@ test('devin is registered and resolves env/XDG paths', () => {
     resolveDevinDbPath({ VIBE_USAGE_DEVIN_DB: '/tmp/devin.db' }),
     '/tmp/devin.db',
   );
+  // The XDG rule is the macOS / Linux one; Windows is covered below.
   assert.equal(
-    resolveDevinDbPath({ XDG_DATA_HOME: '/tmp/xdg' }),
-    join('/tmp/xdg', 'devin', 'cli', 'sessions.db'),
+    resolveDevinDbPath({ XDG_DATA_HOME: '/tmp/xdg' }, undefined, 'linux'),
+    '/tmp/xdg/devin/cli/sessions.db',
   );
   assert.equal(
-    resolveDevinDbPath({}, '/home/u'),
-    join('/home/u', '.local', 'share', 'devin', 'cli', 'sessions.db'),
+    resolveDevinDbPath({}, '/home/u', 'linux'),
+    '/home/u/.local/share/devin/cli/sessions.db',
   );
 });
 
