@@ -43,7 +43,7 @@ export const WARNING_CODES = Object.freeze({
   backfill_paused: '历史补齐本次暂停，下次继续',
   account_changed: '登录账号已更换',
   events_regressed: '最新事件时间回退（可能换成了另一个账号）',
-  upload_withheld: '部分窗口暂停上传（切点保护）',
+  upload_withheld: '部分用量暂缓上传',
   parser_error: '解析出错',
   invalid_result: '解析结果无效',
   other: '其他',
@@ -59,7 +59,9 @@ export function isWarningCode(code) {
 const RULES = [
   // Codex held for one sync because the server did not report this machine's
   // Ultrafast cut (codex-ultrafast.js).
-  ['upload_withheld', /Ultrafast 档位起点|保留已上传窗口的明细来源/],
+  // Trae CLI 2.0 copied usage whose original bucket cannot be recovered is
+  // kept out of the upload (parsers/trae-cli.js).
+  ['upload_withheld', /Ultrafast 档位起点|保留已上传窗口的明细来源|original time bucket unavailable/],
   // Cursor 3.27+ token encryption (issue #144). Its notice also says
   // "暂不支持读取", so it must precede the format rule.
   ['cursor_token_encrypted', /已加密保存登录凭证|issues\/144/],
@@ -118,6 +120,7 @@ const RULES = [
   ['read_failed', new RegExp([
     'cannot read',
     'cannot stat',
+    'could not read',
     '无法读取',
     '读取失败',
     'dsh: skipping',

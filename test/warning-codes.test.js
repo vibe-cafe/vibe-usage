@@ -35,6 +35,8 @@ const CASES = [
   [`Claude Code: 额外目录不可用 ${HOME}/备份/.claude: 目录不存在`, 'extra_root_unavailable'],
   // SQLite ledgers
   ['alma: cannot read usage database (database is locked)', 'read_failed'],
+  ['trae-cli: could not read local session logs; skipped this scan', 'read_failed'],
+  ['trae-cli: original time bucket unavailable for 2 copied usage records', 'upload_withheld'],
   ['alma: cannot read usage database (incompatible database schema)', 'unsupported_format'],
   ['cindy: cannot read usage database (database unavailable)', 'read_failed'],
   ['cindy: cannot read usage database (read failed)', 'read_failed'],
