@@ -59,7 +59,9 @@ export function isWarningCode(code) {
 const RULES = [
   // Codex held for one sync because the server did not report this machine's
   // Ultrafast cut (codex-ultrafast.js).
-  ['upload_withheld', /Ultrafast 档位起点|保留已上传窗口的明细来源/],
+  // Trae CLI 2.0 copied usage whose original bucket cannot be recovered is
+  // kept out of the upload (parsers/trae-cli.js).
+  ['upload_withheld', /Ultrafast 档位起点|保留已上传窗口的明细来源|original time bucket unavailable/],
   // Cursor 3.27+ token encryption (issue #144). Its notice also says
   // "暂不支持读取", so it must precede the format rule.
   ['cursor_token_encrypted', /已加密保存登录凭证|issues\/144/],
@@ -118,6 +120,7 @@ const RULES = [
   ['read_failed', new RegExp([
     'cannot read',
     'cannot stat',
+    'could not read',
     '无法读取',
     '读取失败',
     'dsh: skipping',
