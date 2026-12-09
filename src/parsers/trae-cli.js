@@ -2,7 +2,7 @@ import { createReadStream, readdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { basename, join } from 'node:path';
 import { findTraeCliDataDirs } from '../tools.js';
-import { aggregateToBuckets, extractSessions } from './aggregate.js';
+import { aggregateToBuckets, extractSessions, roundToHalfHour } from './aggregate.js';
 import { readJsonSafe, projectFromCwd, projectFromPath, toCount } from './fs-utils.js';
 
 // Trae writes each LLM call as several nested spans that share one session-level
@@ -150,6 +150,25 @@ function copyKey(threadId, fingerprint) {
   return JSON.stringify([threadId, fingerprint]);
 }
 
+function epochSeconds(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value * 1000 : NaN;
+}
+
+function originalReplayTime({ entry, forkTime, originTurn, sampledAt }) {
+  const recordedAt = entry.timestamp.getTime();
+  if (recordedAt < forkTime) return entry.timestamp;
+  if (sampledAt < forkTime) return new Date(sampledAt);
+  // A copied task retains its original start and finish. The finish is stored
+  // in whole seconds, so include the whole last second in the bucket check.
+  const start = originTurn?.start;
+  const end = originTurn?.end;
+  if (Number.isFinite(start) && end >= start && end <= recordedAt &&
+      roundToHalfHour(start).getTime() === roundToHalfHour(end + 999).getTime()) {
+    return new Date(start);
+  }
+  return null;
+}
+
 async function readRollout(path, nativeRows, displayRows) {
   const fileId = basename(path);
   let sessionId;
@@ -158,6 +177,8 @@ async function readRollout(path, nativeRows, displayRows) {
   let project = 'unknown';
   let model;
   let previousNative = null;
+  let forkTime = NaN;
+  let currentTurn;
   const replayProjects = new Map();
   let replayThreadId;
 
@@ -171,12 +192,14 @@ async function readRollout(path, nativeRows, displayRows) {
         if (replayId && (replayId === forkedFromId || replayThreadId)) {
           replayProjects.set(replayId, projectFromCwd(payload.cwd));
           replayThreadId = replayId;
+          currentTurn = undefined;
         }
         return;
       }
       hasSessionMeta = true;
       sessionId = payload.id || payload.session_id;
       forkedFromId = payload.forked_from_id;
+      forkTime = Date.parse(payload.timestamp || timestamp);
       project = projectFromCwd(payload.cwd);
     } else if (type === 'turn_context') {
       model = payload.model;
@@ -184,8 +207,17 @@ async function readRollout(path, nativeRows, displayRows) {
       if (payload.thread_id === sessionId) {
         replayThreadId = undefined;
         previousNative = null;
-      } else if (replayProjects.has(payload.thread_id)) {
+        currentTurn = undefined;
+      } else if (replayThreadId !== payload.thread_id && replayProjects.has(payload.thread_id)) {
         replayThreadId = payload.thread_id;
+        currentTurn = undefined;
+      }
+    } else if (type === 'event_msg' && payload.type === 'task_started') {
+      currentTurn = { id: payload.turn_id, start: epochSeconds(payload.started_at) };
+    } else if (type === 'event_msg' && (payload.type === 'task_complete' || payload.type === 'turn_aborted')) {
+      if (currentTurn?.id && currentTurn.id === payload.turn_id) {
+        currentTurn.end = epochSeconds(payload.completed_at);
+        currentTurn = undefined;
       }
     } else if (type === 'token_usage_record') {
       const threadId = payload.thread_id || replayThreadId || sessionId || fileId;
@@ -203,7 +235,8 @@ async function readRollout(path, nativeRows, displayRows) {
       const replayKey = total > 0 && payload.turn_id && payload.response_id ? JSON.stringify(identity) : key;
       const existing = nativeRows.get(key);
       if (!existing || (existing.replayed && !replayed)) {
-        nativeRows.set(key, { entry, replayed, replayKey });
+        const originTurn = payload.turn_id === currentTurn?.id ? currentTurn : undefined;
+        nativeRows.set(key, { entry, replayed, replayKey, forkTime, originTurn });
       }
     } else if (type === 'event_msg' && payload.type === 'token_count') {
       if (typeof timestamp !== 'string') return;
@@ -227,8 +260,13 @@ async function readRollout(path, nativeRows, displayRows) {
       if (existing) {
         existing.mirrored ||= mirrored;
       } else {
+        const contextUsage = payload.context?.contextUsage;
+        // The sampled epoch second survives a re-stamp and is the original
+        // display event's second in the recorded writer.
+        const sampledAt = contextUsage?.threadId === originThreadId ? epochSeconds(contextUsage.sampledAt) : NaN;
         displayRows.set(key, {
           threadId, originThreadId, forkedFromId, fingerprint, usageFingerprint, timeMs, total, entry, mirrored,
+          forkTime, originTurn: currentTurn, sampledAt,
         });
       }
     }
@@ -237,20 +275,28 @@ async function readRollout(path, nativeRows, displayRows) {
 
 function addNativeUsage(entries, nativeRows) {
   const retained = new Set();
+  const withheld = new Set();
   for (const row of nativeRows.values()) {
     if (row.replayed) continue;
     entries.push(row.entry);
     retained.add(row.replayKey);
   }
-  // Originals provide the real timestamp/project. If the original was
-  // removed, retain the earliest remaining replay of each accounting row.
+  // Originals provide the real timestamp/project. A surviving copy needs
+  // evidence of its original bucket before it can replace a missing original.
   const replays = [...nativeRows.values()].filter(row => row.replayed)
     .sort((a, b) => a.entry.timestamp - b.entry.timestamp);
   for (const row of replays) {
     if (retained.has(row.replayKey)) continue;
-    entries.push(row.entry);
+    const timestamp = originalReplayTime(row);
+    if (!timestamp) {
+      withheld.add(row.replayKey);
+      continue;
+    }
+    entries.push({ ...row.entry, timestamp });
+    withheld.delete(row.replayKey);
     retained.add(row.replayKey);
   }
+  return withheld.size;
 }
 
 function addDisplayUsage(entries, displayRows) {
@@ -271,7 +317,7 @@ function addDisplayUsage(entries, displayRows) {
       originals.set(originKey, (originals.get(originKey) || 0) + 1);
       if (!mirrored) entries.push(entry);
     } else {
-      replays.push({ originKey, threadId, entry, mirrored });
+      replays.push({ originKey, threadId, entry, mirrored, timestamp: originalReplayTime(row) });
     }
   }
   // Pair occurrences per fork so a new call with the same usage after a
@@ -287,11 +333,17 @@ function addDisplayUsage(entries, displayRows) {
     const occurrenceKey = copyKey(originKey, occurrence);
     const firstCopy = retained.get(occurrenceKey);
     // A mirror in any fork proves the native replay supplies this occurrence.
-    if (!firstCopy || mirrored) retained.set(occurrenceKey, replay);
+    if (!firstCopy || mirrored || (!firstCopy.mirrored && !firstCopy.timestamp && replay.timestamp)) {
+      retained.set(occurrenceKey, replay);
+    }
   }
-  for (const { entry, mirrored } of retained.values()) {
-    if (!mirrored) entries.push(entry);
+  let withheld = 0;
+  for (const { entry, mirrored, timestamp } of retained.values()) {
+    if (mirrored) continue;
+    if (timestamp) entries.push({ ...entry, timestamp });
+    else withheld++;
   }
+  return withheld;
 }
 
 async function parseTraeCli() {
@@ -371,12 +423,12 @@ async function parseTraeCli() {
     }
   }
 
-  addNativeUsage(entries, nativeRows);
-  addDisplayUsage(entries, displayRows);
+  const withheld = addNativeUsage(entries, nativeRows) + addDisplayUsage(entries, displayRows);
 
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(events),
+    ...(withheld ? { warnings: [`trae-cli: original time bucket unavailable for ${withheld} copied usage records`] } : {}),
   };
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse, selectTraeUsageSpans } from '../src/parsers/trae-cli.js';
@@ -380,10 +380,21 @@ function rolloutFixture(t) {
   };
 }
 
-const fixtureMeta = (id, forkedFromId) => ({
+const fixtureMeta = (id, forkedFromId, timestamp) => ({
   type: 'session_meta',
-  payload: { id, forked_from_id: forkedFromId, cwd: `/fixture/${id}` },
+  payload: { id, forked_from_id: forkedFromId, cwd: `/fixture/${id}`, timestamp },
 });
+
+function fixtureTask(type, originalTime) {
+  const when = Date.parse(originalTime) / 1000;
+  return {
+    type: 'event_msg',
+    payload: {
+      type, turn_id: 'turn',
+      [type === 'task_started' ? 'started_at' : 'completed_at']: when,
+    },
+  };
+}
 
 const fixtureNative = (timestamp, threadId, input, total) => ({
   timestamp,
@@ -438,11 +449,14 @@ for (const withNativeReplay of [true, false]) {
       fixtureNative('2026-12-08T00:01:00Z', 'parent', 100, 110),
       fixtureDisplay('2026-12-08T00:01:01Z', 100, 110),
     ]);
-    const replay = [parentMeta];
+    const replay = [parentMeta, fixtureTask('task_started', '2026-12-08T00:00:30Z')];
     if (withNativeReplay) {
       replay.push(fixtureNative('2026-12-08T02:01:00Z', 'parent', 100, 110));
     }
-    replay.push(fixtureDisplay('2026-12-08T02:01:01Z', 100, 110));
+    replay.push(
+      fixtureDisplay('2026-12-08T02:01:01Z', 100, 110),
+      fixtureTask('task_complete', '2026-12-08T00:01:02Z'),
+    );
     writeRollout('child', [
       fixtureMeta('child', 'parent'),
       ...replay,
@@ -458,7 +472,7 @@ for (const withNativeReplay of [true, false]) {
     ]);
     rmSync(parentPath);
     assert.deepEqual((await totals()).sort((a, b) => a[1].localeCompare(b[1])), [
-      ['parent', '2026-12-08T02:00:00.000Z', 110],
+      ['parent', '2026-12-08T00:00:00.000Z', 110],
       ['child', '2026-12-08T03:00:00.000Z', 110],
     ]);
   });
@@ -470,13 +484,17 @@ test('parse reconciles native and display-only copies of a missing parent across
   writeRollout('display-fork', [
     fixtureMeta('display-fork', 'missing-parent'),
     parent,
+    fixtureTask('task_started', '2026-12-08T00:00:00Z'),
     fixtureDisplay('2026-12-08T01:00:00Z', 100, 110),
+    fixtureTask('task_complete', '2026-12-08T00:00:01Z'),
   ]);
   writeRollout('native-fork', [
     fixtureMeta('native-fork', 'missing-parent'),
     parent,
+    fixtureTask('task_started', '2026-12-08T00:00:00Z'),
     fixtureNative('2026-12-08T02:00:00Z', 'missing-parent', 100, 110),
     fixtureDisplay('2026-12-08T02:00:01Z', 100, 110),
+    fixtureTask('task_complete', '2026-12-08T00:00:01Z'),
   ]);
   const { buckets } = await parse();
   assert.equal(buckets.length, 1);
@@ -488,11 +506,111 @@ test('parse keeps distinct fork replay events stamped within the same millisecon
   writeRollout('fork', [
     fixtureMeta('fork', 'missing-parent'),
     fixtureMeta('missing-parent'),
+    fixtureTask('task_started', '2026-12-08T00:00:00Z'),
     fixtureDisplay('2026-12-08T01:00:00.123100Z', 100, 110),
     fixtureDisplay('2026-12-08T01:00:00.123200Z', 0, 0),
     fixtureDisplay('2026-12-08T01:00:00.123300Z', 100, 110),
+    fixtureTask('task_complete', '2026-12-08T00:00:01Z'),
   ]);
   const { buckets } = await parse();
   assert.equal(buckets.length, 1);
   assert.equal(buckets[0].totalTokens, 220);
+});
+
+test('parse uses the preserved display sampling second across a half-hour boundary', async t => {
+  const writeRollout = rolloutFixture(t);
+  const replay = fixtureDisplay('2026-12-08T02:00:01Z', 100, 110);
+  replay.payload.context.contextUsage = {
+    threadId: 'missing-parent',
+    sampledAt: Date.parse('2026-12-08T00:42:00Z') / 1000,
+  };
+  writeRollout('fork', [
+    fixtureMeta('fork', 'missing-parent', '2026-12-08T02:00:00Z'),
+    fixtureMeta('missing-parent'),
+    fixtureTask('task_started', '2026-12-08T00:21:00Z'),
+    replay,
+    fixtureTask('task_complete', '2026-12-08T00:44:00Z'),
+  ]);
+  const { buckets } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].bucketStart, '2026-12-08T00:30:00.000Z');
+  assert.equal(buckets[0].totalTokens, 110);
+});
+
+test('parse withholds re-stamped native usage when the source turn spans two buckets', async t => {
+  const writeRollout = rolloutFixture(t);
+  writeRollout('fork', [
+    fixtureMeta('fork', 'missing-parent', '2026-12-08T02:00:00Z'),
+    fixtureMeta('missing-parent'),
+    fixtureTask('task_started', '2026-12-08T00:29:59Z'),
+    fixtureNative('2026-12-08T02:00:01Z', 'missing-parent', 100, 110),
+    fixtureDisplay('2026-12-08T02:00:01Z', 100, 110),
+    fixtureTask('task_complete', '2026-12-08T00:30:00Z'),
+    { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: 'fork' } },
+    fixtureNative('2026-12-08T02:01:00Z', 'fork', 200, 220),
+  ]);
+  const { buckets, warnings } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].totalTokens, 220);
+  assert.match(warnings[0], /original time bucket unavailable for 1 copied usage record/);
+});
+
+test('parse retains an orphan copy whose event time predates the fork', async t => {
+  const writeRollout = rolloutFixture(t);
+  writeRollout('fork', [
+    fixtureMeta('fork', 'missing-parent', '2026-12-08T02:00:00Z'),
+    fixtureNative('2026-12-08T00:01:00Z', 'missing-parent', 100, 110),
+    fixtureDisplay('2026-12-08T00:01:01Z', 100, 110),
+  ]);
+  const { buckets } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].bucketStart, '2026-12-08T00:00:00.000Z');
+  assert.equal(buckets[0].totalTokens, 110);
+});
+
+function writeRecordedRollout(writeRollout, group, role) {
+  const path = new URL(`./fixtures/trae-cli-v2/${group}/rollout-${role}.jsonl`, import.meta.url);
+  const records = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  return writeRollout(role, records);
+}
+
+async function recordedBuckets() {
+  const { buckets, skipped, warnings } = await parse();
+  assert.notEqual(skipped, true);
+  assert.equal(warnings, undefined);
+  return buckets.sort((a, b) => a.bucketStart.localeCompare(b.bucketStart));
+}
+
+function recordedUsageTotals(buckets) {
+  return ['inputTokens', 'outputTokens', 'cachedInputTokens', 'reasoningOutputTokens']
+    .map(field => buckets.reduce((total, bucket) => total + bucket[field], 0));
+}
+
+test('recorded paginated resume, fork, and subagent account for six calls once', async t => {
+  const writeRollout = rolloutFixture(t);
+  for (const role of ['parent', 'fork', 'subagent']) writeRecordedRollout(writeRollout, 'lifecycle', role);
+  assert.deepEqual(recordedUsageTotals(await recordedBuckets()), [1890, 189, 210, 21]);
+});
+
+test('recorded cross-day UI replay retains the same buckets after the parent disappears', async t => {
+  const writeRollout = rolloutFixture(t);
+  const parent = writeRecordedRollout(writeRollout, 'ui-only-fork', 'parent');
+  writeRecordedRollout(writeRollout, 'ui-only-fork', 'fork');
+  const withParent = await recordedBuckets();
+  assert.equal(withParent.length, 2);
+  assert.notEqual(withParent[0].bucketStart.slice(0, 10), withParent[1].bucketStart.slice(0, 10));
+  assert.deepEqual(recordedUsageTotals(withParent), [900, 90, 100, 10]);
+  rmSync(parent);
+  assert.deepEqual(await recordedBuckets(), withParent);
+});
+
+test('recorded cross-day native replay retains the original bucket after the parent disappears', async t => {
+  const writeRollout = rolloutFixture(t);
+  const parent = writeRecordedRollout(writeRollout, 'native-fork', 'parent');
+  writeRecordedRollout(writeRollout, 'native-fork', 'fork');
+  const withParent = await recordedBuckets();
+  assert.equal(withParent.length, 1);
+  assert.deepEqual(recordedUsageTotals(withParent), [270, 27, 30, 3]);
+  rmSync(parent);
+  assert.deepEqual(await recordedBuckets(), withParent);
 });
