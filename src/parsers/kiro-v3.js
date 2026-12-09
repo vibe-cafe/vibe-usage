@@ -2,6 +2,7 @@ import { createReadStream, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { projectFromCwd, readJsonSafe } from './fs-utils.js';
+import { calibrateKiroContext } from './kiro-context.js';
 
 function childDirectories(path) {
   try {
@@ -43,13 +44,18 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
   const seen = new Set();
   let pendingInput = 0;
   let cumulative = 0;
+  let previousContext;
   let call = null;
 
   function flush() {
     if (!call) return;
-    const { key, timestamp, inputTokens, outputTokens, reasoningOutputTokens, signatureTokens } = call;
-    const cachedInputTokens = cumulative + overhead;
-    if (inputTokens || outputTokens || reasoningOutputTokens) {
+    const { key, timestamp, outputTokens, reasoningOutputTokens, signatureTokens } = call;
+    const measuredModel = call.contextUsage?.modelId || call.measuredModel;
+    const calibrated = calibrateKiroContext(call.contextUsage, measuredModel, previousContext, call.inputTokens, cumulative);
+    const inputTokens = calibrated?.inputTokens ?? call.inputTokens;
+    const cachedInputTokens = calibrated?.cachedInputTokens ?? (cumulative + overhead);
+    previousContext = { model: measuredModel, total: calibrated?.total };
+    if (inputTokens || outputTokens || reasoningOutputTokens || calibrated?.total) {
       calls.push({ key, entry: {
         source: 'kiro',
         model: call.model && call.model !== 'auto' ? call.model : 'kiro-token-estimate',
@@ -61,7 +67,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
         cachedInputTokens,
       } });
     }
-    cumulative += inputTokens + outputTokens + reasoningOutputTokens + signatureTokens;
+    cumulative += call.inputTokens + outputTokens + reasoningOutputTokens + signatureTokens;
     call = null;
   }
 
@@ -88,6 +94,12 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       if (payload.type !== 'turn_start') pendingInput = 0;
       continue;
     }
+    if (payload.type === 'session_metadata' && payload.key === 'contextUsage') {
+      if (call && typeof payload.executionId === 'string' && payload.executionId && payload.executionId === call.executionId) {
+        call.contextUsage ??= payload.value;
+      }
+      continue;
+    }
     if (payload.type !== 'assistant' && payload.type !== 'tool_call') continue;
 
     const { responseMessageId, executionId } = payload;
@@ -96,7 +108,8 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       (responseMessageId && call.responseMessageId && !sameResponse) || (call.receivedInput && !sameResponse))) {
       flush();
     }
-    if (typeof payload.reasoningModelId === 'string' && payload.reasoningModelId) model = payload.reasoningModelId;
+    const recordedModel = typeof payload.reasoningModelId === 'string' && payload.reasoningModelId;
+    if (recordedModel) model = recordedModel;
     if (!call) {
       call = {
         key, timestamp, executionId, responseMessageId, model, inputTokens: pendingInput,
@@ -105,6 +118,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       pendingInput = 0;
     }
     call.model = model;
+    if (recordedModel) call.measuredModel = recordedModel;
     call.responseMessageId ||= responseMessageId;
     if (payload.type === 'tool_call') {
       call.outputTokens += estimateTokens({ name: payload.toolName, args: payload.args });

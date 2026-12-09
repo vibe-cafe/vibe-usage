@@ -125,3 +125,72 @@ test('an unreadable legacy database preserves native usage and existing sync sta
   assert.equal(result.buckets[0].totalTokens, 4);
   assert.equal(result.skipped, true);
 });
+
+test('Kiro v3 calibrates the recorded model and includes output after its context snapshot', async t => {
+  const { sessions } = fixture(t);
+  const first = '2026-10-30T10:05:00Z';
+  const second = '2026-10-31T10:42:00Z';
+  writeSession(sessions, 'workspace', 'sess_calibrated', [
+    event('user-1', first, 'user', { content: 'abcdefgh' }),
+    event('reasoning-1', first, 'assistant', {
+      executionId: 'turn-1', responseMessageId: 'r-1', operationType: 'Reasoning',
+      reasoningModelId: 'claude-sonnet-4.5', content: 'ijkl',
+    }),
+    event('wrong-snapshot', first, 'session_metadata', { executionId: 'other-turn', key: 'contextUsage', value: { usagePercentage: 80 } }),
+    event('snapshot-1', first, 'session_metadata', { executionId: 'turn-1', key: 'contextUsage', value: { usagePercentage: 5 } }),
+    event('answer-1', first, 'assistant', { executionId: 'turn-1', responseMessageId: 'r-1', content: 'abcdefgh' }),
+    event('end-1', first, 'turn_end', { executionId: 'turn-1' }),
+    event('user-2', second, 'user', { content: 'abcdefgh' }),
+    event('reasoning-2', second, 'assistant', {
+      executionId: 'turn-2', responseMessageId: 'r-2', operationType: 'Reasoning',
+      reasoningModelId: 'claude-sonnet-5.5', content: 'ijkl',
+    }),
+    event('snapshot-2', second, 'session_metadata', { executionId: 'turn-2', key: 'contextUsage', value: { usagePercentage: 5 } }),
+    event('answer-2', second, 'assistant', { executionId: 'turn-2', responseMessageId: 'r-2', content: 'abcdefgh' }),
+  ]);
+  const result = await parse();
+  assert.deepEqual(result.buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens, b.outputTokens, b.reasoningOutputTokens]), [
+    ['claude-sonnet-4.5', 10_000, 0, 2, 1],
+    ['claude-sonnet-5.5', 50_000, 0, 2, 1],
+  ]);
+});
+
+test('Kiro v3 cannot calibrate a response using missing execution ids or the final session model', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-30T10:05:00Z';
+  writeSession(sessions, 'workspace', 'sess_no_execution', [
+    event('u-1', timestamp, 'user', { content: 'abcdefgh' }),
+    event('a-1', timestamp, 'assistant', { reasoningModelId: 'claude-sonnet-5.5', content: 'ijklmnop' }),
+    event('s-1', timestamp, 'session_metadata', { key: 'contextUsage', value: { usagePercentage: 50 } }),
+    event('end-1', timestamp, 'turn_end'),
+  ]);
+  writeSession(sessions, 'workspace', 'sess_no_model', [
+    event('u-2', timestamp, 'user', { content: 'abcdefgh' }),
+    event('a-2', timestamp, 'assistant', { executionId: 'turn-2', content: 'ijklmnop' }),
+    event('s-2', timestamp, 'session_metadata', { executionId: 'turn-2', key: 'contextUsage', value: { usagePercentage: 50 } }),
+  ]);
+  const result = await parse();
+  assert.deepEqual(result.buckets.map(b => [b.model, b.inputTokens, b.outputTokens]), [
+    ['claude-sonnet-5.5', 4, 4],
+  ]);
+});
+
+test('Kiro v2 cannot apply the final window of an unverified model retroactively', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = Date.parse('2026-10-30T10:05:00Z') / 1000;
+  const model = 'future-model';
+  writeFileSync(join(sessions, 'classic.jsonl'), [
+    { kind: 'Prompt', data: { message_id: 'prompt', meta: { timestamp }, content: [{ kind: 'text', data: 'abcdefgh' }] } },
+    { kind: 'AssistantMessage', data: { message_id: 'response', content: [{ kind: 'text', data: 'ijklmnop' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  const metadata = (turn) => writeFileSync(join(sessions, 'classic.json'), JSON.stringify({
+    session_state: {
+      rts_model_state: { model_info: { model_id: model, context_window_tokens: 1_000_000 } },
+      conversation_metadata: { user_turn_metadatas: [{ model, message_ids: ['prompt', 'response'], final_context_usage_percentage: 5, ...turn }] },
+    },
+  }));
+  metadata({});
+  assert.equal((await parse()).buckets[0].inputTokens, 2);
+  metadata({ context_window_tokens: 200_000 });
+  assert.equal((await parse()).buckets[0].inputTokens, 10_000);
+});
