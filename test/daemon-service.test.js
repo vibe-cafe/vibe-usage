@@ -183,6 +183,18 @@ test('services preserve Cline home, data and session directory overrides', () =>
   }
 });
 
+test('services preserve TRAE CLI shared and runtime directory overrides', () => {
+  const env = { TRAE_HOME: '/tmp/trae shared', TRAECLI_HOME: '/tmp/trae runtime' };
+  const unit = generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const plist = generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const cmd = generateWindowsTaskCmd('C:\\node\\node.exe', 'C:\\vibe\\bin.js', undefined, env);
+  for (const [key, path] of Object.entries(env)) {
+    assert.ok(unit.includes(`Environment="${key}=${path}"`));
+    assert.ok(plist.includes(`<key>${key}</key>\n        <string>${path}</string>`));
+    assert.ok(cmd.includes(`set "${key}=${path}"`));
+  }
+});
+
 test('services preserve a custom Hermes home for background sync', () => {
   const env = { HERMES_HOME: '/tmp/hermes&a<b>' };
   const unit = generateSystemdUnit('/usr/bin/node', '/opt/vibe-usage/bin.js', undefined, env);

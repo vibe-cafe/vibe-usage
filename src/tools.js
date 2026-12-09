@@ -304,20 +304,27 @@ export function findAntigravityDataDirs(extraRoots = [], home = homedir()) {
   ])].filter(existsSync);
 }
 
-export function findTraeCliDataDirs() {
+export function findTraeCliDataDirs({ includeMissing = false } = {}) {
   const envDir = process.env.VIBE_USAGE_TRAE_CLI_SESSIONS?.trim();
   if (envDir) {
-    return [envDir].filter(existsSync);
+    return includeMissing ? [envDir] : [envDir].filter(existsSync);
   }
+  const home = homedir();
+  const sharedHome = process.env.TRAE_HOME?.trim() || join(home, '.trae');
+  const cliHome = process.env.TRAECLI_HOME?.trim() || join(sharedHome, 'cli');
+  const rolloutDirs = [join(cliHome, 'sessions'), join(cliHome, 'archived_sessions')];
+  let legacyDir;
   if (process.platform === 'darwin') {
-    return [join(homedir(), 'Library', 'Caches', 'trae-cli', 'sessions')].filter(existsSync);
+    legacyDir = join(home, 'Library', 'Caches', 'trae-cli', 'sessions');
+  } else if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+    legacyDir = join(localAppData, 'trae-cli', 'cache', 'sessions');
+  } else {
+    const xdgCacheHome = process.env.XDG_CACHE_HOME?.trim() || join(home, '.cache');
+    legacyDir = join(xdgCacheHome, 'trae-cli', 'sessions');
   }
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local');
-    return [join(localAppData, 'trae-cli', 'cache', 'sessions')].filter(existsSync);
-  }
-  const xdgCacheHome = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
-  return [join(xdgCacheHome, 'trae-cli', 'sessions')].filter(existsSync);
+  const dirs = [...new Set([legacyDir, ...rolloutDirs])];
+  return includeMissing ? dirs : dirs.filter(existsSync);
 }
 
 /** Grok home: GROK_HOME env (same as the Grok CLI) or ~/.grok. */
