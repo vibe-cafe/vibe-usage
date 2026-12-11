@@ -67,10 +67,19 @@ export async function parse() {
     const timestamp = new Date(row.timestamp);
     if (Number.isNaN(timestamp.getTime())) continue;
 
-    const inputTokens = toCount(row.inputTokens) + toCount(row.cacheWriteInputTokens);
-    const outputTokens = toCount(row.outputTokens);
+    const rawInput = toCount(row.inputTokens);
+    const rawOutput = toCount(row.outputTokens);
     const cachedInputTokens = toCount(row.cachedInputTokens);
+    const cacheWriteInputTokens = toCount(row.cacheWriteInputTokens);
     const reasoningOutputTokens = toCount(row.reasoningOutputTokens);
+    // Alma stores AI SDK total input/output counts in input_tokens and
+    // output_tokens: input_tokens includes cached_input_tokens (and Anthropic
+    // cache_write_input_tokens), and output_tokens includes reasoning_tokens.
+    // Subtract cached reads and reasoning per row so aggregateToBuckets() and
+    // downstream totals do not double-count them, while preserving cache writes
+    // without double-counting them or letting a row go negative.
+    const inputTokens = Math.max(cacheWriteInputTokens, rawInput - cachedInputTokens);
+    const outputTokens = Math.max(0, rawOutput - reasoningOutputTokens);
     if (inputTokens + outputTokens + cachedInputTokens + reasoningOutputTokens === 0) continue;
 
     entries.push({
