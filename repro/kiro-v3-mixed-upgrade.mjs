@@ -1,0 +1,99 @@
+// Opt-in diagnostic for PR #248; deliberately outside npm test discovery.
+// Run from the PR checkout. Create a separate base checkout at
+// 0435f2b839b8959dcc0a14f66ee0f75b09b0fc53, then run:
+// KIRO_REPRO_BASE=/absolute/path/to/base node --test repro/kiro-v3-mixed-upgrade.mjs
+// The first case is expected to fail before overlap handling is fixed.
+// All records are synthetic; the two real CLI versions send only to localhost.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
+import { bucketKey } from '../src/state.js';
+
+const exec = promisify(execFile);
+const base = process.env.KIRO_REPRO_BASE;
+assert(base, 'Set KIRO_REPRO_BASE to the exact pre-upgrade checkout');
+const head = resolve('.');
+const model = 'claude-sonnet-4.5';
+const date = ['2026-10-30T10:05:00Z','2026-10-30T10:35:00Z','2026-10-31T11:05:00Z'];
+const input = ['Toy prompt Alpha', 'Toy prompt Bravo', 'Toy prompt Charlie'];
+const output = ['Toy answer Alpha', 'Toy answer Bravo', 'Toy answer Charlie'];
+const nodeRunner = `
+  import { parsers } from './src/parsers/index.js';
+  for (const source of Object.keys(parsers)) if (source !== 'kiro') delete parsers[source];
+  const { runSync } = await import('./src/sync.js');
+  await runSync({ throws: true, quiet: true });
+`;
+
+async function replay(t, sharedId) {
+  const root=mkdtempSync(join(tmpdir(),'kiro-mixed-upgrade-'));
+  const sessions=join(root,'sessions'), archives=join(root,'archives'), config=join(root,'config');
+  for (const dir of [sessions,archives,config]) mkdirSync(dir);
+  const id='sess_upgraded';
+  const windows='C:\\fixtures\\classic';
+  const rows=[0,1].flatMap(i=>[
+    {kind:'Prompt',data:{meta:{timestamp:Date.parse(date[i])/1000},content:[{kind:'text',data:input[i]}]}},
+    {kind:'AssistantMessage',data:{content:[{kind:'thinking',data:{text:output[i],modelId:model}}]}}
+  ]);
+  writeFileSync(join(sessions,id+'.json'),JSON.stringify({cwd:windows}));
+  writeFileSync(join(sessions,id+'.jsonl'),rows.map(r=>JSON.stringify(r)).join('\n'));
+  const uploads=[];
+  const server=createServer(async(req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.url.split('?')[0]==='/api/usage/settings') return res.end(JSON.stringify({uploadProject:true}));
+    if(req.url==='/api/usage/ingest' && req.method==='POST'){
+      const chunks=[];for await (const chunk of req) chunks.push(chunk);
+      const {buckets}=JSON.parse(gunzipSync(Buffer.concat(chunks)));
+      uploads.push(...buckets);
+      return res.end(JSON.stringify({ingested:buckets.length,sessions:0}));
+    }
+    res.writeHead(404).end();
+  });
+  t.after(async()=>{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  writeFileSync(join(config,'config.json'),JSON.stringify({apiKey:'vbu_synthetic_mixed_kiro_test',apiUrl:'http://127.0.0.1:'+server.address().port,hostname:'kiro-mixed-fixture'}));
+  const env={PATH:process.env.PATH,HOME:root,TZ:'UTC',
+    KIRO_CLI_SESSIONS_DIR:sessions,KIRO_SESSIONS_DIR:archives,KIRO_USER_PATH:join(root,'missing-ide'),KIRO_CLI_DB_PATH:join(root,'missing.sqlite3'),
+    VIBE_USAGE_DEV:'0',VIBE_USAGE_CONFIG_DIR:config,VIBE_USAGE_STATE_DIR:join(root,'state')};
+  const sync=cwd=>exec(process.execPath,['--input-type=module','-e',nodeRunner],{cwd,env});
+  await sync(base);
+  const baseKeys=uploads.map(bucketKey);
+  assert.equal(baseKeys.length,2,'old binary uploads Alpha and Bravo in separate buckets');
+  assert.deepEqual(uploads.map(x=>x.bucketStart),['2026-10-30T10:00:00.000Z','2026-10-30T10:30:00.000Z']);
+  uploads.length=0;
+  const nativeId=sharedId?id:'sess_other';
+  const dir=join(sessions,'wk',nativeId);
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'session.json'),JSON.stringify({id:nativeId,workspacePaths:[windows],modelId:model}));
+  const v3=[1,2].flatMap(i=>[
+    {id:'u'+i,timestamp:date[i],payload:{type:'user',content:input[i]}},
+    {id:'r'+i,timestamp:date[i],payload:{type:'assistant',operationType:'Reasoning',reasoningModelId:model,executionId:'call'+i,content:output[i]}},
+    {id:'end'+i,timestamp:date[i],payload:{type:'turn_end',executionId:'call'+i}}
+  ]);
+  writeFileSync(join(dir,'messages.jsonl'),v3.map(r=>JSON.stringify(r)).join('\n'));
+  await sync(head);
+  const upgrade=uploads.map(x=>({key:bucketKey(x),start:x.bucketStart}));
+  uploads.length=0;
+  await sync(head);
+  assert.equal(uploads.length,0,'same candidate repeated sync is incremental');
+  return {baseKeys,upgrade};
+}
+
+test('shared session ID: preserve two shipped keys, add only unique next-day continuation',async t=>{
+  const result=await replay(t,true);
+  t.diagnostic(JSON.stringify(result));
+  assert.deepEqual(result.upgrade.map(x=>x.start),['2026-10-31T11:00:00.000Z']);
+  assert(!result.baseKeys.includes(result.upgrade[0].key));
+});
+
+test('different IDs is a control: do not silently drop independent same-time work by matching text/time only',async t=>{
+  const result=await replay(t,false);
+  t.diagnostic(JSON.stringify(result));
+  assert.deepEqual(result.upgrade.map(x=>x.start),['2026-10-30T10:30:00.000Z','2026-10-31T11:00:00.000Z']);
+  assert(result.upgrade.every(x=>!result.baseKeys.includes(x.key)));
+});
