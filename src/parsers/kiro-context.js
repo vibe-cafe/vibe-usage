@@ -45,3 +45,29 @@ export function calibrateKiroContext(snapshot, model, previous, textInput, textH
   const cachedInputTokens = Math.min(reusable, Math.max(0, total - textInput));
   return { total, inputTokens: total - cachedInputTokens, cachedInputTokens };
 }
+
+function concreteModel(id) {
+  if (typeof id !== 'string') return undefined;
+  const model = id.trim().replace(/^qdev::/i, '');
+  return model && !/^auto$/i.test(model) ? model : undefined;
+}
+
+export function estimateKiroInput(snapshot, callModel, previous, textInput, textHistory, overhead) {
+  const recordedModel = concreteModel(snapshot?.modelId);
+  const model = concreteModel(callModel);
+  const contextModel = model ?? recordedModel;
+  const switched = Boolean(contextModel && previous?.model && contextModel !== previous.model);
+  const conflicting = model && recordedModel && model !== recordedModel;
+  const calibrated = conflicting ? null : calibrateKiroContext(snapshot, contextModel,
+    contextModel ? previous : null, textInput, contextModel ? textHistory : 0);
+
+  // A different model still receives the transcript. Without a matched
+  // snapshot, estimate those tokens as fresh input on its first request.
+  const history = textHistory + overhead;
+  return {
+    model: contextModel ?? previous?.model,
+    total: contextModel ? calibrated?.total : undefined,
+    inputTokens: calibrated?.inputTokens ?? (textInput + (switched ? history : 0)),
+    cachedInputTokens: calibrated?.cachedInputTokens ?? (switched ? 0 : history),
+  };
+}

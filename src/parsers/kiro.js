@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { aggregateToBuckets } from './aggregate.js';
-import { calibrateKiroContext } from './kiro-context.js';
+import { estimateKiroInput } from './kiro-context.js';
 import { readKiroV3Sessions } from './kiro-v3.js';
 import { queryDbJsonSnapshotOnLock, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
 
@@ -529,15 +529,12 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
       }
 
       const snapshot = snapshots?.get(data.message_id);
-      const calibrated = snapshot && snapshot.promptId === promptId && snapshot.model === curModel
-        ? calibrateKiroContext(snapshot, curModel, previousContext, pendingInput, cumulative) : null;
-      const inputTokens = calibrated?.inputTokens ?? pendingInput;
-      // Each request re-sends the whole prior conversation (cache read) plus the
-      // optional per-call system-prompt/tool-schema overhead.
-      const cachedInputTokens = calibrated?.cachedInputTokens ?? (cumulative + getKiroCliSystemOverheadTokens());
-      previousContext = { model: curModel, total: calibrated?.total };
+      const matched = snapshot && snapshot.promptId === promptId && snapshot.model === curModel;
+      previousContext = estimateKiroInput(matched ? snapshot : null, curModel, previousContext,
+        pendingInput, cumulative, getKiroCliSystemOverheadTokens());
+      const { inputTokens, cachedInputTokens, total } = previousContext;
 
-      if (inputTokens > 0 || output > 0 || reasoning > 0 || calibrated?.total > 0) {
+      if (inputTokens > 0 || output > 0 || reasoning > 0 || total > 0) {
         entries.push({
           source: 'kiro',
           model: curModel || ESTIMATE_MODEL,
@@ -557,7 +554,7 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
     } else if (ev.kind === 'Compaction') {
       cumulative = estTokens(data.summary);
       pendingInput = 0;
-      previousContext = null;
+      previousContext = { model: previousContext?.model };
     }
   }
 

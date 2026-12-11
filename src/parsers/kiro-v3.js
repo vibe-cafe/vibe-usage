@@ -2,7 +2,7 @@ import { createReadStream, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { projectFromCwd, readJsonSafe } from './fs-utils.js';
-import { calibrateKiroContext } from './kiro-context.js';
+import { estimateKiroInput } from './kiro-context.js';
 
 function childDirectories(path) {
   try {
@@ -39,26 +39,28 @@ function findSessions(root) {
 
 async function readSession({ path, meta, size }, estimateTokens, imageTokens, overhead) {
   const project = projectFromCwd(meta.workspacePaths?.[0] || meta.rootPaths?.[0] || meta.cwd);
-  let model = meta.modelId || meta.modelNamedBy?.modelId || meta.contextSnapshotModelDisplay?.modelId;
   const calls = [];
   const seen = new Set();
+  const contextBefore = new Map();
   let pendingInput = 0;
   let cumulative = 0;
   let previousContext;
   let call = null;
 
+  function callTokens() {
+    return call ? call.inputTokens + call.outputTokens + call.reasoningOutputTokens + call.signatureTokens : 0;
+  }
+
   function flush() {
     if (!call) return;
-    const { key, timestamp, outputTokens, reasoningOutputTokens, signatureTokens } = call;
-    const measuredModel = call.contextUsage?.modelId || call.measuredModel;
-    const calibrated = calibrateKiroContext(call.contextUsage, measuredModel, previousContext, call.inputTokens, cumulative);
-    const inputTokens = calibrated?.inputTokens ?? call.inputTokens;
-    const cachedInputTokens = calibrated?.cachedInputTokens ?? (cumulative + overhead);
-    previousContext = { model: measuredModel, total: calibrated?.total };
-    if (inputTokens || outputTokens || reasoningOutputTokens || calibrated?.total) {
+    const { key, timestamp, outputTokens, reasoningOutputTokens } = call;
+    previousContext = estimateKiroInput(call.contextUsage, call.model, previousContext,
+      call.inputTokens, cumulative, overhead);
+    const { inputTokens, cachedInputTokens, total } = previousContext;
+    if (inputTokens || outputTokens || reasoningOutputTokens || total) {
       calls.push({ key, entry: {
         source: 'kiro',
-        model: call.model && call.model !== 'auto' ? call.model : 'kiro-token-estimate',
+        model: call.model || 'kiro-token-estimate',
         project,
         timestamp,
         inputTokens,
@@ -67,7 +69,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
         cachedInputTokens,
       } });
     }
-    cumulative += call.inputTokens + outputTokens + reasoningOutputTokens + signatureTokens;
+    cumulative += callTokens();
     call = null;
   }
 
@@ -83,6 +85,30 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
     const key = typeof row.id === 'string' ? `${row.id}|${row.timestamp}` : null;
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
+
+    if (payload.type === 'tombstone' &&
+      (payload.kind === 'summarization' || payload.kind === 'checkpoint_revert')) {
+      flush();
+      const boundary = payload.effectiveFromMessageId;
+      cumulative = contextBefore.get(boundary) ?? 0;
+      previousContext = { model: previousContext?.model };
+      pendingInput = 0;
+      // Checkpoints in the removed suffix can no longer be rewind targets.
+      let removed = !contextBefore.has(boundary);
+      for (const id of contextBefore.keys()) {
+        if (id === boundary) removed = true;
+        if (removed) contextBefore.delete(id);
+      }
+      continue;
+    }
+    if (typeof row.id === 'string') {
+      contextBefore.set(row.id, cumulative + callTokens() + pendingInput);
+    }
+    if (payload.type === 'assistant' && payload.operationType === 'Summary') {
+      flush();
+      cumulative += estimateTokens(payload.content);
+      continue;
+    }
 
     if (payload.type === 'user' || payload.type === 'tool_result') {
       pendingInput += estimateTokens(payload.content) + (Array.isArray(payload.images) ? payload.images.length * imageTokens : 0);
@@ -108,17 +134,18 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       (responseMessageId && call.responseMessageId && !sameResponse) || (call.receivedInput && !sameResponse))) {
       flush();
     }
-    const recordedModel = typeof payload.reasoningModelId === 'string' && payload.reasoningModelId;
-    if (recordedModel) model = recordedModel;
     if (!call) {
       call = {
-        key, timestamp, executionId, responseMessageId, model, inputTokens: pendingInput,
+        key, timestamp, executionId, responseMessageId, inputTokens: pendingInput,
         outputTokens: 0, reasoningOutputTokens: 0, signatureTokens: 0, receivedInput: false,
       };
       pendingInput = 0;
     }
-    call.model = model;
-    if (recordedModel) call.measuredModel = recordedModel;
+    // The session header describes the latest selection and is rewritten on
+    // resume. A call's label comes only from records for that call.
+    const model = typeof payload.reasoningModelId === 'string' ? payload.reasoningModelId.trim() : '';
+    if (model && !/^(?:[^:]+::)*auto$/i.test(model)) call.model ||= model;
+    call.executionId ||= executionId;
     call.responseMessageId ||= responseMessageId;
     if (payload.type === 'tool_call') {
       call.outputTokens += estimateTokens({ name: payload.toolName, args: payload.args });
@@ -129,7 +156,8 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       call.outputTokens += estimateTokens(payload.content);
     }
   }
-  flush();
+  // A transcript can still be growing. Wait for a closing boundary before
+  // assigning a bucket to a tail whose Reasoning row might arrive later.
   return calls;
 }
 

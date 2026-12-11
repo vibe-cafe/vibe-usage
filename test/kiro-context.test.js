@@ -3,6 +3,28 @@ import assert from 'node:assert/strict';
 import { calibrateKiroContext } from '../src/parsers/kiro-context.js';
 import { cliEventsToEntries } from '../src/parsers/kiro.js';
 
+test('v2 estimates visible history as fresh input when the new model has no matching snapshot', () => {
+  const first = 'claude-sonnet-4.5';
+  const second = 'claude-haiku-4.5';
+  const prompt = (id, tokens) => ({ kind: 'Prompt', data: { message_id: id,
+    content: [{ kind: 'text', data: 'abcd'.repeat(tokens) }] } });
+  const reply = (id, modelId, tokens) => ({ kind: 'AssistantMessage', data: { message_id: id,
+    content: [{ kind: 'thinking', data: { modelId, text: 'abcd'.repeat(tokens) } }] } });
+  const events = [
+    prompt('p1', 1000), reply('r1', first, 40),
+    prompt('p2', 1), reply('r2', second, 1),
+    prompt('p3', 2), reply('r3', second, 1),
+  ];
+  for (const snapshots of [undefined, new Map([['r2', {
+    promptId: 'p2', model: first, usagePercentage: 5,
+  }]])]) {
+    const entries = cliEventsToEntries(events, { snapshots });
+    assert.deepEqual(entries.map(e => [e.inputTokens, e.cachedInputTokens]), [
+      [1000, 0], [1041, 0], [2, 1042],
+    ]);
+  }
+});
+
 test('Kiro context estimation uses an explicit or known window and bounds cache reuse', () => {
   const fivePercent = { usagePercentage: 5 };
   assert.equal(calibrateKiroContext(fivePercent, 'gpt-5.6-sol', null, 0, 0).total, 49_300);
