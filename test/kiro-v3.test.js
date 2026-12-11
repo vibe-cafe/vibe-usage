@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { parse } from '../src/parsers/kiro.js';
+import { bucketKey } from '../src/state.js';
+
+const execFileAsync = promisify(execFile);
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-kiro-v3-'));
@@ -26,7 +33,7 @@ function fixture(t) {
     }
     rmSync(root, { force: true, recursive: true });
   });
-  return { sessions, archives };
+  return { root, sessions, archives };
 }
 
 function event(id, timestamp, type, fields = {}) {
@@ -46,10 +53,11 @@ test('Kiro v3 replays retained calls by date and counts one response with parall
   const { sessions } = fixture(t);
   const first = '2026-10-30T10:05:00Z';
   const second = '2026-10-31T10:42:00Z';
+  const model = 'claude-sonnet-5.5';
   const parallelTool = event('tool-2', first, 'tool_call', { responseMessageId: 'response-1', args: { query: 'qrstuvwx' } });
   const events = [
     event('user-1', first, 'user', { content: 'abcdefgh' }),
-    event('thinking', first, 'assistant', { responseMessageId: 'response-1', operationType: 'Reasoning', content: 'ijkl', reasoningSignature: 'S'.repeat(40) }),
+    event('thinking', first, 'assistant', { responseMessageId: 'response-1', operationType: 'Reasoning', reasoningModelId: model, content: 'ijkl', reasoningSignature: 'S'.repeat(40) }),
     event('tool-1', first, 'tool_call', { responseMessageId: 'response-1', args: { query: 'mnop' } }),
     event('result-1', first, 'tool_result', { content: 'abcd' }),
     parallelTool,
@@ -59,6 +67,7 @@ test('Kiro v3 replays retained calls by date and counts one response with parall
     event('end-1', first, 'usage_summary', { promptTurnSummaries: [{ unit: 'credit', usage: 999 }] }),
     event('user-2', second, 'user', { content: 'ijklmnop' }),
     event('assistant-2', second, 'assistant', { content: 'qrstuvwx' }),
+    event('end-2', second, 'turn_end'),
     '{unfinished',
   ];
   writeSession(sessions, 'primary', 'sess_original', events, { createdAt: first });
@@ -74,8 +83,9 @@ test('Kiro v3 replays retained calls by date and counts one response with parall
     output: bucket.outputTokens,
     reasoning: bucket.reasoningOutputTokens,
   })), [
-    { day: '2026-10-30', project: 'project', model: 'claude-sonnet-5.5', input: 4, cache: 16, output: 5, reasoning: 1 },
-    { day: '2026-10-31', project: 'project', model: 'claude-sonnet-5.5', input: 2, cache: 20, output: 2, reasoning: 0 },
+    { day: '2026-10-30', project: 'project', model, input: 2, cache: 0, output: 3, reasoning: 1 },
+    { day: '2026-10-30', project: 'project', model: 'kiro-token-estimate', input: 2, cache: 16, output: 2, reasoning: 0 },
+    { day: '2026-10-31', project: 'project', model: 'kiro-token-estimate', input: 2, cache: 20, output: 2, reasoning: 0 },
   ]);
   assert.deepEqual(await parse(), result);
 });
@@ -86,6 +96,7 @@ test('Kiro v3, flat v2 and archive-only sessions share one local snapshot', asyn
   writeSession(sessions, 'workspace', 'sess_v3', [
     event('u', timestamp, 'user', { content: 'abcdefgh' }),
     event('a', timestamp, 'assistant', { content: 'ijklmnop' }),
+    event('done', timestamp, 'turn_end'),
   ]);
   const v2 = join(sessions, 'cli');
   mkdirSync(v2);
@@ -108,7 +119,7 @@ test('Kiro v3, flat v2 and archive-only sessions share one local snapshot', asyn
   const result = await parse();
   assert.deepEqual(result.buckets.map(({ model, inputTokens, totalTokens }) => [model, inputTokens, totalTokens]), [
     ['claude-sonnet-4.5', 1, 2],
-    ['claude-sonnet-5.5', 2, 4],
+    ['kiro-token-estimate', 2, 4],
     ['claude-opus-4.5', 2, 2],
   ]);
 });
@@ -119,9 +130,136 @@ test('an unreadable legacy database preserves native usage and existing sync sta
   writeSession(sessions, 'workspace', 'sess_v3', [
     event('u', timestamp, 'user', { content: 'abcdefgh' }),
     event('a', timestamp, 'assistant', { content: 'ijklmnop' }),
+    event('done', timestamp, 'turn_end'),
   ]);
   writeFileSync(process.env.KIRO_CLI_DB_PATH, 'this file is not a SQLite database');
   const result = await parse();
   assert.equal(result.buckets[0].totalTokens, 4);
   assert.equal(result.skipped, true);
+});
+
+test('Kiro v3 uses call-local Reasoning even without a response ID and ignores header changes', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-30T10:05:00Z';
+  const rows = [
+    event('u1', timestamp, 'user', { content: 'abcdefgh' }),
+    event('start1', timestamp, 'turn_start', { executionId: 'execution-1' }),
+    event('say1', timestamp, 'assistant', { operationType: 'Say', executionId: 'execution-1', content: 'abcdefgh' }),
+    event('think1', timestamp, 'assistant', { operationType: 'Reasoning', executionId: 'execution-1', reasoningModelId: 'qdev::auto', content: 'abcd' }),
+    event('done1', timestamp, 'turn_end', { executionId: 'execution-1' }),
+    event('u2', timestamp, 'user', { content: 'abcdefgh' }),
+    event('say2', timestamp, 'assistant', { operationType: 'Say', executionId: 'execution-2', content: 'abcdefgh' }),
+  ];
+  writeSession(sessions, 'workspace', 'sess_resume', rows);
+  const before = await parse();
+  assert.deepEqual(before.buckets.map(({ model, totalTokens }) => [model, totalTokens]), [['kiro-token-estimate', 5]]);
+  writeSession(sessions, 'workspace', 'sess_resume', rows, { modelId: 'claude-haiku-5.5' });
+  assert.deepEqual(await parse(), before);
+
+  rows.push(
+    event('think2', timestamp, 'assistant', { operationType: 'Reasoning', executionId: 'execution-2', reasoningModelId: 'qdev::claude-opus-5.5', content: 'abcd' }),
+    event('done2', timestamp, 'usage_summary', { executionId: 'execution-2' }),
+  );
+  writeSession(sessions, 'workspace', 'sess_resume', rows, { modelId: 'claude-haiku-5.5' });
+  assert.deepEqual((await parse()).buckets.map(({ model, totalTokens, cachedInputTokens }) =>
+    [model, totalTokens, cachedInputTokens]), [
+    ['kiro-token-estimate', 5, 0],
+    ['qdev::claude-opus-5.5', 5, 5],
+  ]);
+});
+
+// Control rows follow the shape of Atuin's compacted Kiro transcript. All
+// message contents, IDs, and timestamps below are synthetic.
+test('Kiro v3 compaction and checkpoint revert trim context and keep historical usage', async t => {
+  const { sessions } = fixture(t);
+  const timestamps = ['10:05', '10:35', '11:05', '11:35'].map(time => `2026-10-30T${time}:00Z`);
+  const turn = index => [
+    event(`user-${index}`, timestamps[index], 'user', { content: 'abcdefgh' }),
+    event(`start-${index}`, timestamps[index], 'turn_start', { executionId: `execution-${index}` }),
+    event(`say-${index}`, timestamps[index], 'assistant', { operationType: 'Say', executionId: `execution-${index}`, content: 'abcdefgh' }),
+    event(`done-${index}`, timestamps[index], 'turn_end', { executionId: `execution-${index}` }),
+  ];
+  writeSession(sessions, 'workspace', 'sess_compacted', [
+    ...turn(0),
+    ...turn(1),
+    event('compact', timestamps[1], 'tombstone', { kind: 'summarization', effectiveFromMessageId: 'user-0', metadata: { truncatedMessageCount: 8 } }),
+    event('summary', timestamps[1], 'assistant', { operationType: 'Summary', content: 'abcd'.repeat(3) }),
+    ...turn(2),
+    event('rewind', timestamps[2], 'tombstone', { kind: 'checkpoint_revert', effectiveFromMessageId: 'user-2' }),
+    ...turn(3),
+  ]);
+  assert.deepEqual((await parse()).buckets.map(({ inputTokens, outputTokens, cachedInputTokens }) =>
+    [inputTokens, outputTokens, cachedInputTokens]), [
+    [2, 2, 0],
+    [2, 2, 4],
+    [2, 2, 3],
+    [2, 2, 3],
+  ]);
+});
+
+test('adding a v3 reader preserves the previously uploaded v2 key across syncs', async t => {
+  const { root, sessions } = fixture(t);
+  const configDir = join(root, 'config');
+  const v2 = join(sessions, 'cli');
+  mkdirSync(configDir);
+  mkdirSync(v2);
+  const timestamp = '2026-10-30T10:05:00Z';
+  writeFileSync(join(v2, 'classic.json'), JSON.stringify({ cwd: '/fixture/classic' }));
+  writeFileSync(join(v2, 'classic.jsonl'), [
+    { kind: 'Prompt', data: { meta: { timestamp: Date.parse(timestamp) / 1000 }, content: [{ kind: 'text', data: 'abcd' }] } },
+    { kind: 'AssistantMessage', data: { content: [{ kind: 'thinking', data: { text: 'efgh', modelId: 'claude-sonnet-4.5' } }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const uploaded = [];
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url.split('?')[0] === '/api/usage/settings') {
+      res.end(JSON.stringify({ uploadProject: true }));
+    } else if (req.url === '/api/usage/ingest') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { buckets } = JSON.parse(gunzipSync(Buffer.concat(chunks)));
+      uploaded.push(...buckets.map(bucketKey));
+      res.end(JSON.stringify({ ingested: buckets.length, sessions: 0 }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+    apiKey: 'vbu_kiro_keys_test',
+    apiUrl: `http://127.0.0.1:${server.address().port}`,
+    hostname: 'kiro-keys-test',
+  }));
+  const sync = () => execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { parsers } from './src/parsers/index.js';
+    for (const source of Object.keys(parsers)) {
+      if (source !== 'kiro') delete parsers[source];
+    }
+    const { runSync } = await import('./src/sync.js');
+    await runSync({ throws: true, quiet: true });
+  `], { env: {
+    ...process.env,
+    HOME: root,
+    VIBE_USAGE_DEV: '0',
+    VIBE_USAGE_CONFIG_DIR: configDir,
+    VIBE_USAGE_STATE_DIR: join(root, 'state'),
+  } });
+
+  await sync();
+  const v2Key = 'kiro|claude-sonnet-4.5|/fixture/classic|kiro-keys-test|2026-10-30T10:00:00.000Z';
+  assert.deepEqual(uploaded, [v2Key]);
+  const rows = [
+    event('user', timestamp, 'user', { content: 'abcdefgh' }),
+    event('reply', timestamp, 'assistant', { operationType: 'Say', content: 'abcdefgh' }),
+    event('done', timestamp, 'turn_end'),
+  ];
+  writeSession(sessions, 'workspace', 'sess_resume', rows);
+  await sync();
+  const v3Key = 'kiro|kiro-token-estimate|project|kiro-keys-test|2026-10-30T10:00:00.000Z';
+  assert.deepEqual(uploaded, [v2Key, v3Key]);
+  writeSession(sessions, 'workspace', 'sess_resume', rows, { modelId: 'claude-haiku-5.5' });
+  await sync();
+  assert.deepEqual(uploaded, [v2Key, v3Key]);
 });
