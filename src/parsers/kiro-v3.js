@@ -1,0 +1,174 @@
+import { createReadStream, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { projectFromCwd, readJsonSafe } from './fs-utils.js';
+
+function childDirectories(path) {
+  try {
+    return readdirSync(path, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+function findSessions(root) {
+  const sessions = [];
+  for (const workspace of childDirectories(root)) {
+    if (workspace === 'cli') continue;
+    const workspaceDir = join(root, workspace);
+    for (const id of childDirectories(workspaceDir)) {
+      if (!id.startsWith('sess_')) continue;
+      const dir = join(workspaceDir, id);
+      const meta = readJsonSafe(join(dir, 'session.json'));
+      if (!meta || (meta.id && meta.id !== id)) continue;
+      const path = join(dir, 'messages.jsonl');
+      try {
+        const file = statSync(path);
+        if (file.isFile() && file.size > 0) sessions.push({ id, path, meta, size: file.size });
+      } catch {
+        // A session can be removed while the dashboard is being scanned.
+      }
+    }
+  }
+  // Prefer the longest copy of the same session. Original sessions precede
+  // forks when both contain copies of the same response records.
+  return sessions.sort((a, b) => String(a.meta.createdAt || '').localeCompare(String(b.meta.createdAt || '')) ||
+    a.id.localeCompare(b.id) || b.size - a.size || a.path.localeCompare(b.path));
+}
+
+async function readSession({ path, meta, size }, estimateTokens, imageTokens, overhead) {
+  const project = projectFromCwd(meta.workspacePaths?.[0] || meta.rootPaths?.[0] || meta.cwd);
+  const calls = [];
+  const seen = new Set();
+  const contextBefore = new Map();
+  let pendingInput = 0;
+  let cumulative = 0;
+  let call = null;
+
+  function callTokens() {
+    return call ? call.inputTokens + call.outputTokens + call.reasoningOutputTokens + call.signatureTokens : 0;
+  }
+
+  function flush() {
+    if (!call) return;
+    const { key, timestamp, inputTokens, outputTokens, reasoningOutputTokens } = call;
+    const cachedInputTokens = cumulative + overhead;
+    if (inputTokens || outputTokens || reasoningOutputTokens) {
+      calls.push({ key, entry: {
+        source: 'kiro',
+        model: call.model || 'kiro-token-estimate',
+        project,
+        timestamp,
+        inputTokens,
+        outputTokens,
+        reasoningOutputTokens,
+        cachedInputTokens,
+      } });
+    }
+    cumulative += callTokens();
+    call = null;
+  }
+
+  const input = createReadStream(path, { encoding: 'utf8', end: size - 1 });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  for await (const line of lines) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const payload = row?.payload;
+    if (!payload) continue;
+    const timestamp = typeof row.timestamp === 'string' ? new Date(row.timestamp) : null;
+    if (!timestamp || !Number.isFinite(timestamp.getTime())) continue;
+    const key = typeof row.id === 'string' ? `${row.id}|${row.timestamp}` : null;
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+
+    if (payload.type === 'tombstone' &&
+      (payload.kind === 'summarization' || payload.kind === 'checkpoint_revert')) {
+      flush();
+      const boundary = payload.effectiveFromMessageId;
+      cumulative = contextBefore.get(boundary) ?? 0;
+      pendingInput = 0;
+      // Checkpoints in the removed suffix can no longer be rewind targets.
+      let removed = !contextBefore.has(boundary);
+      for (const id of contextBefore.keys()) {
+        if (id === boundary) removed = true;
+        if (removed) contextBefore.delete(id);
+      }
+      continue;
+    }
+    if (typeof row.id === 'string') {
+      contextBefore.set(row.id, cumulative + callTokens() + pendingInput);
+    }
+    if (payload.type === 'assistant' && payload.operationType === 'Summary') {
+      flush();
+      cumulative += estimateTokens(payload.content);
+      continue;
+    }
+
+    if (payload.type === 'user' || payload.type === 'tool_result') {
+      pendingInput += estimateTokens(payload.content) + (Array.isArray(payload.images) ? payload.images.length * imageTokens : 0);
+      if (call) call.receivedInput = true;
+      continue;
+    }
+    if (payload.type === 'turn_start' || payload.type === 'turn_end' || payload.type === 'usage_summary') {
+      flush();
+      if (payload.type !== 'turn_start') pendingInput = 0;
+      continue;
+    }
+    if (payload.type !== 'assistant' && payload.type !== 'tool_call') continue;
+
+    const { responseMessageId, executionId } = payload;
+    const sameResponse = responseMessageId && responseMessageId === call?.responseMessageId;
+    if (call && ((executionId && call.executionId && executionId !== call.executionId) ||
+      (responseMessageId && call.responseMessageId && !sameResponse) || (call.receivedInput && !sameResponse))) {
+      flush();
+    }
+    if (!call) {
+      call = {
+        key, timestamp, executionId, responseMessageId, inputTokens: pendingInput,
+        outputTokens: 0, reasoningOutputTokens: 0, signatureTokens: 0, receivedInput: false,
+      };
+      pendingInput = 0;
+    }
+    // The session header describes the latest selection and is rewritten on
+    // resume. A call's label comes only from records for that call.
+    const model = typeof payload.reasoningModelId === 'string' ? payload.reasoningModelId.trim() : '';
+    if (model && !/^(?:[^:]+::)*auto$/i.test(model)) call.model ||= model;
+    call.executionId ||= executionId;
+    call.responseMessageId ||= responseMessageId;
+    if (payload.type === 'tool_call') {
+      call.outputTokens += estimateTokens({ name: payload.toolName, args: payload.args });
+    } else if (payload.operationType === 'Reasoning') {
+      call.reasoningOutputTokens += estimateTokens(payload.content);
+      call.signatureTokens += estimateTokens(payload.reasoningSignature);
+    } else {
+      call.outputTokens += estimateTokens(payload.content);
+    }
+  }
+  // A transcript can still be growing. Wait for a closing boundary before
+  // assigning a bucket to a tail whose Reasoning row might arrive later.
+  return calls;
+}
+
+export async function readKiroV3Sessions(root, estimateTokens, imageTokens, overhead) {
+  const sessions = new Map();
+  const seenCalls = new Set();
+  for (const session of findSessions(root)) {
+    if (sessions.has(session.id)) continue;
+    let calls;
+    try {
+      calls = await readSession(session, estimateTokens, imageTokens, overhead);
+    } catch {
+      continue;
+    }
+    if (!calls.length) continue;
+    const entries = [];
+    for (const { key, entry } of calls) {
+      if (key && seenCalls.has(key)) continue;
+      if (key) seenCalls.add(key);
+      entries.push(entry);
+    }
+    sessions.set(session.id, entries);
+  }
+  return sessions;
+}
