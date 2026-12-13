@@ -17,6 +17,7 @@ import {
 } from '../src/parsers/antigravity-db.js';
 import { parse, parseWinProcessList } from '../src/parsers/antigravity.js';
 import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roots.js';
+import { orcaConfigDir } from '../src/orca-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
 import { antigravityActivity } from '../src/quotas/providers/antigravity-state.js';
 
@@ -920,15 +921,20 @@ test('Orca isolated agy sessions are discovered for usage, detection and quota a
   try { ({ DatabaseSync } = await import('node:sqlite')); }
   catch { return t.skip('node:sqlite unavailable'); }
   const home = mkdtempSync(join(tmpdir(), 'vibe-agy-orca-'));
-  const previousDirs = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
-  delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  // CI sets XDG_CONFIG_HOME; discovery must see the fixture's own Orca root,
+  // not the runner's, and the platform default differs on macOS/Windows.
+  const envKeys = ['VIBE_USAGE_ANTIGRAVITY_DIRS', 'XDG_CONFIG_HOME', 'ORCA_CONFIG_DIR', 'APPDATA'];
+  const previous = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
   t.after(() => {
-    if (previousDirs === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
-    else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previousDirs;
+    for (const key of envKeys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
     rmSync(home, { recursive: true, force: true });
   });
 
-  const sessions = join(home, '.config', 'orca', 'agy-sessions');
+  const sessions = join(orcaConfigDir(home, {}, process.platform), 'agy-sessions');
   const conversations = join(sessions, 'session-hash', 'conversations');
   mkdirSync(conversations, { recursive: true });
   const db = new DatabaseSync(join(conversations, 'cascade.db'));
