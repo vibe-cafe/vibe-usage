@@ -189,6 +189,7 @@ function escapeXml(value) {
 // accounting knobs are deliberately absent -- they do not relocate a store.
 const PRESERVED_SERVICE_ENV = [
   'AMP_DATA_DIR',
+  'CHISEL_SESSION_DB',
   'CLINE_DIR',
   'CLINE_DATA_DIR',
   'CLINE_SESSION_DATA_DIR',

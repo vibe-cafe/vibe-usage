@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { parse, resolveDevinDbPath } from '../src/parsers/devin.js';
+import { delimiter, join } from 'node:path';
+import { parse, resolveDevinDbPath, resolveDevinDbPaths } from '../src/parsers/devin.js';
+import { validateExtraRoot } from '../src/extra-roots.js';
 import { roundToHalfHour } from '../src/parsers/aggregate.js';
 import { parsers } from '../src/parsers/index.js';
 import { TOOLS } from '../src/tools.js';
@@ -303,6 +304,101 @@ test('devin returns skipped for missing or incompatible databases', async () => 
     assert.equal(result.skipped, true);
     assert.deepEqual(result.buckets, []);
   } finally { rmSync(db.root, { recursive: true, force: true }); }
+});
+
+test('devin merges Orca managed databases and dedupes shared message nodes', async t => {
+  const primary = await fixtureDb(schema, `
+    ${insertSession('s1', '/p/proj')}
+    ${msg('s1', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg('s1', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(10, 20, 30, 40),
+    })}
+  `);
+  const orphan = await fixtureDb(schema, `
+    ${insertSession('s2', '/p/other')}
+    ${msg('s2', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg('s2', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(100, 200, 0, 0),
+    })}
+  `);
+  const orca = mkdtempSync(join(tmpdir(), 'vibe-devin-orca-'));
+  t.after(() => {
+    for (const root of [primary.root, orphan.root, orca]) {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const copyInto = (source, account, relative) => {
+    const dir = join(orca, 'managed-data-accounts', 'devin', account, relative);
+    mkdirSync(dir, { recursive: true });
+    copyFileSync(source, join(dir, 'sessions.db'));
+  };
+  copyInto(primary.path, 'acct-1', join('data', 'devin', 'cli'));
+  copyInto(orphan.path, 'acct-2', join('devin', 'cli'));
+
+  const env = { ...process.env, ORCA_CONFIG_DIR: orca, VIBE_USAGE_DEVIN_DB: primary.path };
+  const result = await parse({ env, home: tmpdir() });
+  assert.equal(result.skipped, undefined);
+  const totals = result.buckets.reduce((sum, b) => ({
+    input: sum.input + b.inputTokens,
+    output: sum.output + b.outputTokens,
+    cache: sum.cache + b.cachedInputTokens,
+  }), { input: 0, output: 0, cache: 0 });
+  // The duplicate managed copy of s1 is deduped by (session_id, message_id).
+  assert.equal(totals.input, 10 + 40 + 100);
+  assert.equal(totals.output, 20 + 200);
+  assert.equal(totals.cache, 30);
+  assert.equal(result.sessions.length, 2);
+
+  // A half-written managed store only warns; the primary store is still read.
+  const broken = join(orca, 'managed-data-accounts', 'devin', 'acct-3', 'data', 'devin', 'cli');
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(join(broken, 'sessions.db'), 'not sqlite');
+  const still = await parse({ env, home: tmpdir() });
+  assert.equal(
+    still.buckets.reduce((sum, b) => sum + b.inputTokens, 0),
+    totals.input,
+  );
+  assert.ok(still.warnings?.some(w => /sessions\.db/.test(w)));
+});
+
+test('devin accepts path-delimited overrides and configured roots', async () => {
+  const first = await fixtureDb(schema, `
+    ${insertSession('s1', '/p/a')}
+    ${msg('s1', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg('s1', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(1, 2, 0, 0),
+    })}
+  `);
+  const second = await fixtureDb(schema, `
+    ${insertSession('s2', '/p/b')}
+    ${msg('s2', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg('s2', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(3, 4, 0, 0),
+    })}
+  `);
+  try {
+    const env = {
+      ORCA_CONFIG_DIR: join(tmpdir(), 'vibe-devin-no-orca'),
+      VIBE_USAGE_DEVIN_DB: [first.path, second.path].join(delimiter),
+    };
+    const paths = resolveDevinDbPaths({ env, home: tmpdir() });
+    assert.equal(paths.length, 2);
+    const result = await parse({ env, home: tmpdir() });
+    assert.equal(result.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 4);
+    assert.equal(result.sessions.length, 2);
+
+    assert.equal(validateExtraRoot('devin', second.path).ok, true);
+    assert.equal(validateExtraRoot('devin', second.root).ok, true);
+    const withRoot = await parse({
+      env: { ORCA_CONFIG_DIR: env.ORCA_CONFIG_DIR, VIBE_USAGE_DEVIN_DB: first.path },
+      home: tmpdir(),
+      extraRoots: [second.root],
+    });
+    assert.equal(withRoot.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 4);
+  } finally {
+    rmSync(first.root, { recursive: true, force: true });
+    rmSync(second.root, { recursive: true, force: true });
+  }
 });
 
 test('devin query selects only allow-listed fields', async () => {

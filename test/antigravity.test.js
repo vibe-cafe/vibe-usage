@@ -915,6 +915,50 @@ test('database failure inside a configured Antigravity home skips the source', a
   }
 });
 
+test('Orca isolated agy sessions are discovered for usage, detection and quota activity', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-orca-'));
+  const previousDirs = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+  t.after(() => {
+    if (previousDirs === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
+    else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previousDirs;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const sessions = join(home, '.config', 'orca', 'agy-sessions');
+  const conversations = join(sessions, 'session-hash', 'conversations');
+  mkdirSync(conversations, { recursive: true });
+  const db = new DatabaseSync(join(conversations, 'cascade.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB)');
+    db.prepare('INSERT INTO gen_metadata VALUES (1, ?)').run(buildBlob({
+      input: 777, totalOutput: 20, seconds: 1783484000, displayName: 'Orca (Neon)',
+    }));
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, buildStep({ source: 4, seconds: 1783484000 }));
+  } finally { db.close(); }
+
+  const result = await parse({ home });
+  assert.equal(result.skipped, undefined);
+  assert.deepEqual(Object.fromEntries(result.buckets.map(b => [b.model, b.inputTokens])), {
+    'Orca (Neon)': 777,
+  });
+  assert.ok(findAntigravityDataDirs([], home).includes(dirname(conversations)));
+  // The quota gate must see a new Orca cascade as activity too (issue #252).
+  const withOrca = antigravityActivity(home);
+  assert.equal(withOrca.files, 1);
+
+  // A half-written Orca store is warning-only: it cannot blank the good one.
+  mkdirSync(join(sessions, 'broken-hash', 'conversations'), { recursive: true });
+  writeFileSync(join(sessions, 'broken-hash', 'conversations', 'broken.db'), 'not sqlite');
+  const still = await parse({ home });
+  assert.equal(still.skipped, undefined);
+  assert.equal(still.buckets[0].inputTokens, 777);
+  assert.ok(still.warnings?.some(w => /broken\.db/.test(w)));
+});
+
 test('a locked cascade keeps its usage after unlocking and reusing the cache', async t => {
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); }

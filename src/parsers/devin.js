@@ -1,4 +1,7 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { devinDbPaths } from '../extra-roots.js';
+import { orcaDevinDbPaths } from '../orca-roots.js';
 import { projectFromPath, toCount } from './fs-utils.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
@@ -6,7 +9,7 @@ import {
   isSqliteUnavailableError,
   sqliteUnavailableError,
 } from './sqlite.js';
-import { getDevinDbPath } from '../tools.js';
+import { getDevinDbPaths } from '../tools.js';
 
 const SOURCE = 'devin';
 
@@ -51,7 +54,18 @@ const USAGE_SQL = `
 `;
 
 export function resolveDevinDbPath(env = process.env, home, platform) {
-  return getDevinDbPath(env, home, platform);
+  return getDevinDbPaths(env, home, platform)[0];
+}
+
+/** Default store, fixture overrides, Orca managed accounts, configured roots. */
+export function resolveDevinDbPaths(
+  { env = process.env, home = homedir(), platform = process.platform, extraRoots = [] } = {},
+) {
+  return [...new Set([
+    ...getDevinDbPaths(env, home, platform),
+    ...orcaDevinDbPaths(home, env, platform),
+    ...extraRoots.flatMap(devinDbPaths),
+  ])].filter(path => existsSync(path));
 }
 
 /**
@@ -95,34 +109,43 @@ function dbHasColumns(dbPath, table, columns) {
   return columns.every(col => present.has(col));
 }
 
-export async function parse() {
-  const dbPath = resolveDevinDbPath();
-  if (!existsSync(dbPath)) return { buckets: [], sessions: [] };
+export async function parse(options = {}) {
+  const dbPaths = resolveDevinDbPaths(options);
+  if (dbPaths.length === 0) return { buckets: [], sessions: [] };
 
-  // Schema guard: if a future Devin build renames or drops a relied-upon
-  // column, fail soft (skipped) so incremental sync keeps this source's last
-  // good upload state.
-  let schemaOk;
-  try {
-    schemaOk =
-      dbHasColumns(dbPath, 'message_nodes', NODE_COLUMNS) &&
-      dbHasColumns(dbPath, 'sessions', SESSION_COLUMNS);
-  } catch (err) {
-    if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-    return { buckets: [], sessions: [], skipped: true };
-  }
-  if (!schemaOk) {
-    return { buckets: [], sessions: [], skipped: true };
-  }
-
-  let rows;
-  try {
-    rows = queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
-      tempPrefix: 'vibe-usage-devin',
-    });
-  } catch (err) {
-    if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-    return { buckets: [], sessions: [], skipped: true };
+  const warnings = [];
+  const rows = [];
+  for (const [index, dbPath] of dbPaths.entries()) {
+    // The first store is the machine's own (default or fixture override): a
+    // broken one must still fail soft as a whole. Extra stores — Orca's
+    // managed accounts and configured roots — only warn and are skipped so a
+    // half-written Orca database cannot erase the primary store's usage.
+    const primary = index === 0;
+    let schemaOk;
+    try {
+      schemaOk =
+        dbHasColumns(dbPath, 'message_nodes', NODE_COLUMNS) &&
+        dbHasColumns(dbPath, 'sessions', SESSION_COLUMNS);
+    } catch (err) {
+      if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
+      if (primary) return { buckets: [], sessions: [], skipped: true };
+      warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+      continue;
+    }
+    if (!schemaOk) {
+      if (primary) return { buckets: [], sessions: [], skipped: true };
+      warnings.push(`devin: 不认识的表结构 ${dbPath}`);
+      continue;
+    }
+    try {
+      rows.push(...queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
+        tempPrefix: 'vibe-usage-devin',
+      }));
+    } catch (err) {
+      if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
+      if (primary) return { buckets: [], sessions: [], skipped: true };
+      warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+    }
   }
 
   const entries = [];
@@ -181,5 +204,6 @@ export async function parse() {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
