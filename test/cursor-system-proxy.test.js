@@ -170,7 +170,12 @@ test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read'
     'No matching proxy configurations\n',
     answer('another.example', dictionary({})), // not the host asked about
     'Proxy settings unavailable',
+    // A switch that is neither 0 nor 1: the system reads any other number or a boolean as on.
+    answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 2\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}\n'),
+    answer('cursor.com', '<dictionary> {\n  SOCKSEnable : -1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n'),
+    answer('cursor.com', '<dictionary> {\n  ProxyAutoConfigEnable : TRUE\n}\n'),
   ]) assert.equal(mac(text).kind, 'unreadable', text);
+  assert.equal(mac(answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1 \n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}\n')).kind, 'fixed');
   assert.equal(systemProxyConfigFor('https://cursor.com/', macSystem({}).settings).kind, 'unreadable', 'scutil failed');
   assert.deepEqual(systemProxySettings({ platform: 'linux', env: {}, run: () => assert.fail('not asked') }), { kind: 'none' });
 });
@@ -207,6 +212,9 @@ test('macOS: an answer without the host line is read as the top level, and any s
   // Per-domain entries that would proxy (as `scutil -d --proxy` shows them).
   assert.deepEqual(mac(scutil({ supplemental: [{ domain: 'corp.example', https: '10.8.0.1:3128' }] })), { kind: 'unsure', reason: 'domainUnsure' });
   assert.deepEqual(mac(scutil({ supplemental: [{ domain: 'corp.example' }] })), { kind: 'none' }, 'no proxy in it');
+  const oddSwitch = scutil({}).replace(/}\n$/, '  __SUPPLEMENTAL__ : <array> {\n    0 : <dictionary> {\n      HTTPSEnable : -1\n'
+    + '      HTTPSPort : 3128\n      HTTPSProxy : 10.8.0.1\n      __MATCH_DOMAIN__ : corp.example\n    }\n  }\n}\n');
+  assert.deepEqual(mac(oddSwitch), { kind: 'unsure', reason: 'domainUnsure' }, 'a switch that is not plainly off counts');
   // Per-interface or per-service settings that differ and would proxy.
   assert.deepEqual(mac(scutil({ scoped: { en0: {}, en1: { https: '127.0.0.1:7890' } } })), { kind: 'unsure', reason: 'scopedUnsure' });
   const services = scutil({}).replace(/}\n$/, '  __SERVICES__ : <dictionary> {\n    A1B2 : <dictionary> {\n      HTTPSEnable : 1\n'
@@ -217,6 +225,13 @@ test('macOS: an answer without the host line is read as the top level, and any s
   assert.deepEqual(mac(scutil({ scoped: { en0: {}, utun4: {} } })), { kind: 'none' });
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => macSystem(() => scutil({ scoped: { en1: { https: '127.0.0.1:1' } } })).settings })
     .block.reason, 'systemProxyScopedUnsure');
+});
+
+test('macOS: this machine\'s own `scutil --proxy cursor.com` reads (read-only)', { skip: process.platform !== 'darwin' }, () => {
+  const text = execFileSync('/usr/sbin/scutil', ['--proxy', 'cursor.com'], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(text.split('\n')[0], 'server = cursor.com');
+  const config = systemProxyConfigFor('https://cursor.com/', systemProxySettings({ platform: 'darwin', env: {} }));
+  assert.notEqual(config.kind, 'unreadable', text);
 });
 
 test('Windows: one address for every scheme, or one per scheme with SOCKS for the rest', () => {
@@ -381,6 +396,9 @@ test('cursorRoute: proxy variables first, then the system proxy; the apps keep t
   assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, ...perHost(host => answer(host, dictionary({}))) }), {});
   assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {},
     ...perHost({ 'cursor.com': answer('cursor.com', proxied), 'api2.cursor.sh': answer('api2.cursor.sh', dictionary({})) }) }).fetch, 'function');
+  // Every host counts, not the first alone.
+  assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {},
+    ...perHost({ 'cursor.com': answer('cursor.com', dictionary({})), 'api2.cursor.sh': answer('api2.cursor.sh', proxied) }) }).fetch, 'function');
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...perHost(host => answer(host, proxied, dictionary({ socks: '127.0.0.1:1' }))) })
     .block.reason, 'systemProxyDomainUnsure');
   // An environment proxy this process cannot follow still stops it first.
@@ -579,13 +597,17 @@ const csvRequests = seen => seen.web.filter(request => request.path === '/api/da
 
 test('sync: a fixed system proxy is followed, macOS HTTPS proxy and SOCKS', async t => {
   const h = await harness(t);
-  for (const [answer, expected] of [
-    [scutil({ http: `127.0.0.1:${h.httpProxyPort}`, https: `127.0.0.1:${h.httpProxyPort}`, exceptions: ['127.0.0.1', '*.local'] }),
+  const http = `127.0.0.1:${h.httpProxyPort}`;
+  for (const [hook, expected] of [
+    // What `scutil --proxy <host>` answers for cursor.com's host.
+    [h.systemHosts({ [WEB_HOST]: answer(WEB_HOST, dictionary({ http, https: http, exceptions: ['127.0.0.1', '*.local'] })) }),
       `http CONNECT ${WEB_HOST}:443`],
-    [scutil({ socks: `127.0.0.1:${h.socksPort}` }), `socks5 ${WEB_HOST}:443`],
+    [h.systemHosts({ [WEB_HOST]: answer(WEB_HOST, dictionary({ socks: `127.0.0.1:${h.socksPort}` })) }), `socks5 ${WEB_HOST}:443`],
+    // An answer without the host line: the top level, as plain `scutil --proxy` prints it.
+    [h.system('scutil', scutil({ https: http })), `http CONNECT ${WEB_HOST}:443`],
   ]) {
     h.clear();
-    const result = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', answer) });
+    const result = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: hook });
     assert.deepEqual(result, READ_ONE);
     assert.ok(csvRequests(h.seen).length > 0);
     assert.ok(csvRequests(h.seen).every(request => request.cookie), 'the Cursor login went along');
@@ -648,15 +670,21 @@ test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass se
   const proxy = `127.0.0.1:${h.httpProxyPort}`;
   // cursor.com on loopback here: a direct request would reach it and be counted.
   const web = `http://127.0.0.1:${h.plainPort}`;
+  // What `scutil --proxy 127.0.0.1` answers (the stand-in's host).
+  const macAnswer = dict => h.systemHosts({ '127.0.0.1': answer('127.0.0.1', dict) });
   for (const [hook, why] of [
-    [h.system('scutil', scutil({ http: proxy, https: proxy, pac: true })), /PAC 脚本/],
+    [macAnswer(dictionary({ http: proxy, https: proxy, pac: true })), /PAC 脚本/],
     [h.system('reg', reg({ server: proxy, pac: 'http://127.0.0.1/proxy.pac' })), /PAC 脚本/],
-    [h.system('scutil', scutil({ discovery: true })), /自动发现/],
-    [h.system('scutil', '<dictionary> {\n  HTTPEnable : 1\n'), /读不懂系统代理设置/],
+    [macAnswer(dictionary({ discovery: true })), /自动发现/],
+    [macAnswer('<dictionary> {\n  HTTPEnable : 1\n'), /读不懂系统代理设置/],
+    // A switch that is neither 0 nor 1: the system reads it as on.
+    [macAnswer(`<dictionary> {\n  HTTPEnable : 2\n  HTTPPort : ${h.httpProxyPort}\n  HTTPProxy : 127.0.0.1\n}\n`), /读不懂系统代理设置/],
     [h.system('reg', reg({ server: 'https=https://127.0.0.1:1' })), /读不懂系统代理设置/],
     ['1', /读不懂系统代理设置/],
     // `host:port` may or may not mean this host.
-    [h.system('scutil', scutil({ http: proxy, https: proxy, exceptions: [`127.0.0.1:${h.plainPort}`] })), /例外列表/],
+    [macAnswer(dictionary({ http: proxy, https: proxy, exceptions: [`127.0.0.1:${h.plainPort}`] })), /例外列表/],
+    // Plain `scutil --proxy` (no host line) with PAC.
+    [h.system('scutil', scutil({ http: proxy, https: proxy, pac: true })), /PAC 脚本/],
   ]) {
     h.clear();
     const result = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: hook, CURSOR_WEB_BASE_URL: web });

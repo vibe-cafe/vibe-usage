@@ -212,12 +212,14 @@ function stringList(value) {
  * else SOCKS. PAC wins over a fixed proxy.
  */
 function macConfig(dict, bypass) {
-  const on = name => dict[`${name}Enable`] === '1';
-  if (on('ProxyAutoConfig')) return PAC;
-  if (on('ProxyAutoDiscovery')) return AUTO_DISCOVERY;
+  const flags = ['ProxyAutoConfig', 'ProxyAutoDiscovery', 'HTTP', 'HTTPS', 'SOCKS'].map(name => switchValue(dict[`${name}Enable`]));
+  if (flags.includes(null)) return UNREADABLE;
+  const [pac, discovery, ...fixedOn] = flags;
+  if (pac) return PAC;
+  if (discovery) return AUTO_DISCOVERY;
   const servers = {};
-  for (const name of ['HTTP', 'HTTPS', 'SOCKS']) {
-    if (!on(name)) continue;
+  for (const [i, name] of ['HTTP', 'HTTPS', 'SOCKS'].entries()) {
+    if (!fixedOn[i]) continue;
     servers[name] = address(dict[`${name}Proxy`], dict[`${name}Port`]);
     if (!servers[name]) return UNREADABLE;
   }
@@ -230,10 +232,21 @@ function macConfig(dict, bypass) {
   };
 }
 
+/**
+ * A `…Enable` value: missing or `0` is off, `1` on. The system reads any other
+ * number (or a boolean) as on, so anything else cannot be read (null).
+ */
+function switchValue(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : raw;
+  if (value === undefined || value === '0') return false;
+  return value === '1' ? true : null;
+}
+
 const isDictionary = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 const ownBypass = dict => ({ entries: stringList(dict.ExceptionsList), simpleHosts: dict.ExcludeSimpleHostnames === '1', globs: 'mac' });
+// Any switch that is not plainly off.
 const anyEnabled = node => isDictionary(node)
-  && Object.entries(node).some(([key, value]) => (key.endsWith('Enable') && value === '1') || anyEnabled(value))
+  && Object.entries(node).some(([key, value]) => (key.endsWith('Enable') && switchValue(value) !== false) || anyEnabled(value))
   || Array.isArray(node) && node.some(anyEnabled);
 
 /**
