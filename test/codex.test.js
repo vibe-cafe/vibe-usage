@@ -1505,9 +1505,12 @@ test('the durable usage cache keeps numeric accounting fields only', async () =>
   }
 });
 
-// Turn the cache into what 0.14.7 (algorithm 5) left behind: no raw Magpie
-// fields in headers, results or append tails, no separate Ultrafast buckets,
-// and the files one level up, in the per-home directory versions before 7 used.
+// Rebuild algorithm 5's cache layout from this version's entries: no raw
+// Magpie fields in headers, results or append tails, no separate Ultrafast
+// buckets, and the files one level up, in the per-home directory versions
+// before 7 used. The replay indexes keep the fingerprints this version
+// computed; the #170 test below derives algorithm 5's own from records
+// without their response ids.
 function downgradeCacheToAlgorithm5(cacheDir) {
   const visit = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -1576,16 +1579,24 @@ test('algorithm-5 caches are not used: every rollout is read again, with or with
   }
 });
 
-// #170: from 0.14.9 to 0.15.10, a machine where Magpie was never active took
-// an algorithm-5 entry whole, replay index included. Algorithm 5 fingerprinted
-// durable usage records without their response id, so a fork made after the
-// upgrade, indexed by the new version, did not recognize the parent history it
-// replays and counted it a second time: here 600 tokens instead of 400, the
-// figure the real 0.14.7 and 0.15.10 parsers give on the same rollouts. Since
-// algorithm 8 no algorithm-5 entry is taken. The entries below are what 0.14.7
-// leaves: indexed from the same records without their response ids, in the
-// per-home directory, stamped with the rollouts' current stats.
-test('a new fork of a session cached by algorithm 5 does not count the replayed history again (#170)', async () => {
+// #170: a fork made after an upgrade counted the parent history it replays a
+// second time when the parent's replay index came from algorithm 5, which
+// fingerprinted durable usage records without their response id, while the
+// fork was indexed by a newer version. Two ways led there on a machine where
+// Magpie was never active:
+//   - 0.14.9 to 0.15.10 took an algorithm-5 entry whole, index included. With
+//     the real parsers on the rollouts below, 0.15.10 reads 600 tokens where
+//     an uncached read gives 400.
+//   - When a rollout of such a session changed, 0.15.10 rewrote its entry as
+//     algorithm 7 and carried the algorithm-5 index over; 0.15.11 to 0.15.13
+//     took header and index from algorithm-7 entries. With the real parsers
+//     (the parent gaining one call under 0.15.10, then a second fork), 0.15.11
+//     and 0.15.13 read 700 where an uncached read gives 500.
+// 0.15.14 (algorithm 9) takes no older entry at all and reads 400 and 500.
+// The older entries here rebuild algorithm 5's replay index (the same records
+// indexed without their response ids) at each route's cache location,
+// stamped with the rollouts' current stats.
+test('a new fork of a session whose replay index came from algorithm 5 does not count the replayed history again (#170)', async () => {
   const at = (day, minute = 0) => new Date(Date.UTC(2026, 8, day, 8, minute)).toISOString();
   const call = usage(80, 0, 20, 0);
   const total = (calls) => usage(80 * calls, 0, 20 * calls, 0);
@@ -1605,40 +1616,60 @@ test('a new fork of a session cached by algorithm 5 does not count the replayed 
     record(at(day), 'resp-p1', 1, ids), record(at(day), 'resp-p2', 2, ids),
     taskStarted(at(day)), record(at(day, 1), own, 3, ids),
   ];
-  const fixture = createPersistentFixture({
-    'rollout-parent.jsonl': parent(false),
-    'rollout-fork-1.jsonl': fork(2, 'fork-1', 'resp-f1', false),
-  });
-  const write = (name, records) => writeFileSync(join(fixture.dir, name), records.map(JSON.stringify).join('\n') + '\n');
-  try {
-    await withCodexEnv(fixture, async () => {
-      await parse();
+  // Where the older entries live and which version they claim.
+  const routes = {
+    'algorithm 5, per-home directory': (fixture) => {
       downgradeCacheToAlgorithm5(fixture.cacheDir);
-      write('rollout-parent.jsonl', parent(true));
-      write('rollout-fork-1.jsonl', fork(2, 'fork-1', 'resp-f1', true));
-      const olderDir = dirname(codexCacheDir(fixture.root));
-      let restamped = 0;
-      for (const name of readdirSync(olderDir).filter(n => n.endsWith('.json'))) {
-        const entry = JSON.parse(readFileSync(join(olderDir, name), 'utf8'));
-        entry.signature = fileSignature(statSync(entry.filePath));
-        writeFileSync(join(olderDir, name), `${JSON.stringify(entry)}\n`);
-        restamped++;
+      return dirname(codexCacheDir(fixture.root));
+    },
+    'algorithm 7 carrying an algorithm-5 index, v7/': (fixture) => {
+      const current = codexCacheDir(fixture.root);
+      const older = join(dirname(current), 'v7');
+      mkdirSync(older, { recursive: true });
+      for (const name of readdirSync(current).filter(n => n.endsWith('.json'))) {
+        const entry = JSON.parse(readFileSync(join(current, name), 'utf8'));
+        entry.algorithmVersion = 7;
+        writeFileSync(join(older, name), `${JSON.stringify(entry)}\n`);
       }
-      assert.equal(restamped, 2);
-      write('rollout-fork-2.jsonl', fork(3, 'fork-2', 'resp-f2', true));
-
-      process.env.VIBE_USAGE_CODEX_CACHE = '0';
-      const uncached = await parse();
-      delete process.env.VIBE_USAGE_CODEX_CACHE;
-      assert.equal(countedTokens(uncached.buckets), 400);
-      await withMagpieLedger(fixture, { ledger: false }, async (magpie) => {
-        const upgraded = await parse({ magpie });
-        assert.deepEqual(upgraded.buckets, uncached.buckets);
-        assert.deepEqual(upgraded.sessions, uncached.sessions);
-        assert.equal(countedTokens(upgraded.buckets), 400);
-      });
+      rmSync(current, { recursive: true, force: true });
+      return older;
+    },
+  };
+  for (const [route, moveEntries] of Object.entries(routes)) {
+    const fixture = createPersistentFixture({
+      'rollout-parent.jsonl': parent(false),
+      'rollout-fork-1.jsonl': fork(2, 'fork-1', 'resp-f1', false),
     });
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
+    const write = (name, records) => writeFileSync(join(fixture.dir, name), records.map(JSON.stringify).join('\n') + '\n');
+    try {
+      await withCodexEnv(fixture, async () => {
+        await parse();
+        const olderDir = moveEntries(fixture);
+        write('rollout-parent.jsonl', parent(true));
+        write('rollout-fork-1.jsonl', fork(2, 'fork-1', 'resp-f1', true));
+        let restamped = 0;
+        for (const name of readdirSync(olderDir).filter(n => n.endsWith('.json'))) {
+          const entry = JSON.parse(readFileSync(join(olderDir, name), 'utf8'));
+          entry.signature = fileSignature(statSync(entry.filePath));
+          writeFileSync(join(olderDir, name), `${JSON.stringify(entry)}\n`);
+          restamped++;
+        }
+        assert.equal(restamped, 2, route);
+        write('rollout-fork-2.jsonl', fork(3, 'fork-2', 'resp-f2', true));
+
+        process.env.VIBE_USAGE_CODEX_CACHE = '0';
+        const uncached = await parse();
+        delete process.env.VIBE_USAGE_CODEX_CACHE;
+        assert.equal(countedTokens(uncached.buckets), 400, route);
+        await withMagpieLedger(fixture, { ledger: false }, async (magpie) => {
+          const upgraded = await parse({ magpie });
+          assert.deepEqual(upgraded.buckets, uncached.buckets, route);
+          assert.deepEqual(upgraded.sessions, uncached.sessions, route);
+          assert.equal(countedTokens(upgraded.buckets), 400, route);
+        });
+      });
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   }
 });
