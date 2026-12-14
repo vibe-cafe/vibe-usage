@@ -184,7 +184,7 @@ test('Kiro requires an ordered, unambiguous prompt overlap and keeps every tool 
   assert.deepEqual((await parse()).buckets.map(b => b.project), ['unknown']);
 });
 
-test('an unreadable legacy database preserves native usage and existing sync state', async t => {
+test('an unreadable legacy database holds v3 calls and retains existing sync state', async t => {
   const { sessions } = fixture(t);
   const timestamp = '2026-10-30T10:05:00Z';
   writeSession(sessions, 'workspace', 'sess_v3', [
@@ -194,8 +194,9 @@ test('an unreadable legacy database preserves native usage and existing sync sta
   ]);
   writeFileSync(process.env.KIRO_CLI_DB_PATH, 'this file is not a SQLite database');
   const result = await parse();
-  assert.equal(result.buckets[0].totalTokens, 4);
+  assert.deepEqual(result.buckets, []);
   assert.equal(result.skipped, true);
+  assert.deepEqual(result.warnings, ['kiro: failed to read the legacy session database.']);
 });
 
 test('Kiro v3 uses call-local Reasoning even without a response ID and ignores header changes', async t => {
@@ -322,6 +323,93 @@ test('adding a v3 reader preserves the previously uploaded v2 key across syncs',
   writeSession(sessions, 'workspace', 'sess_resume', rows, { modelId: 'claude-haiku-5.5' });
   await sync();
   assert.deepEqual(uploaded, [v2Key, v3Key]);
+});
+
+test('no v2 or v3: a failed SQLite query never falls through to the archive', async t => {
+  const { archives } = fixture(t);
+  writeFileSync(join(archives, 'example.json'), JSON.stringify({
+    conversation_id: 'archived',
+    cwd: '/Users/example/private-archive',
+    value: { history: [{
+      user: { text: 'test message' },
+      request_metadata: { request_start_timestamp_ms: Date.parse('2026-10-30T10:05:00Z') },
+    }] },
+  }));
+  writeFileSync(process.env.KIRO_CLI_DB_PATH, 'not a database');
+  const result = await parse();
+  assert.deepEqual(result.buckets, []);
+  assert.equal(result.skipped, true);
+  assert.doesNotMatch(JSON.stringify(result), /private-archive/);
+});
+
+test('an unreadable archive or v2 directory is not evidence that v3 is independent', async t => {
+  const { sessions, archives } = fixture(t);
+  const timestamp = '2026-10-30T10:05:00Z';
+  writeSession(sessions, 'workspace', 'sess_a', [
+    event('u', timestamp, 'user', { content: 'test prompt' }),
+    event('a', timestamp, 'assistant', { content: 'test answer' }),
+    event('done', timestamp, 'turn_end'),
+  ]);
+  mkdirSync(join(archives, 'archive.json'));
+  const missingArchive = await parse();
+  assert.deepEqual(missingArchive.buckets, []);
+  assert.equal(missingArchive.skipped, true);
+  rmSync(join(archives, 'archive.json'), { recursive: true });
+  writeFileSync(join(sessions, 'cli'), 'not a directory');
+  const missingV2 = await parse();
+  assert.deepEqual(missingV2.buckets, []);
+  assert.equal(missingV2.skipped, true);
+});
+
+// Synthetic reconstruction of the copy layout described in the #248 review.
+// The imported assistant row has the import time and no executionId.
+test('Kiro v2 → v3 cli_<uuid>_<suffix> imports are deliberately excluded, including new turns in the copy', async t => {
+  const { sessions } = fixture(t);
+  const id = '11111111-2222-4333-8444-555555555555';
+  const classic = join(sessions, 'cli');
+  mkdirSync(classic);
+  const original = '2026-10-30T10:05:00Z';
+  const imported = '2026-10-31T10:05:00Z';
+  const later = '2026-11-01T10:05:00Z';
+  writeFileSync(join(classic, id + '.json'), JSON.stringify({ cwd: '/fixture/classic' }));
+  writeFileSync(join(classic, id + '.jsonl'), [
+    { kind: 'Prompt', data: { message_id: 'prompt-1', meta: { timestamp: Date.parse(original) / 1000 },
+      content: [{ kind: 'text', data: 'test prompt' }] } },
+    { kind: 'AssistantMessage', data: { content: [{ kind: 'text', data: 'test answer' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  const before = await parse();
+  assert.equal(before.buckets.length, 1);
+  const newTurn = [
+    event('prompt-2', later, 'user', { content: 'new prompt' }),
+    event('a2', later, 'assistant', { operationType: 'Say', executionId: 'exec2', content: 'new answer' }),
+    event('e2', later, 'turn_end', { executionId: 'exec2' }),
+  ];
+  writeSession(sessions, 'abcd1234', 'cli_' + id + '_a1b2c3', [
+    event('prompt-1', original, 'user', { content: 'test prompt' }),
+    event('a1', imported, 'assistant', { operationType: 'Say', content: 'test answer' }),
+    ...newTurn,
+  ]);
+  assert.deepEqual(await parse(), before);
+  rmSync(classic, { recursive: true });
+  assert.deepEqual((await parse()).buckets, [], 'a missing original does not make an import a native session');
+  writeSession(sessions, 'abcd1234', 'sess_native', newTurn);
+  assert.deepEqual((await parse()).buckets.map(b => b.bucketStart), ['2026-11-01T10:00:00.000Z']);
+});
+
+test('truncated v2 and SQLite data cannot enable an archive fallback', async t => {
+  const { sessions, archives } = fixture(t);
+  writeFileSync(join(archives, 'example.json'), JSON.stringify({
+    conversation_id: 'archived', cwd: '/Users/example/private-archive',
+    value: { history: [{
+      user: { text: 'test message' },
+      request_metadata: { request_start_timestamp_ms: Date.parse('2026-10-30T10:05:00Z') },
+    }] },
+  }));
+  writeFileSync(join(sessions, 'stream.jsonl'), '{"kind":');
+  assert.deepEqual((await parse()).buckets, []);
+  rmSync(join(sessions, 'stream.jsonl'));
+  writeFileSync(process.env.KIRO_CLI_DB_PATH, '');
+  assert.deepEqual((await parse()).buckets, []);
 });
 
 test('Kiro v3 calibrates the recorded model and includes output after its context snapshot', async t => {
