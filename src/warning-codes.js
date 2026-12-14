@@ -121,6 +121,7 @@ const RULES = [
     'cannot read',
     'cannot stat',
     'could not read',
+    'kiro: failed to read the ',
     '无法读取',
     '读取失败',
     'dsh: skipping',
