@@ -465,7 +465,7 @@ test('v3 keeps a dated same-model snapshot across a gap and drops it on rewind',
   writeSession(sessions, 'workspace', 'sess_gaps', rows);
   const { buckets } = await parse();
   assert.deepEqual(buckets.map(b => [b.inputTokens, b.cachedInputTokens]), [
-    [13_600, 0], [1, 2], [400, 13_600], [14_000, 0],
+    [13_600, 0], [1, 2], [399, 13_601], [14_000, 0],
   ]);
 });
 
@@ -485,16 +485,16 @@ test('v3 an unlabeled tool iteration does not erase or inherit the last measured
     event('r1', first, 'assistant', reasoning),
     event('s1', first, 'session_metadata', snapshot(1.3359)),
     event('tool1', first, 'tool_call', tool),
-    event('result1', first, 'tool_result', { executionId, content: 'abcd' }),
-    event('say', first, 'assistant', { executionId, content: 'abcd' }),
+    event('result1', first, 'tool_result', { executionId, content: 'abcd'.repeat(30_000) }),
+    event('say', first, 'assistant', { executionId, operationType: 'Say', content: 'abcd' }),
     event('tool2', first, 'tool_call', tool),
     event('result2', first, 'tool_result', { executionId, content: 'abcd' }),
     event('r3', last, 'assistant', reasoning),
-    event('s3', last, 'session_metadata', snapshot(1.3602)),
+    event('s3', last, 'session_metadata', snapshot(4.3601)),
     event('done', last, 'turn_end', { executionId }),
   ]);
   const { buckets } = await parse();
-  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens]), [
-    [reasoningModelId, 13_359], ['kiro-token-estimate', 1], [reasoningModelId, 243],
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens]), [
+    [reasoningModelId, 13_359, 0], ['kiro-token-estimate', 30_000, 3], [reasoningModelId, 242, 43_359],
   ]);
 });

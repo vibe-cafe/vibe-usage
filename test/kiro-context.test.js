@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calibrateKiroContext } from '../src/parsers/kiro-context.js';
+import { calibrateKiroContext, estimateKiroInput } from '../src/parsers/kiro-context.js';
 import { cliEventsToEntries } from '../src/parsers/kiro.js';
 
 test('v2 estimates visible history as fresh input when the new model has no matching snapshot', () => {
@@ -40,6 +40,8 @@ test('Kiro context estimation uses an explicit or dated window and bounds cache 
   }
   for (const model of ['claude-opus-4.6', 'claude-sonnet-4.6']) {
     assert.equal(total(model, '2026-03-23'), 10_000);
+    assert.equal(total(model, '2026-03-24T23:59:59Z'), 10_000);
+    assert.equal(total(model, '2026-03-24', 1_000_000), 50_000);
     assert.equal(total(model, '2026-03-25'), 50_000);
   }
   assert.equal(total('deepseek-3.2', '2026-12-14'), 6400);
@@ -90,7 +92,41 @@ test('v2 preserves the last known occupancy across unsampled calls but not compa
   ]);
   const entries = cliEventsToEntries(events, { model, snapshots });
   assert.deepEqual(entries.map(e => [e.inputTokens, e.cachedInputTokens]), [
-    [10_000, 0], [1, 2], [1, 4], [1, 6], [200, 10_000], [10_399, 1],
+    [10_000, 0], [1, 2], [1, 4], [1, 6], [197, 10_003], [10_399, 1],
+  ]);
+});
+
+test('v2 does not bill a large tool result again at the final snapshot of a turn', () => {
+  const model = 'claude-sonnet-4.5';
+  const message = (kind, message_id, tokens = 100) => ({ kind, data: { message_id,
+    content: [{ kind: 'text', data: 'abcd'.repeat(tokens) }] } });
+  const events = [
+    message('Prompt', 'p1'), message('AssistantMessage', 'r1'),
+    message('Prompt', 'p2'), message('AssistantMessage', 'r2'),
+    message('ToolResults', 'tool1', 30_000), message('AssistantMessage', 'r3'),
+    message('ToolResults', 'tool2'), message('AssistantMessage', 'r4'),
+  ];
+  const snapshots = new Map([
+    ['r1', { promptId: 'p1', model, usagePercentage: 5, contextWindowTokens: 200_000 }],
+    ['r4', { promptId: 'p2', model, usagePercentage: 20.25, contextWindowTokens: 200_000 }],
+  ]);
+  const entries = cliEventsToEntries(events, { model, snapshots });
+  // Of the 30,500-token increase, 30,100 were already reported by text.
+  assert.deepEqual(entries.map(e => [e.inputTokens, e.cachedInputTokens, e.outputTokens]), [
+    [10_000, 0, 100], [100, 200, 100], [30_000, 400, 100], [400, 40_100, 100],
+  ]);
+});
+
+test('a text overestimate does not signal a reset or discount later snapshots', () => {
+  const estimate = (previous, usagePercentage, input) => estimateKiroInput(
+    { usagePercentage, contextWindowTokens: 100_000 }, 'model', previous, input, 0, 0);
+  const first = estimate(null, 10, 1);
+  const gap = estimate(first, undefined, 30_000);
+  const capped = estimate(gap, 11, 100);
+  const next = estimate(capped, 12, 100);
+  const reset = estimate(gap, 9, 100);
+  assert.deepEqual([capped, next, reset].map(e => [e.inputTokens, e.cachedInputTokens]), [
+    [100, 10_900], [1_000, 11_000], [9_000, 0],
   ]);
 });
 

@@ -10,9 +10,11 @@ const GPT_56 = [
   ['2026-07-14', 272_000],
 ];
 // https://kiro.dev/changelog/models/claude-opus-4-6-and-sonnet-4-6-upgraded-to-1m-context-window/
+// The March 24 upgrade required a restart. Assume 200K through launch day
+// unless the call itself recorded the larger window.
 const CONTEXT_WINDOWS = new Map([
-  ['claude-opus-4.6', [['2026-03-24', 1_000_000], ['2026-02-05', 200_000]]],
-  ['claude-sonnet-4.6', [['2026-03-24', 1_000_000], ['2026-02-17', 200_000]]],
+  ['claude-opus-4.6', [['2026-03-25', 1_000_000], ['2026-02-05', 200_000]]],
+  ['claude-sonnet-4.6', [['2026-03-25', 1_000_000], ['2026-02-17', 200_000]]],
   ['gpt-5.6-luna', GPT_56],
   ['gpt-5.6-sol', GPT_56],
   ['gpt-5.6-terra', GPT_56],
@@ -53,11 +55,11 @@ export function calibrateKiroContext(snapshot, model, previous, textInput, textH
   const total = Math.round(window * (percentage / 100));
   if (!total) return null;
 
-  // Occupancy gives one context total. Approximate how much could be reused
-  // using the previous same-model snapshot or the visible conversation.
+  // Only a drop from the last measured occupancy signals a reset. Text
+  // estimates in the gap may overshoot, but were already counted as input.
   let reusable = 0;
   if ((!previous || previous.model === model) && !(previous?.total > total)) {
-    reusable = previous?.total ?? textHistory;
+    reusable = previous?.total == null ? textHistory : previous.total + (previous.gapInput ?? 0);
   }
   const cachedInputTokens = Math.min(reusable, Math.max(0, total - textInput));
   return { total, inputTokens: total - cachedInputTokens, cachedInputTokens };
@@ -81,13 +83,15 @@ export function estimateKiroInput(snapshot, callModel, previous, textInput, text
   // A different model still receives the transcript. Without a matched
   // snapshot, estimate those tokens as fresh input on its first request.
   const history = textHistory + overhead;
-  // A turn may only report its final snapshot. Keep the last measured
-  // occupancy across gaps, even if an intermediate tool call lacks a
-  // Reasoning row. It neither inherits a bucket label nor counts as a sample.
+  // A turn may only report its final snapshot. Carry just the intervening
+  // fresh input, not outputs or cached history, even for an unlabeled tool
+  // call. Before the first measurement, textHistory already covers it.
   const carried = !switched && !conflicting ? previous?.total : undefined;
+  const measured = contextModel ? calibrated?.total : undefined;
   return {
     model: contextModel ?? previous?.model,
-    total: contextModel && calibrated ? calibrated.total : carried,
+    total: measured ?? carried,
+    gapInput: carried && !measured ? (previous.gapInput ?? 0) + textInput : 0,
     calibrated: Boolean(calibrated),
     inputTokens: calibrated?.inputTokens ?? (textInput + (switched ? history : 0)),
     cachedInputTokens: calibrated?.cachedInputTokens ?? (switched ? 0 : history),
