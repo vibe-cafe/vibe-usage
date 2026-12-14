@@ -28,7 +28,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
-import { systemProxyConfigured } from './system-proxy.js';
+import { proxyFetch } from './proxy-tunnel.js';
+import { systemProxyBypass, systemProxyConfigured, systemProxyRoute, systemProxySettings } from './system-proxy.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -82,25 +83,88 @@ export function cursorRefreshURL(env = process.env) {
   return `${cursorApiBase(env)}/oauth/token`;
 }
 
-const SYSTEM_PROXY_BLOCK = Object.freeze({
+// A desktop app's run with a stored sign-in on a machine whose system proxy
+// the app did not hand over as variables (2026-11-25, unchanged).
+const APP_SYSTEM_PROXY_BLOCK = Object.freeze({
   reason: 'systemProxy',
   message: 'A system proxy is configured but this process was given no proxy variables; not sent, to avoid a direct connection. Set HTTPS_PROXY first.',
   notice: '检测到系统代理，但这个进程没有收到代理环境变量（终端里请先设置 HTTPS_PROXY），为避免直连已跳过',
 });
 
+// A terminal or background run on a system proxy it cannot follow (#218).
+// The notice ends in the wording `proxy_unsupported` is classified by.
+const systemProxyBlock = (reason, message, cause) => Object.freeze({
+  reason,
+  message: `${message}; not sent, to avoid a direct connection. Set HTTPS_PROXY, or let the desktop app read Cursor.`,
+  notice: `${cause}（可在终端设置 HTTPS_PROXY，或交给桌面端同步），为避免直连已跳过`,
+});
+const SYSTEM_PROXY_BLOCKS = Object.freeze({
+  pac: systemProxyBlock('systemProxyPac',
+    'The system proxy uses a PAC script, which only the system can evaluate',
+    '系统代理用的是 PAC 脚本，命令行算不出 Cursor 该走哪条线'),
+  autoDiscovery: systemProxyBlock('systemProxyAutoDiscovery',
+    'The system proxy is set to automatic discovery, which only the system can evaluate',
+    '系统代理开了自动发现，命令行算不出 Cursor 该走哪条线'),
+  unreadable: systemProxyBlock('systemProxyUnreadable',
+    'The system proxy settings could not be read',
+    '读不懂系统代理设置'),
+  bypassUnsure: systemProxyBlock('systemProxyBypassUnsure',
+    "The system proxy's bypass list may or may not cover a Cursor address",
+    '系统代理的例外列表可能包含 Cursor 的地址，命令行拿不准该不该直连'),
+  bun: systemProxyBlock('systemProxyBun',
+    'The system proxy cannot be followed under Bun',
+    'Bun 下无法按系统代理连接 Cursor'),
+});
+
 /**
- * Why the sign-in's own requests (sign-in, renewal, and reads with a stored
- * sign-in) must not be sent now, or null. On top of `envProxyBlockFor()`: a
- * terminal or background run without proxy variables on a machine with a
- * system proxy / PAC (`system-proxy.js`) would go direct. The desktop apps
- * pass their sign-in on stdin and turn the system proxy into variables
- * themselves, so this is not applied to them.
+ * How this run sends its Cursor requests to `urls` (network-privacy principle
+ * rules 1 and 2; #218, plan B approved by the maintainer 2026-12-14):
+ *   `{ block }` -- not sent; `reason`, English `message`, Chinese `notice`;
+ *   `{ fetch }` -- send with this fetch, which follows the system proxy;
+ *   `{}`        -- send with the caller's own fetch (the environment's proxy
+ *                  through `env-proxy.js`, or no proxy at all).
+ * `signIn` is the kind of sign-in the requests carry (`resolveCursorLogin()`:
+ * 'stored', 'provided'), none for Cursor's own local login or a new sign-in.
+ * A desktop app (`VIBE_USAGE_SURFACE` ending in `-app`; only an app hands its
+ * sign-in over on stdin) turns the system proxy and PAC into proxy variables
+ * before it starts the CLI, so its runs keep the 2026-11-25 rule: the
+ * environment's proxy, plus, for a stored sign-in, a stop on any system proxy
+ * the app did not hand over. A terminal or the background service follows its
+ * proxy variables when it has them; without them it reads the system proxy
+ * again on every call and follows a fixed one -- the scheme's proxy, the
+ * bypass list as the system reads it -- through `proxy-tunnel.js`. PAC,
+ * automatic discovery, unreadable settings, or a bypass list that may or may
+ * not cover one of these hosts stop the requests; so does a fixed proxy under
+ * Bun, which cannot host the tunnel. No system proxy: direct, the user's
+ * network as it is (TUN, a router).
  */
-export function cursorSignInBlock(urls, { env = process.env, blockFor = envProxyBlockFor, systemProxy = systemProxyConfigured } = {}) {
+export function cursorRoute(urls, {
+  env = process.env, signIn, blockFor = envProxyBlockFor,
+  systemProxy = systemProxySettings, versions = process.versions,
+} = {}) {
   const block = blockFor(urls, { env });
-  if (block) return block;
-  if (!chosenProxies(env).https && systemProxy({ env })) return SYSTEM_PROXY_BLOCK;
-  return null;
+  if (block) return { block };
+  if (signIn === 'provided' || /-app$/.test(env.VIBE_USAGE_SURFACE?.trim() || '')) {
+    return signIn === 'stored' && !chosenProxies(env).https && systemProxyConfigured({ env }) ? { block: APP_SYSTEM_PROXY_BLOCK } : {};
+  }
+  if (chosenProxies(env).https) return {};
+  const settings = systemProxy({ env });
+  if (settings.kind === 'none') return {};
+  if (settings.kind !== 'fixed') return { block: SYSTEM_PROXY_BLOCKS[settings.kind] ?? SYSTEM_PROXY_BLOCKS.unreadable };
+  const routes = urls.map(url => systemProxyRoute(url, settings).route);
+  if (routes.includes('unsure')) return { block: SYSTEM_PROXY_BLOCKS.bypassUnsure };
+  if (versions.bun) return routes.every(route => route === 'direct') ? {} : { block: SYSTEM_PROXY_BLOCKS.bun };
+  // Each hop, redirects included, is routed again; one the bypass list may
+  // or may not cover fails instead of choosing a route.
+  const routed = proxyFetch({
+    proxies: settings.proxies,
+    bypass: host => {
+      const bypass = systemProxyBypass(host, settings.bypass);
+      if (bypass === 'maybe') throw new Error(SYSTEM_PROXY_BLOCKS.bypassUnsure.message);
+      return bypass === 'sure';
+    },
+  });
+  return routed ? { fetch: routed } : { block: SYSTEM_PROXY_BLOCKS.unreadable };
 }
 
 // --- Tokens -----------------------------------------------------------------
@@ -567,7 +631,7 @@ function writeJsonLine(value) {
  * `~/.vibe-usage/cursor-login.json`.
  */
 export async function runCursorLogin(args, {
-  env = process.env, fetchImpl = globalThis.fetch, blockFor = envProxyBlockFor, systemProxy = systemProxyConfigured,
+  env = process.env, fetchImpl = globalThis.fetch, blockFor = envProxyBlockFor, systemProxy = systemProxySettings,
   openBrowser, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 } = {}) {
   const json = args.includes('--json');
@@ -583,17 +647,17 @@ export async function runCursorLogin(args, {
 
   // A desktop app (it sets VIBE_USAGE_SURFACE to mac-app / windows-app) has
   // turned the system proxy into variables already; any other caller, with
-  // or without --json, gets the system-proxy check too.
+  // or without --json, follows the system proxy or is stopped (`cursorRoute()`).
   const urls = refresh ? [cursorRefreshURL(env)] : cursorLoginNetworkURLs(env);
-  const fromApp = /-app$/.test(env.VIBE_USAGE_SURFACE?.trim() || '');
-  const block = fromApp ? blockFor(urls, { env }) : cursorSignInBlock(urls, { env, blockFor, systemProxy });
-  if (block) return fail('proxy', `无法按你的代理设置连接 Cursor，未发送任何请求：${block.notice}`);
+  const route = cursorRoute(urls, { env, blockFor, systemProxy });
+  if (route.block) return fail('proxy', `无法按你的代理设置连接 Cursor，未发送任何请求：${route.block.notice}`);
+  const send = route.fetch ?? fetchImpl;
 
   if (refresh) {
     if (!json) return fail('usage', 'login cursor --refresh is for the desktop apps: use it with --json and --cursor-login-stdin.');
     const login = provided?.credential;
     if (!login) return fail('usage', 'No Cursor sign-in on stdin (--cursor-login-stdin).');
-    const outcome = await refreshCursorCredential(login, { env, fetchImpl });
+    const outcome = await refreshCursorCredential(login, { env, fetchImpl: send });
     if (outcome.status === 'ok') return writeJsonLine({ event: 'credential', credential: outcome.credential });
     if (outcome.status === 'expired') return writeJsonLine({ event: 'expired' });
     return fail('retryable', `Cursor sign-in renewal did not complete (${outcome.reason}).`);
@@ -611,7 +675,7 @@ export async function runCursorLogin(args, {
 
   let tokens;
   try {
-    tokens = await pollCursorLogin({ uuid: request.uuid, verifier: request.verifier, env, fetchImpl });
+    tokens = await pollCursorLogin({ uuid: request.uuid, verifier: request.verifier, env, fetchImpl: send });
   } catch (error) {
     const code = error instanceof CursorLoginError ? error.code : 'failed';
     const message = code === 'timeout' ? '5 分钟内没有在浏览器里确认，已取消登录。'
@@ -619,7 +683,7 @@ export async function runCursorLogin(args, {
         : 'Cursor 没有完成登录，请重试。';
     return fail(code, message);
   }
-  const email = await fetchCursorEmail(tokens.accessToken, { env, fetchImpl });
+  const email = await fetchCursorEmail(tokens.accessToken, { env, fetchImpl: send });
   const credential = cursorCredential({ ...tokens, email });
   if (!credential) return fail('failed', 'Cursor 返回的登录无法识别，请重试。');
 

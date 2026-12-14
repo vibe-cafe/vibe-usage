@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { isEncryptedCursorToken } from '../../parsers/cursor.js';
 import { desktopAppOlderThan } from '../../client-meta.js';
 import { systemProxyConfigured } from '../../system-proxy.js';
-import { CURSOR_USER_AGENT, cursorApiBase, cursorRefreshURL, cursorSignInBlock, cursorUserId, cursorWebBase, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../../cursor-login.js';
+import { CURSOR_USER_AGENT, cursorApiBase, cursorRefreshURL, cursorRoute, cursorUserId, cursorWebBase, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../../cursor-login.js';
 import { queryDbJsonSnapshotOnLock } from '../../parsers/sqlite.js';
 import { attachCacheScope, loadCursorPlan, preferCursorWebSummary, quotaCacheScope, rememberMeterlessCursorPeriod, saveCursorPlan } from '../cache.js';
 import { quotaResult } from '../schema.js';
@@ -152,18 +152,22 @@ export async function fetchCursorQuota({
   const expired = () => result('unsupported', { failureReason: 'credentialsRejected', message: LOGIN_EXPIRED_MESSAGE, signIn: 'expired' });
   const renewalFailed = () => result('retryable_error', { failureReason: 'loginRefreshFailed',
     message: 'Cursor sign-in renewal did not complete; retrying later' });
+  // The registry already applied the environment's proxy. A terminal or the
+  // background service follows the system proxy, or sends nothing when it
+  // cannot (`cursorRoute()`, #218); the apps keep their own rule there.
+  let send = fetchImpl;
+  const proxyPause = signIn => {
+    const route = cursorRoute(cursorQuotaNetworkURLs({ environment }), { env: environment, signIn });
+    send = route.fetch ?? fetchImpl;
+    return route.block ? result('unsupported', { pauseReason: 'proxyUnsupported', message: route.block.message }) : null;
+  };
   // The separate Vibe Usage sign-in first (the app's, else the stored one).
   const login = resolveCursorLogin(environment);
   if (login?.unusable) return expired();
   if (login) {
-    if (login.kind === 'stored') {
-      // The registry already applied the environment's proxy; a terminal or
-      // background run on a machine with a system proxy it was not told
-      // about must not send the stored sign-in direct.
-      const block = cursorSignInBlock([], { env: environment, blockFor: () => null });
-      if (block) return result('unsupported', { pauseReason: 'proxyUnsupported', message: block.message });
-    }
-    const options = { env: environment, fetchImpl, now, ...(sleep ? { sleep } : {}) };
+    const paused = proxyPause(login.kind);
+    if (paused) return paused;
+    const options = { env: environment, fetchImpl: send, now, ...(sleep ? { sleep } : {}) };
     const fresh = await freshCursorLogin(login, options);
     if (fresh.expired) return expired();
     if (fresh.retryable) return renewalFailed();
@@ -192,12 +196,8 @@ export async function fetchCursorQuota({
   if (isEncryptedCursorToken(token)) {
     return result('unsupported', { failureReason: 'credentialsEncrypted', message: ENCRYPTED_TOKEN_MESSAGE, signIn: 'required' });
   }
-  // Apps resolve their own PAC. A terminal using the editor's token needs the
-  // same system-proxy check as one using a separately stored sign-in.
-  if (!/-app$/.test(environment.VIBE_USAGE_SURFACE || '')) {
-    const block = cursorSignInBlock([], { env: environment, blockFor: () => null });
-    if (block) return result('unsupported', { pauseReason: 'proxyUnsupported', message: block.message });
-  }
+  const paused = proxyPause();
+  if (paused) return paused;
   return readCursorQuota(token, token);
 
   async function readCursorQuota(sessionToken, scope) {
@@ -242,7 +242,7 @@ export async function fetchCursorQuota({
     // Plan & Usage reads this field separately. A failed title lookup must
     // still deliver the current meters, even when this RPC rejects the login.
     try {
-      const response = await fetchImpl(url, { ...connect, signal: AbortSignal.timeout(Math.min(2500, timeoutMs)) });
+      const response = await send(url, { ...connect, signal: AbortSignal.timeout(Math.min(2500, timeoutMs)) });
       if (response.status !== 200) { await response.body?.cancel(); return; }
       const name = (await readPayload(response))?.planInfo?.planName;
       return typeof name === 'string' ? name.trim() || null : null;
@@ -255,7 +255,7 @@ export async function fetchCursorQuota({
 
   async function request(url, init, parseMeters) {
     try {
-      const response = await fetchImpl(url, { ...init, redirect: 'error', signal: init.signal ?? AbortSignal.timeout(timeoutMs) });
+      const response = await send(url, { ...init, redirect: 'error', signal: init.signal ?? AbortSignal.timeout(timeoutMs) });
       if (!response.ok || (parseMeters === periodMeters && response.status !== 200)) {
         try { await response.body?.cancel(); } catch { /* the HTTP status is already known */ }
         if ([401, 403].includes(response.status)) {

@@ -17,6 +17,9 @@
  * `installProxyTunnel` points `globalThis.fetch`, `https.globalAgent` and
  * `http.globalAgent` at it for the rest of the process. Requests that pass
  * their own agent (the Antigravity loopback reader) are unaffected.
+ * `proxyFetch` returns the same `fetch` without installing it anywhere, for
+ * callers that route only their own requests (Cursor through the system
+ * proxy, `cursorRoute()` in cursor-login.js).
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -236,7 +239,8 @@ function tlsOptions(options) {
 
 /**
  * Agent whose connections go through the proxy chosen for its scheme;
- * `bypass(host)` true means a direct connection.
+ * `bypass(host)` true means a direct connection, and an error it throws
+ * fails the request (a hop whose route cannot be decided is not sent).
  */
 function tunnelAgent(Base, secure, proxy, bypass, timeoutMs) {
   const target = options => ({
@@ -264,7 +268,14 @@ function tunnelAgent(Base, secure, proxy, bypass, timeoutMs) {
     createConnection(options, callback) {
       if (options.vibeUsageForward) return super.createConnection(options, callback);
       const { host, port } = target(options);
-      if (!proxy || bypass(host, port)) return super.createConnection(options, callback);
+      let direct;
+      try {
+        direct = !proxy || bypass(host, port);
+      } catch (error) {
+        callback(error);
+        return undefined;
+      }
+      if (direct) return super.createConnection(options, callback);
       openTunnel(proxy, host, port, secure, options, timeoutMs).then(socket => callback(null, socket), callback);
       return undefined;
     }
@@ -371,6 +382,27 @@ function tunnelFetch(agents) {
   };
 }
 
+/** The two agents for `proxies`, or null when a value is not a proxy this tunnel can speak. */
+function tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs }) {
+  const chosen = { https: proxies.https ? parseProxy(proxies.https) : null, http: proxies.http ? parseProxy(proxies.http) : null };
+  if ((proxies.https && !chosen.https) || (proxies.http && !chosen.http)) return null;
+  return {
+    https: tunnelAgent(httpsModule.Agent, true, chosen.https, bypass, handshakeTimeoutMs),
+    http: tunnelAgent(httpModule.Agent, false, chosen.http, bypass, handshakeTimeoutMs),
+  };
+}
+
+/**
+ * A `fetch` whose requests go through `proxies` (`{ https, http }`, a null
+ * scheme goes direct) unless `bypass(host, port)` says direct, with nothing
+ * global changed. Null when a value is not a proxy this tunnel can speak.
+ */
+export function proxyFetch({ proxies, bypass, httpModule = http, httpsModule = https,
+  handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
+  const agents = tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs });
+  return agents ? tunnelFetch(agents) : null;
+}
+
 /**
  * Sends the rest of the process's requests through `proxies` (`{ https, http }`
  * values as chosen per scheme) unless `bypass(host, port)` says direct. Returns
@@ -379,12 +411,8 @@ function tunnelFetch(agents) {
  */
 export function installProxyTunnel({ proxies, bypass, nativeFetch = globalThis.fetch,
   httpModule = http, httpsModule = https, handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
-  const chosen = { https: proxies.https ? parseProxy(proxies.https) : null, http: proxies.http ? parseProxy(proxies.http) : null };
-  if ((proxies.https && !chosen.https) || (proxies.http && !chosen.http)) return false;
-  const agents = {
-    https: tunnelAgent(httpsModule.Agent, true, chosen.https, bypass, handshakeTimeoutMs),
-    http: tunnelAgent(httpModule.Agent, false, chosen.http, bypass, handshakeTimeoutMs),
-  };
+  const agents = tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs });
+  if (!agents) return false;
   const throughProxy = tunnelFetch(agents);
   const previous = { fetch: globalThis.fetch, https: httpsModule.globalAgent, http: httpModule.globalAgent };
   httpsModule.globalAgent = agents.https;

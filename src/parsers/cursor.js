@@ -1,10 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { aggregateToBuckets, roundToHalfHour } from './aggregate.js';
 import { queryDbJsonSnapshotOnLock, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
-import { envProxyBlockFor } from '../env-proxy.js';
-import { cursorRefreshURL, cursorSessionCookie, cursorSignInBlock, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../cursor-login.js';
+import { cursorRefreshURL, cursorRoute, cursorSessionCookie, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../cursor-login.js';
 
 const STATE_DB_RELATIVE = join('User', 'globalStorage', 'state.vscdb');
 const ACCESS_TOKEN_KEY = 'cursorAuth/accessToken';
@@ -73,10 +73,19 @@ export const APP_ACCOUNT_NOTICE =
 const APP_ACCOUNT_WARNING = `cursor: ${APP_ACCOUNT_NOTICE}`;
 const APP_SIGN_IN_HOLD_MS = 7 * DAY_MS;
 
-// A proxy this process cannot follow (`env-proxy.js`): skip like the encrypted
-// token above, with no request and no info, so state and recorded progress
-// survive and the next run that can follow the proxy fills the gap.
+// A proxy this process cannot follow (`env-proxy.js`, or a system proxy it
+// cannot work out, `cursorRoute()`): skip like the encrypted token above, with
+// no request and no info, so state and recorded progress survive and the next
+// run that can follow the proxy fills the gap.
 export const PROXY_SKIP_NOTICE_PREFIX = 'Cursor 本次未同步：';
+
+// The fetch a run sends Cursor's requests with: `cursorRoute()`'s, which
+// follows the system proxy in a terminal or the background service (#218),
+// else the global fetch (the environment's proxy, `env-proxy.js`).
+const routedFetch = new AsyncLocalStorage();
+function cursorFetch(url, init) {
+  return (routedFetch.getStore() ?? globalThis.fetch)(url, init);
+}
 
 export function isEncryptedCursorToken(token) {
   return typeof token === 'string' && token.startsWith(ENCRYPTED_TOKEN_PREFIX);
@@ -321,7 +330,7 @@ async function fetchCsv(headers, range, redirect = 'follow') {
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   let resp;
   try {
-    resp = await fetch(url, { headers: { ...baseHeaders('text/csv,*/*;q=0.8'), ...headers }, signal, redirect });
+    resp = await cursorFetch(url, { headers: { ...baseHeaders('text/csv,*/*;q=0.8'), ...headers }, signal, redirect });
     // The export may time out or disconnect after headers have arrived.
     // Keep body consumption under the same deadline and soft-skip handling.
     if (resp.ok) return await resp.text();
@@ -529,7 +538,7 @@ async function fetchAllEventPages(headers, signal, { startDate = '0', endDate = 
   for (let page = 1; page <= MAX_PAGES; page++) {
     let resp;
     try {
-      resp = await fetch(url, {
+      resp = await cursorFetch(url, {
         method: 'POST',
         headers: { ...baseHeaders('application/json'), 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ page, pageSize: PAGE_SIZE, startDate, endDate }),
@@ -709,7 +718,7 @@ async function fetchBilling(token, start, end, diagnostics) {
   for (let page = 0; page < MAX_PAGES; page++) {
     let json;
     try {
-      const resp = await fetch(url.toString(), { headers, signal, redirect: 'error' });
+      const resp = await cursorFetch(url.toString(), { headers, signal, redirect: 'error' });
       if (!resp.ok) {
         const error = resp.status === 401 || resp.status === 403
           ? sessionRejected([String(resp.status)]) : skipped(`Cursor usage request skipped (HTTP ${resp.status})`);
@@ -1012,24 +1021,29 @@ export async function parse({ previousInfo, envProxyBlock } = {}) {
   const app = login?.kind === 'provided' && runAccount
     ? { account: runAccount, syncedAt: new Date().toISOString() } : recordedApp;
   // A stored sign-in may be renewed on the way, so its renewal URL must be
-  // reachable through the user's proxy too, and a system proxy this process
-  // was not told about stops it (`cursorSignInBlock()`).
-  const block = envProxyBlock !== undefined ? envProxyBlock
-    : login?.kind === 'stored' ? cursorSignInBlock([cursorWebBase(), cursorRefreshURL()])
-      : envProxyBlockFor([cursorWebBase()]);
-  if (block) {
+  // reachable through the user's proxy too. In a terminal or the background
+  // service, the system proxy is followed or stops Cursor (`cursorRoute()`).
+  // `envProxyBlock` (tests) replaces the whole decision.
+  const urls = login?.kind === 'stored' ? [cursorWebBase(), cursorRefreshURL()] : [cursorWebBase()];
+  const route = envProxyBlock !== undefined ? { block: envProxyBlock } : cursorRoute(urls, { signIn: login?.kind });
+  if (route.block) {
     return {
       buckets: [], sessions: [], skipped: true,
-      warnings: [`cursor: ${PROXY_SKIP_NOTICE_PREFIX}${block.notice}，其他工具照常同步。`],
+      warnings: [`cursor: ${PROXY_SKIP_NOTICE_PREFIX}${route.block.notice}，其他工具照常同步。`],
     };
   }
-  if (!login) return readCursorUsage(token, previousInfo, { app });
+  return routedFetch.run(route.fetch, () => (login
+    ? readWithSignIn(login, previousInfo, app)
+    : readCursorUsage(token, previousInfo, { app })));
+}
 
+/** Read with the separate sign-in, renewing it once when it is due or rejected. */
+async function readWithSignIn(login, previousInfo, app) {
   const renewalSkipped = reason => ({
     buckets: [], sessions: [], skipped: true,
     warnings: [`cursor: Cursor 登录续期本次未完成，Cursor 本次未同步，下次重试 (${reason})`],
   });
-  const fresh = await freshCursorLogin(login);
+  const fresh = await freshCursorLogin(login, { fetchImpl: cursorFetch });
   if (fresh.expired) return { buckets: [], sessions: [], skipped: true, warnings: [LOGIN_EXPIRED_WARNING] };
   if (fresh.retryable) return renewalSkipped(fresh.reason);
   try {
@@ -1040,7 +1054,7 @@ export async function parse({ previousInfo, envProxyBlock } = {}) {
   // Rejected. A stored sign-in that was not just renewed gets one renewal and
   // one more try; the app renews its own (`login cursor --refresh`).
   if (login.kind === 'stored' && !fresh.refreshed) {
-    const renewed = await freshCursorLogin(login, { force: true });
+    const renewed = await freshCursorLogin(login, { force: true, fetchImpl: cursorFetch });
     if (renewed.retryable) return renewalSkipped(renewed.reason);
     if (renewed.credential) {
       try {
