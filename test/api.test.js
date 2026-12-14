@@ -175,15 +175,19 @@ test('getJson advertises Accept-Encoding: gzip and decodes gzip JSON and error b
 // #243: a connection that drops after the response headers, before the body
 // is complete. Node reports it on the response, not the request; every
 // request here used to wait for an 'end' that never came.
-function cutAfterHeaders({ chunked = false, status = 200 } = {}) {
+function cutAfterHeaders({ chunked = false, status = 200, gzip = false } = {}) {
   return (req, res) => {
     req.resume();
     req.on('end', () => {
+      const body = gzip
+        ? gzipSync(Buffer.from(JSON.stringify({ error: 'Unauthorized', padding: 'x'.repeat(200) })))
+        : Buffer.from('{"uploadProject":');
       res.writeHead(status, {
         'content-type': 'application/json',
-        ...(chunked ? {} : { 'content-length': '100' }),
+        ...(gzip ? { 'content-encoding': 'gzip' } : {}),
+        ...(chunked ? {} : { 'content-length': String(body.length + 100) }),
       });
-      res.write('{"uploadProject":');
+      res.write(gzip ? body.subarray(0, 12) : body);
       setTimeout(() => res.socket.destroy(), 20);
     });
   };
@@ -276,4 +280,52 @@ test('response bodies decode a multi-byte character split across chunks', { time
   ]) {
     assert.deepEqual(await withServer(twoChunks, call), { error: '服务端说明' });
   }
+});
+
+// Review of #243: a status the headers already carried is the server's answer,
+// even when the body behind it is cut off. A refused key must stay a refused
+// key -- not a network failure to retry, nor a missing account.
+test('a 401 whose body is cut off is still an invalid key, never retried (#243)', { timeout: 10_000 }, async () => {
+  for (const gzip of [false, true]) {
+    let requests = 0;
+    const cut = cutAfterHeaders({ status: 401, gzip });
+    await withServer((req, res) => { requests++; cut(req, res); }, async url => {
+      await assert.rejects(getJson(url, 'vbu_bad', '/api/usage'), err => {
+        assert.equal(err.message, 'UNAUTHORIZED');
+        assert.equal(err.statusCode, 401);
+        return true;
+      });
+      await assert.rejects(fetchSettings(url, 'vbu_bad', { sleep: async () => {} }), /UNAUTHORIZED/);
+      await assert.rejects(fetchAccount(url, 'vbu_bad'), /UNAUTHORIZED/);
+      await assert.rejects(ingest(url, 'vbu_bad', []), /UNAUTHORIZED/);
+      await assert.rejects(deleteAllData(url, 'vbu_bad'), /UNAUTHORIZED/);
+      await assert.rejects(requestDeviceCode(url, { clientName: 'test', hostname: 'host' }), err => {
+        assert.equal(err.statusCode, 401);
+        return true;
+      });
+    });
+    // One request each: getJson, fetchSettings, fetchAccount, ingest, delete, device code.
+    assert.equal(requests, 6, gzip ? 'gzip' : 'plain');
+  }
+});
+
+test('other error statuses keep their meaning when the body is cut off (#243)', { timeout: 10_000 }, async () => {
+  // A client error is not retried, a server error is, as with a complete body.
+  let requests = 0;
+  const badRequest = cutAfterHeaders({ status: 400 });
+  await withServer((req, res) => { requests++; badRequest(req, res); }, async url => {
+    await assert.rejects(ingest(url, 'vbu_test', []), err => {
+      assert.equal(err.statusCode, 400);
+      return true;
+    });
+    assert.equal(await fetchSettings(url, 'vbu_test', { sleep: async () => {} }), null);
+  });
+  assert.equal(requests, 2);
+
+  requests = 0;
+  const serverError = cutAfterHeaders({ status: 502, gzip: true });
+  await withServer((req, res) => { requests++; serverError(req, res); }, async url => {
+    assert.equal(await fetchSettings(url, 'vbu_test', { sleep: async () => {}, random: () => 0 }), null);
+  });
+  assert.equal(requests, 3);
 });

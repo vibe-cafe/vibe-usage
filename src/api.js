@@ -61,10 +61,16 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
  *
  * Settles exactly once. Besides the request's own error and idle timeout, a
  * connection that drops after the response headers and before the body is
- * complete rejects with code ECONNRESET (a network failure for the sync
- * history and the retries). Node reports that drop on the response, not on
- * the request, and emits it as 'error' only when the response has an error
+ * complete settles too. Node reports that drop on the response, not on the
+ * request, and emits it as 'error' only when the response has an error
  * listener; without one every request here stayed pending forever (#243).
+ * What the drop means depends on the status the headers carried:
+ *   - 2xx: the body was the answer, so the request failed; it rejects with
+ *     code ECONNRESET (a network failure for the sync history and the
+ *     retries).
+ *   - anything else: the status was the answer already (a 401 means the key
+ *     was refused, whatever followed), so it resolves with the part of the
+ *     body that arrived and the caller maps the status as usual.
  * The body is kept as bytes and decoded once by the caller, so a multi-byte
  * character split across two chunks stays intact.
  *
@@ -82,13 +88,16 @@ function sendRequest(url, options, { timeoutMessage, write }) {
 
     const req = mod.request(url, options, (res) => {
       const chunks = [];
+      const response = () => ({ statusCode: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+      const cut = (cause) => {
+        if (res.statusCode >= 200 && res.statusCode < 300) settle(reject, responseInterrupted(cause));
+        else settle(resolve, response());
+      };
       res.on('data', (chunk) => { chunks.push(chunk); });
-      res.on('end', () => {
-        settle(resolve, { statusCode: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
-      });
-      res.on('error', (err) => settle(reject, responseInterrupted(err)));
+      res.on('end', () => settle(resolve, response()));
+      res.on('error', cut);
       // 'close' follows 'end' on a complete body; before it, the body was cut.
-      res.on('close', () => settle(reject, responseInterrupted()));
+      res.on('close', () => cut());
     });
 
     req.on('error', (err) => settle(reject, err));
@@ -273,6 +282,15 @@ export async function getJson(apiUrl, apiKey, path, { timeoutMs = 15_000 } = {})
     write: (req) => req.end(),
   });
 
+  // The status decides before the body is decoded: an error body may have
+  // been cut off mid-stream (see sendRequest), and a gzip stream cut short
+  // does not decode, but the status is still the server's answer.
+  if (res.statusCode === 401) {
+    const err = new Error('UNAUTHORIZED');
+    err.statusCode = 401;
+    throw err;
+  }
+  const ok = res.statusCode >= 200 && res.statusCode < 300;
   const encodings = String(res.headers['content-encoding'] ?? '')
     .toLowerCase()
     .split(',')
@@ -282,14 +300,10 @@ export async function getJson(apiUrl, apiKey, path, { timeoutMs = 15_000 } = {})
   try {
     data = (encodings.includes('gzip') && res.body.length > 0 ? gunzipSync(res.body) : res.body).toString('utf8');
   } catch {
-    throw new Error('Invalid gzip response');
+    if (ok) throw new Error('Invalid gzip response');
+    data = '';
   }
-  if (res.statusCode === 401) {
-    const err = new Error('UNAUTHORIZED');
-    err.statusCode = 401;
-    throw err;
-  }
-  if (res.statusCode < 200 || res.statusCode >= 300) {
+  if (!ok) {
     const err = new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`);
     err.statusCode = res.statusCode;
     throw err;
