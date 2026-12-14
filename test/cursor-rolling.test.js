@@ -130,7 +130,7 @@ test('rolling Cursor syncs keep the server equal to a whole export across first 
       writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_rolling', apiUrl: backend.url, hostname: 'rolling-host' }));
       const env = {
         ...process.env, HOME: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_STATE_DIR: stateDir,
-        CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url,
+        CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_SYSTEM_PROXY: '0',
       };
       const command = `
         import { parsers } from './src/parsers/index.js';
@@ -200,7 +200,7 @@ test('an encrypted Cursor token pauses Cursor, keeps its progress, and the gap f
       writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_encrypted', apiUrl: backend.url, hostname: 'encrypted-host' }));
       const env = {
         ...process.env, HOME: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_STATE_DIR: stateDir,
-        CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url,
+        CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_SYSTEM_PROXY: '0',
       };
       const command = `
         import { parsers } from './src/parsers/index.js';
