@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFil
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from '../src/parsers/codex.js';
-import { CODEX_PARSER_ALGORITHM_VERSION, codexCacheDir } from '../src/parsers/codex-cache.js';
+import { CODEX_PARSER_ALGORITHM_VERSION, codexCacheDir, fileSignature } from '../src/parsers/codex-cache.js';
 import { createMagpieContext } from '../src/parsers/magpie.js';
 
 const previousCindyDirs = process.env.VIBE_USAGE_CINDY_DIRS;
@@ -1573,5 +1573,72 @@ test('algorithm-5 caches are not used: every rollout is read again, with or with
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
+  }
+});
+
+// #170: from 0.14.9 to 0.15.10, a machine where Magpie was never active took
+// an algorithm-5 entry whole, replay index included. Algorithm 5 fingerprinted
+// durable usage records without their response id, so a fork made after the
+// upgrade, indexed by the new version, did not recognize the parent history it
+// replays and counted it a second time: here 600 tokens instead of 400, the
+// figure the real 0.14.7 and 0.15.10 parsers give on the same rollouts. Since
+// algorithm 8 no algorithm-5 entry is taken. The entries below are what 0.14.7
+// leaves: indexed from the same records without their response ids, in the
+// per-home directory, stamped with the rollouts' current stats.
+test('a new fork of a session cached by algorithm 5 does not count the replayed history again (#170)', async () => {
+  const at = (day, minute = 0) => new Date(Date.UTC(2026, 8, day, 8, minute)).toISOString();
+  const call = usage(80, 0, 20, 0);
+  const total = (calls) => usage(80 * calls, 0, 20 * calls, 0);
+  const record = (timestamp, responseId, calls, ids) => ({
+    timestamp,
+    type: 'token_usage_record',
+    payload: { usage: call, thread_token_usage: total(calls), ...(ids ? { response_id: responseId } : {}) },
+  });
+  const context = (timestamp) => ({ timestamp, type: 'turn_context', payload: { model: 'gpt-5.2' } });
+  const parent = (ids) => [
+    sessionMeta(at(1), 'parent-1'), context(at(1)), taskStarted(at(1)),
+    record(at(1, 1), 'resp-p1', 1, ids), record(at(1, 2), 'resp-p2', 2, ids),
+  ];
+  const fork = (day, id, own, ids) => [
+    sessionMeta(at(day), id, { forked_from_id: 'parent-1' }), sessionMeta(at(1), 'parent-1'),
+    context(at(day)), taskStarted(at(day)),
+    record(at(day), 'resp-p1', 1, ids), record(at(day), 'resp-p2', 2, ids),
+    taskStarted(at(day)), record(at(day, 1), own, 3, ids),
+  ];
+  const fixture = createPersistentFixture({
+    'rollout-parent.jsonl': parent(false),
+    'rollout-fork-1.jsonl': fork(2, 'fork-1', 'resp-f1', false),
+  });
+  const write = (name, records) => writeFileSync(join(fixture.dir, name), records.map(JSON.stringify).join('\n') + '\n');
+  try {
+    await withCodexEnv(fixture, async () => {
+      await parse();
+      downgradeCacheToAlgorithm5(fixture.cacheDir);
+      write('rollout-parent.jsonl', parent(true));
+      write('rollout-fork-1.jsonl', fork(2, 'fork-1', 'resp-f1', true));
+      const olderDir = dirname(codexCacheDir(fixture.root));
+      let restamped = 0;
+      for (const name of readdirSync(olderDir).filter(n => n.endsWith('.json'))) {
+        const entry = JSON.parse(readFileSync(join(olderDir, name), 'utf8'));
+        entry.signature = fileSignature(statSync(entry.filePath));
+        writeFileSync(join(olderDir, name), `${JSON.stringify(entry)}\n`);
+        restamped++;
+      }
+      assert.equal(restamped, 2);
+      write('rollout-fork-2.jsonl', fork(3, 'fork-2', 'resp-f2', true));
+
+      process.env.VIBE_USAGE_CODEX_CACHE = '0';
+      const uncached = await parse();
+      delete process.env.VIBE_USAGE_CODEX_CACHE;
+      assert.equal(countedTokens(uncached.buckets), 400);
+      await withMagpieLedger(fixture, { ledger: false }, async (magpie) => {
+        const upgraded = await parse({ magpie });
+        assert.deepEqual(upgraded.buckets, uncached.buckets);
+        assert.deepEqual(upgraded.sessions, uncached.sessions);
+        assert.equal(countedTokens(upgraded.buckets), 400);
+      });
+    });
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
   }
 });
