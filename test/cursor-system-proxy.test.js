@@ -69,7 +69,8 @@ function proxyKeys(depth, { http: web, https: secure, socks, pac = false, discov
   if (pac) lines.push(`${pad}ProxyAutoConfigURLString : http://127.0.0.1:33331/proxy.pac`);
   lines.push(`${pad}SOCKSEnable : ${socks ? 1 : 0}`);
   if (socks) lines.push(`${pad}SOCKSPort : ${socks.split(':').pop()}`, `${pad}SOCKSProxy : ${socks.split(':')[0]}`);
-  if (domain !== undefined) lines.push(`${pad}SupplementalMatchDomain : ${domain}`);
+  // The key of kSCPropNetProxiesSupplementalMatchDomain, as scutil prints it.
+  if (domain !== undefined) lines.push(`${pad}__MATCH_DOMAIN__ : ${domain}`);
   return lines;
 }
 
@@ -197,6 +198,48 @@ test('macOS: a per-domain setting whose reach cannot be worked out stops the req
   assert.equal(stop([{ domain: '', https: '127.0.0.1:1', exceptions: [] }], 'https://api2.cursor.sh/').route, 'proxy');
 });
 
+test('macOS: the domain is read from __MATCH_DOMAIN__, as scutil prints it', () => {
+  // Shaped like `scutil --proxy` with a VPN that proxies one domain.
+  const recorded = ['<dictionary> {', '  ExceptionsList : <array> {', '    0 : *.local', '    1 : 169.254/16', '  }',
+    '  FTPPassive : 1', '  HTTPEnable : 0', '  HTTPSEnable : 0', '  ProxyAutoConfigEnable : 0', '  SOCKSEnable : 1',
+    '  SOCKSPort : 7891', '  SOCKSProxy : 127.0.0.1', '  __SCOPED__ : <dictionary> {', '    en0 : <dictionary> {',
+    '      ExceptionsList : <array> {', '        0 : *.local', '        1 : 169.254/16', '      }', '      FTPPassive : 1',
+    '      HTTPEnable : 0', '      HTTPSEnable : 0', '      ProxyAutoConfigEnable : 0', '      SOCKSEnable : 1',
+    '      SOCKSPort : 7891', '      SOCKSProxy : 127.0.0.1', '    }', '  }', '  __SUPPLEMENTAL__ : <array> {',
+    '    0 : <dictionary> {', '      HTTPEnable : 1', '      HTTPPort : 3128', '      HTTPProxy : 10.8.0.1', '      HTTPSEnable : 1',
+    '      HTTPSPort : 3128', '      HTTPSProxy : 10.8.0.1', '      __MATCH_DOMAIN__ : corp.example', '    }', '  }', '}', ''].join('\n');
+  const settings = mac(recorded);
+  assert.deepEqual(settings.domains.map(({ domain }) => domain), ['corp.example']);
+  assert.equal(settings.scoped, undefined, 'en0 equals the top level');
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', settings), { route: 'proxy', proxy: 'socks5://127.0.0.1:7891' });
+  assert.deepEqual(systemProxyRoute('https://git.corp.example/', settings), { route: 'proxy', proxy: 'http://10.8.0.1:3128' });
+  // Any other key is not a domain: such an entry may cover any host.
+  const otherKey = mac(recorded.replace('__MATCH_DOMAIN__', 'SupplementalMatchDomain'));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', otherKey), { route: 'stop', reason: 'domainUnsure' });
+});
+
+test('macOS: per-interface settings (__SCOPED__) that would proxy what the top level sends direct stop it', () => {
+  // The primary service has no proxy, another interface does: not sure which is used.
+  const split = mac(scutil({ scoped: { en0: {}, en1: { https: '127.0.0.1:7890' } } }));
+  assert.equal(split.kind, 'none');
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', split), { route: 'stop', reason: 'scopedUnsure' });
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => split }).block.reason, 'systemProxyScopedUnsure');
+  // Every interface as the top level: followed.
+  const same = mac(scutil({ https: '127.0.0.1:7890', scoped: { en0: { https: '127.0.0.1:7890' }, en1: { https: '127.0.0.1:7890' } } }));
+  assert.equal(same.scoped, undefined);
+  assert.equal(systemProxyRoute('https://cursor.com/', same).route, 'proxy');
+  // The top level proxies; an interface without one cannot make that a direct request.
+  const vpn = mac(scutil({ https: '127.0.0.1:7890', scoped: { en0: { https: '127.0.0.1:7890' }, utun4: { http: '10.8.0.1:3128' } } }));
+  assert.equal(vpn.scoped.length, 1);
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', vpn), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  // The top level surely bypasses it, an interface would proxy it.
+  const bypassed = mac(scutil({ https: '127.0.0.1:7890', exceptions: ['cursor.com'],
+    scoped: { en0: { https: '127.0.0.1:7890', exceptions: ['cursor.com'] }, en1: { https: '127.0.0.1:7891' } } }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', bypassed), { route: 'stop', reason: 'scopedUnsure' });
+  // An interface with no proxy at all is no reason to stop.
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', mac(scutil({ scoped: { en0: {}, utun4: {} } }))), { route: 'direct' });
+});
+
 test('Windows: one address for every scheme, or one per scheme with SOCKS for the rest', () => {
   assert.deepEqual(win(reg({ server: '127.0.0.1:7890', override: 'localhost;127.*;10.*;172.16.*;192.168.*;<local>' })), {
     kind: 'fixed',
@@ -307,6 +350,11 @@ test('a host surely on the bypass list goes direct; one the readings disagree on
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['*cursor*'])), unsure);
   assert.equal(route('https://cursor.com/', settingsWith(['cursor.com:443'])), unsure);
   assert.equal(route('https://cursor.com/', settingsWith(['https://cursor.com'], 'windows')), unsure);
+  // Whether macOS trims an entry is not documented; Windows splits and trims the list.
+  assert.equal(route('https://cursor.com/', settingsWith([' cursor.com'])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith(['cursor.com '])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith([' other.example '])), 'proxy');
+  assert.equal(route('https://cursor.com/', settingsWith([' cursor.com '], 'windows')), 'direct');
   assert.equal(route('https://cursor.com/', settingsWith(['notcursor.com', '.cursor.com.cn'])), 'proxy');
   // A sure entry wins over an unsure one.
   assert.equal(route('https://cursor.com/', settingsWith(['.cursor.com', 'cursor.com'])), 'direct');
@@ -409,6 +457,13 @@ async function harness(t) {
       return;
     }
     if (path === '/api/auth/me') return reply(res, 200, { email: 'fixture@example.com' });
+    // Billing V2 has nothing; the web events fallback has one event.
+    if (path === '/api/dashboard/v2/query-billing-items') return reply(res, 404, {});
+    if (path === '/api/dashboard/get-filtered-usage-events') {
+      return reply(res, 200, { totalUsageEventsCount: rows.length ? 0 : 1, usageEventsDisplay: rows.length ? [] : [{
+        timestamp: String(ROW_AT), model: 'events-model', kind: 'USAGE_EVENT_KIND_INCLUDED_IN_PRO',
+        tokenUsage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 } }] });
+    }
     return reply(res, 404, {});
   });
   const webPort = await listen(t, web);
@@ -563,6 +618,21 @@ test('sync: a fixed system proxy is followed, Windows one address and per scheme
   }
 });
 
+test('sync: Billing V2 and the web events fallback go through the system proxy too', async t => {
+  const h = await harness(t);
+  // An empty CSV week: the parser asks Billing V2, then the web events.
+  h.rows.length = 0;
+  const result = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', scutil({ https: `127.0.0.1:${h.httpProxyPort}` })) });
+  assert.equal(result.buckets, 1, 'the event read through the proxy');
+  assert.deepEqual(result.warnings.map(classifyWarning), ['fallback_used']);
+  const paths = new Set(h.seen.web.map(({ path }) => path));
+  for (const path of ['/api/dashboard/export-usage-events-csv', '/api/dashboard/v2/query-billing-items',
+    '/api/dashboard/get-filtered-usage-events']) assert.ok(paths.has(path), path);
+  assert.ok(h.seen.web.every(({ cookie }) => cookie));
+  assert.equal(h.seen.proxy.length, h.seen.web.length);
+  assert.ok(h.seen.proxy.every(line => line === `http CONNECT ${WEB_HOST}:443`), h.seen.proxy.join('\n'));
+});
+
 test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass send nothing and say why', async t => {
   const h = await harness(t);
   const proxy = `127.0.0.1:${h.httpProxyPort}`;
@@ -609,6 +679,7 @@ test('sync: proxy variables win over the system proxy; a proxy that is not runni
   assert.equal(down.buckets, 0);
   assert.match(down.warnings[0], /^cursor: /);
   assert.equal(classifyWarning(down.warnings[0]), 'network_failed', 'an ordinary network failure, retried next sync');
+  assert.match(down.warnings[0], /已按系统代理连接 Cursor，但没有连上；请确认代理软件在运行/);
   assert.deepEqual(h.seen.plain, []);
 });
 
@@ -818,6 +889,75 @@ test('a cancelled request ends at once while the proxy has not answered', async 
   }
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(sockets.length === 3 && sockets.every(socket => socket.destroyed), 'the half-open tunnels are closed');
+});
+
+// A port nothing listens on.
+async function deadPort() {
+  const probe = net.createServer();
+  const port = await new Promise(resolve => probe.listen(0, '127.0.0.1', () => resolve(probe.address().port)));
+  await new Promise(resolve => probe.close(resolve));
+  return port;
+}
+
+test('a system proxy that is not running fails https through CONNECT and SOCKS, never direct', async t => {
+  // The target counts every connection it gets, TLS or not.
+  let direct = 0;
+  const target = net.createServer(socket => { direct += 1; socket.destroy(); });
+  const targetPort = await listen(t, target);
+  const port = await deadPort();
+  for (const proxy of [`http://127.0.0.1:${port}`, `socks5://127.0.0.1:${port}`]) {
+    const settings = { kind: 'fixed', proxies: { https: proxy, http: proxy }, bypass: { entries: [], simpleHosts: false, globs: 'mac' } };
+    const route = cursorRoute([`https://127.0.0.1:${targetPort}/`], { env: {}, systemProxy: () => settings });
+    assert.equal(typeof route.fetch, 'function');
+    await assert.rejects(route.fetch(`https://127.0.0.1:${targetPort}/api`, { signal: AbortSignal.timeout(5000) }), proxy);
+  }
+  assert.equal(direct, 0);
+});
+
+test('a redirect to a host the bypass list may or may not cover fails instead of choosing a route', async t => {
+  const landed = [];
+  const site = http.createServer((req, res) => {
+    landed.push(`${req.headers.host} ${req.url}`);
+    if (req.url === '/start') { res.writeHead(302, { location: 'http://hop.unsure.invalid/landed' }); res.end(); return; }
+    res.end('landed');
+  });
+  const sitePort = await listen(t, site);
+  // An HTTP proxy that delivers every request to `site`, whatever host it names.
+  const asked = [];
+  const proxy = http.createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    const upstream = http.request({ host: '127.0.0.1', port: sitePort, method: req.method, path: new URL(req.url).pathname,
+      headers: req.headers, agent: new http.Agent() }, response => { res.writeHead(response.statusCode, response.headers); response.pipe(res); });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  const proxyURL = `http://127.0.0.1:${await listen(t, proxy)}`;
+  // `unsure.invalid` (a bare domain) may or may not cover `hop.unsure.invalid` on macOS.
+  const settings = { kind: 'fixed', proxies: { https: proxyURL, http: proxyURL }, bypass: { entries: ['unsure.invalid'], simpleHosts: false, globs: 'mac' } };
+  const route = cursorRoute(['http://start.invalid/start'], { env: {}, systemProxy: () => settings });
+  await assert.rejects(route.fetch('http://start.invalid/start'), /bypass list may or may not cover/);
+  assert.deepEqual(asked, ['GET http://start.invalid/start'], 'the hop went neither through the proxy nor direct');
+  assert.deepEqual(landed, ['start.invalid /start']);
+});
+
+test('a request cancelled before the proxy even connects lets go of its socket and timers', async t => {
+  // A connection to the proxy that never completes.
+  const pending = [];
+  t.mock.method(net, 'connect', () => { const socket = new net.Socket(); pending.push(socket); return socket; });
+  const timers = () => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
+  const before = timers();
+  for (const proxy of ['http://127.0.0.1:9', 'socks5://127.0.0.1:9']) {
+    const send = proxyFetch({ route: () => proxy });
+    const started = Date.now();
+    await assert.rejects(send('https://cursor-stand-in.invalid/', { signal: AbortSignal.timeout(200) }),
+      error => error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError');
+    assert.ok(Date.now() - started < 2000);
+  }
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(pending.length, 2);
+  assert.ok(pending.every(socket => socket.destroyed), 'the half-made connections are closed');
+  // Two 10 s connect timers would be left without the fix; allow one unrelated timer.
+  assert.ok(timers() < before + 2, `connect timers left: ${timers()} vs ${before}`);
 });
 
 test('an older app\'s quota read asks the system proxy twice, as before', async t => {

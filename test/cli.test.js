@@ -352,6 +352,24 @@ test('status explains a stale Cursor by its encrypted token instead of the accou
     assert.equal(readable.status, 0, readable.stderr);
     assert.match(readable.stdout, /已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认 Cursor 登录的是这个账号/);
     assert.doesNotMatch(readable.stdout, /已加密/);
+
+    // #218: the newest sync that ran Cursor paused it for the proxy (a PAC
+    // system proxy in the terminal): the proxy is the reason, not the account.
+    const entry = (startedAt, cursor) => ({ id: startedAt.slice(-6, -1), startedAt, endedAt: startedAt, surface: 'daemon',
+      cliVersion: '0.15.17', runtime: { name: 'node', version: '22.19.0' }, result: 'success', durationMs: 1,
+      uploaded: { buckets: 0, sessions: 0 }, failure: null, parsed: true, pending: [], tools: { cursor } });
+    const writeHistory = (...entries) => writeFileSync(join(stateDir, 'sync-history.json'),
+      JSON.stringify({ schemaVersion: 1, entries }));
+    writeHistory(entry('2026-12-14T08:00:00.000Z', { buckets: 1, sessions: 0, skipped: true }),
+      entry('2026-12-14T09:00:00.000Z', { buckets: 0, sessions: 0, skipped: true, warnings: { proxy_unsupported: 1 } }));
+    const paused = runWithEnv(['status'], env);
+    assert.equal(paused.status, 0, paused.stderr);
+    assert.match(paused.stdout, /Cursor 最近一次同步因代理设置暂停（原因见同步时的提示），所以没有新事件；可在终端设置 HTTPS_PROXY，或交给桌面 App 同步/);
+    assert.doesNotMatch(paused.stdout, /请确认 Cursor 登录的是这个账号/);
+    // Once a later sync reads Cursor again, the account is the suspect again.
+    writeHistory(entry('2026-12-14T09:00:00.000Z', { buckets: 0, sessions: 0, skipped: true, warnings: { proxy_unsupported: 1 } }),
+      entry('2026-12-14T10:00:00.000Z', { buckets: 1, sessions: 0, skipped: true }));
+    assert.match(runWithEnv(['status'], env).stdout, /请确认 Cursor 登录的是这个账号/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

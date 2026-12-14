@@ -261,7 +261,10 @@ function usageNetworkError(error, signal) {
   const reason = timedOut
     ? `timeout after ${FETCH_TIMEOUT_MS}ms`
     : `network: ${[...codes].join(', ') || 'fetch failed'}`;
-  let hint = '请检查终端网络和代理配置；浏览器能访问 Cursor 不代表 Node.js 使用了相同代理。';
+  // Sent through the system proxy (`cursorRoute()`): the proxy is the suspect.
+  let hint = routedFetch.getStore()
+    ? '已按系统代理连接 Cursor，但没有连上；请确认代理软件在运行、系统代理的地址和端口正确。'
+    : '请检查终端网络和代理配置；浏览器能访问 Cursor 不代表 Node.js 使用了相同代理。';
   if (timedOut) {
     hint = 'Cursor 用量导出超时，请稍后重试；可通过 VIBE_USAGE_CURSOR_FETCH_TIMEOUT_MS 增大导出等待时间。';
   } else if (codes.has('ENOTFOUND') || codes.has('EAI_AGAIN')) {

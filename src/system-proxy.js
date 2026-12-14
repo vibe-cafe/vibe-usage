@@ -84,7 +84,8 @@ function testHook(env) {
  *   { kind: 'pac' } | { kind: 'autoDiscovery' } | { kind: 'unreadable' }.
  * On macOS, `domains` (only when there are any) lists the per-domain settings,
  * `{ domain, config }`, `config` being one of the shapes above; they apply to
- * hosts in their domain instead of the rest (`systemProxyRoute()`).
+ * hosts in their domain instead of the rest. `scoped` (only when one differs
+ * from the top level) lists the per-interface settings; see `systemProxyRoute()`.
  */
 export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
@@ -143,21 +144,22 @@ function address(host, port) {
  * it is not one well-formed dictionary.
  */
 function parseScutil(text) {
-  const lines = String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (lines[0] !== '<dictionary> {') return null;
+  // Only the indentation goes: a value keeps any space of its own.
+  const lines = String(text).split(/\r?\n/).map(line => line.replace(/^\s+/, '')).filter(line => line.trim());
+  if (lines[0]?.trim() !== '<dictionary> {') return null;
   const root = Object.create(null);
   const stack = [root];
   for (const line of lines.slice(1)) {
     if (!stack.length) return null;
-    if (line === '}') {
+    if (line.trim() === '}') {
       stack.pop();
       continue;
     }
-    // `Key : value`; an empty value loses its trailing space to the trim.
-    const entry = line.match(/^(.+?) :(?: (.*))?$/);
+    const entry = line.match(/^(.+?) :(?: (.*))?$/) ?? line.trimEnd().match(/^(.+?) :()$/);
     if (!entry) return null;
     const [, key, value = ''] = entry;
-    const child = value === '<dictionary> {' ? Object.create(null) : value === '<array> {' ? [] : null;
+    const opens = value.trim();
+    const child = opens === '<dictionary> {' ? Object.create(null) : opens === '<array> {' ? [] : null;
     const parent = stack.at(-1);
     if (Array.isArray(parent)) parent.push(child ?? value);
     else parent[key] = child ?? value;
@@ -195,35 +197,47 @@ function macConfig(dict, bypass) {
   };
 }
 
+const isDictionary = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+const ownBypass = dict => ({ entries: stringList(dict.ExceptionsList), simpleHosts: dict.ExcludeSimpleHostnames === '1', globs: 'mac' });
+
 /**
- * `scutil --proxy`. The top-level dictionary applies to every host outside
- * the per-domain entries of `__SUPPLEMENTAL__` (`SupplementalMatchDomain`,
- * e.g. a VPN's); `__SCOPED__` holds per-interface copies the system does not
- * use for an ordinary request. A per-domain entry without its own bypass list
- * is marked `inherited`: whether the top-level list applies to it is not
- * documented, so `systemProxyRoute()` reads it as unsure where it would matter.
+ * `scutil --proxy`. The top-level dictionary is the primary network
+ * service's settings and applies to every host outside the per-domain
+ * entries of `__SUPPLEMENTAL__` (e.g. a VPN's; the domain is under
+ * `__MATCH_DOMAIN__`, the value of `kSCPropNetProxiesSupplementalMatchDomain`).
+ * `__SCOPED__` holds each network interface's own settings; an ordinary
+ * request uses the top level, so those equal to it are dropped and the rest
+ * are kept as `scoped`: where the top level would send a host direct but
+ * one of them would not, the route cannot be worked out. A per-domain entry
+ * without its own bypass list is marked `inherited`: whether the top-level
+ * list applies to it is not documented, so it reads as unsure where it
+ * would matter.
  */
 function fromScutil(text) {
   const root = parseScutil(text);
   if (!root) return UNREADABLE;
-  const bypass = { entries: stringList(root.ExceptionsList), simpleHosts: root.ExcludeSimpleHostnames === '1', globs: 'mac' };
-  const top = macConfig(root, bypass);
+  const bypass = ownBypass(root);
+  let settings = macConfig(root, bypass);
   const supplemental = root.__SUPPLEMENTAL__;
-  if (supplemental === undefined) return top;
-  if (!Array.isArray(supplemental)) return UNREADABLE;
-  const domains = [];
-  for (const entry of supplemental) {
-    if (typeof entry !== 'object' || Array.isArray(entry)) return UNREADABLE;
-    const own = 'ExceptionsList' in entry || 'ExcludeSimpleHostnames' in entry;
-    const config = macConfig(entry, own
-      ? { entries: stringList(entry.ExceptionsList), simpleHosts: entry.ExcludeSimpleHostnames === '1', globs: 'mac' }
-      : { ...bypass, inherited: true });
-    const names = typeof entry.SupplementalMatchDomain === 'string' ? [entry.SupplementalMatchDomain]
-      : stringList(entry.SupplementalMatchDomains);
-    // An entry whose domain cannot be read may cover any host.
-    for (const domain of names.length ? names : [null]) domains.push({ domain, config });
+  if (supplemental !== undefined) {
+    if (!Array.isArray(supplemental) || !supplemental.every(isDictionary)) return UNREADABLE;
+    const domains = supplemental.map(entry => ({
+      // An entry whose domain cannot be read may cover any host.
+      domain: typeof entry.__MATCH_DOMAIN__ === 'string' ? entry.__MATCH_DOMAIN__ : null,
+      config: macConfig(entry, 'ExceptionsList' in entry || 'ExcludeSimpleHostnames' in entry
+        ? ownBypass(entry) : { ...bypass, inherited: true }),
+    }));
+    if (domains.length) settings = { ...settings, domains };
   }
-  return domains.length ? { ...top, domains } : top;
+  const interfaces = root.__SCOPED__;
+  if (interfaces !== undefined) {
+    if (!isDictionary(interfaces) || !Object.values(interfaces).every(isDictionary)) return UNREADABLE;
+    const top = JSON.stringify(macConfig(root, bypass));
+    const scoped = Object.values(interfaces).map(dict => macConfig(dict, ownBypass(dict)))
+      .filter(config => config.kind !== 'none' && JSON.stringify(config) !== top);
+    if (scoped.length) settings = { ...settings, scoped };
+  }
+  return settings;
 }
 
 function registryValues(text) {
@@ -337,11 +351,14 @@ function looselyMatches(pattern, host) {
  * host; how macOS reads anything beyond an exact host and a leading `*.` is
  * not documented (a lone `*` there still sends Cursor's hosts through the
  * proxy, checked against the system's own answer in review), so for macOS
- * that counts as 'maybe'. A scheme or a port in the entry is not interpreted.
+ * that counts as 'maybe', as does a macOS entry with spaces around it. A
+ * scheme or a port in the entry is not interpreted.
  */
 function entryMatch(raw, host, globs) {
   const entry = raw.trim().toLowerCase();
   if (!entry) return 'no';
+  // Whether macOS trims an entry is not documented.
+  if (globs === 'mac' && entry !== raw.toLowerCase()) return entryMatch(entry, host, globs) === 'no' ? 'no' : 'maybe';
   if (entry === '*') return globs === 'windows' ? 'sure' : 'maybe';
   if (entry === '<local>') return host.includes('.') || net.isIP(host) ? 'no' : 'sure';
   if (entry.includes('/') && !entry.includes('://')) return cidrMatch(entry, host);
@@ -398,9 +415,10 @@ function configFor(host, settings) {
   return matches.every(config => JSON.stringify(config) === JSON.stringify(matches[0])) ? matches[0] : null;
 }
 
-/** Whether any proxy or PAC is configured at all, per-domain settings included. */
+/** Whether any proxy or PAC is configured at all, per-domain and per-interface settings included. */
 export function systemProxyInUse(settings) {
-  return settings.kind !== 'none' || (settings.domains ?? []).some(({ config }) => config.kind !== 'none');
+  return settings.kind !== 'none' || (settings.domains ?? []).some(({ config }) => config.kind !== 'none')
+    || Boolean(settings.scoped?.length);
 }
 
 /**
@@ -410,12 +428,30 @@ export function systemProxyInUse(settings) {
  *   { route: 'stop', reason } -- the system's choice cannot be worked out:
  *     'pac', 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass list
  *     may or may not cover it), 'domainUnsure' (a per-domain setting may or
- *     may not apply).
+ *     may not apply), 'scopedUnsure' (the top level sends it direct, a
+ *     network interface's own settings would not).
  */
 export function systemProxyRouteFor(scheme, host, settings) {
   const name = String(host).toLowerCase().replace(/^\[|\]$/g, '');
+  const route = routeIn(scheme, name, settings);
+  if (route.route === 'direct' && route.config === settings
+      && (settings.scoped ?? []).some(config => routeIn(scheme, name, config).route !== 'direct')) {
+    return { route: 'stop', reason: 'scopedUnsure' };
+  }
+  delete route.config;
+  return route;
+}
+
+/** The route in `settings` alone, with the config it came from. */
+function routeIn(scheme, name, settings) {
   const config = configFor(name, settings);
   if (!config) return { route: 'stop', reason: 'domainUnsure' };
+  const route = routeInConfig(scheme, name, config);
+  route.config = config;
+  return route;
+}
+
+function routeInConfig(scheme, name, config) {
   if (config.kind === 'none') return { route: 'direct' };
   if (config.kind !== 'fixed') return { route: 'stop', reason: config.kind };
   const proxy = config.proxies[scheme];

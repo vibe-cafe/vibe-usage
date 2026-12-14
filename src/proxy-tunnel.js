@@ -100,7 +100,8 @@ function reader(socket) {
   };
 }
 
-function openProxySocket(proxy) {
+/** The connection to the proxy; `onSocket` gets it at once, so a caller can close it while it connects. */
+function openProxySocket(proxy, onSocket) {
   return new Promise((resolve, reject) => {
     const socket = proxy.kind === 'https'
       ? tls.connect({ host: proxy.host, port: proxy.port, servername: net.isIP(proxy.host) ? undefined : proxy.host })
@@ -110,6 +111,9 @@ function openProxySocket(proxy) {
     }, CONNECT_TIMEOUT_MS);
     socket.once(proxy.kind === 'https' ? 'secureConnect' : 'connect', () => { clearTimeout(timer); resolve(socket); });
     socket.once('error', error => { clearTimeout(timer); reject(error); });
+    // Closed by the caller before it connected: no error event follows.
+    socket.once('close', () => { clearTimeout(timer); reject(new Error('proxy connection closed')); });
+    onSocket(socket);
   });
 }
 
@@ -169,10 +173,9 @@ function ipv6Bytes(host) {
   return out;
 }
 
-/** A raw socket to `host:port` through `proxy`; `onSocket` sees it first. */
+/** A raw socket to `host:port` through `proxy`; `onSocket` sees it as soon as it exists. */
 export async function connectThroughProxy(proxy, host, port, onSocket = () => {}) {
-  const socket = await openProxySocket(proxy);
-  onSocket(socket);
+  const socket = await openProxySocket(proxy, onSocket);
   try {
     if (proxy.kind === 'socks5') await socks5Connect(socket, proxy, host, port);
     else await httpConnect(socket, proxy, host, port);

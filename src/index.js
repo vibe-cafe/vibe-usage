@@ -18,6 +18,7 @@ import { magpieStartTime } from './magpie-migration.js';
 import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
 import { setupEnvProxy } from './env-proxy.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
+import { readSyncHistory } from './sync-history.js';
 
 function printSmallHeader() {
   console.log();
@@ -114,11 +115,16 @@ async function showStatus() {
           // local token is not used, so neither its encryption nor Cursor's
           // account is the suspect.
           const signedIn = Boolean(readStoredCursorLogin()?.credential || recentAppRecord(cursorInfo));
-          console.log(dimText(signedIn
-            ? '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认在 Vibe Usage 里登录的 Cursor 是这个账号'
-            : localCursorTokenEncrypted()
-              ? `       ${ENCRYPTED_TOKEN_NOTICE}`
-              : '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认 Cursor 登录的是这个账号'));
+          // Nor is it when the newest sync that ran Cursor paused it for a
+          // proxy it cannot follow (a PAC system proxy, #218).
+          const lastCursorSync = readSyncHistory().entries.find(entry => entry.tools?.cursor)?.tools.cursor;
+          console.log(dimText(lastCursorSync?.warnings?.proxy_unsupported
+            ? '       Cursor 最近一次同步因代理设置暂停（原因见同步时的提示），所以没有新事件；可在终端设置 HTTPS_PROXY，或交给桌面 App 同步'
+            : signedIn
+              ? '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认在 Vibe Usage 里登录的 Cursor 是这个账号'
+              : localCursorTokenEncrypted()
+                ? `       ${ENCRYPTED_TOKEN_NOTICE}`
+                : '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认 Cursor 登录的是这个账号'));
         }
       }
       if (tool.id === 'cursor') {
