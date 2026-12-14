@@ -29,7 +29,7 @@ import { dirname, join } from 'node:path';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
 import { proxyFetch } from './proxy-tunnel.js';
-import { systemProxyBypass, systemProxyConfigured, systemProxyRoute, systemProxySettings } from './system-proxy.js';
+import { systemProxyConfigured, systemProxyInUse, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -111,6 +111,9 @@ const SYSTEM_PROXY_BLOCKS = Object.freeze({
   bypassUnsure: systemProxyBlock('systemProxyBypassUnsure',
     "The system proxy's bypass list may or may not cover a Cursor address",
     '系统代理的例外列表可能包含 Cursor 的地址，命令行拿不准该不该直连'),
+  domainUnsure: systemProxyBlock('systemProxyDomainUnsure',
+    'A per-domain system proxy setting may or may not apply to a Cursor address',
+    '系统代理里有按域名生效的设置，命令行拿不准它管不管 Cursor 的地址'),
   bun: systemProxyBlock('systemProxyBun',
     'The system proxy cannot be followed under Bun',
     'Bun 下无法按系统代理连接 Cursor'),
@@ -132,11 +135,12 @@ const SYSTEM_PROXY_BLOCKS = Object.freeze({
  * the app did not hand over. A terminal or the background service follows its
  * proxy variables when it has them; without them it reads the system proxy
  * again on every call and follows a fixed one -- the scheme's proxy, the
- * bypass list as the system reads it -- through `proxy-tunnel.js`. PAC,
- * automatic discovery, unreadable settings, or a bypass list that may or may
- * not cover one of these hosts stop the requests; so does a fixed proxy under
- * Bun, which cannot host the tunnel. No system proxy: direct, the user's
- * network as it is (TUN, a router).
+ * bypass list and per-domain settings as the system reads them -- through
+ * `proxy-tunnel.js`. PAC, automatic discovery, unreadable settings, or a
+ * bypass list or per-domain setting that may or may not cover one of these
+ * hosts stop the requests; so does a fixed proxy under Bun, which cannot host
+ * the tunnel. No system proxy: direct, the user's network as it is (TUN, a
+ * router).
  */
 export function cursorRoute(urls, {
   env = process.env, signIn, blockFor = envProxyBlockFor,
@@ -149,22 +153,22 @@ export function cursorRoute(urls, {
   }
   if (chosenProxies(env).https) return {};
   const settings = systemProxy({ env });
-  if (settings.kind === 'none') return {};
-  if (settings.kind !== 'fixed') return { block: SYSTEM_PROXY_BLOCKS[settings.kind] ?? SYSTEM_PROXY_BLOCKS.unreadable };
-  const routes = urls.map(url => systemProxyRoute(url, settings).route);
-  if (routes.includes('unsure')) return { block: SYSTEM_PROXY_BLOCKS.bypassUnsure };
-  if (versions.bun) return routes.every(route => route === 'direct') ? {} : { block: SYSTEM_PROXY_BLOCKS.bun };
-  // Each hop, redirects included, is routed again; one the bypass list may
-  // or may not cover fails instead of choosing a route.
-  const routed = proxyFetch({
-    proxies: settings.proxies,
-    bypass: host => {
-      const bypass = systemProxyBypass(host, settings.bypass);
-      if (bypass === 'maybe') throw new Error(SYSTEM_PROXY_BLOCKS.bypassUnsure.message);
-      return bypass === 'sure';
-    },
-  });
-  return routed ? { fetch: routed } : { block: SYSTEM_PROXY_BLOCKS.unreadable };
+  if (!systemProxyInUse(settings)) return {};
+  const routes = urls.map(url => systemProxyRoute(url, settings));
+  const stop = routes.find(({ route }) => route === 'stop');
+  if (stop) return { block: SYSTEM_PROXY_BLOCKS[stop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable };
+  if (versions.bun) return routes.every(({ route }) => route === 'direct') ? {} : { block: SYSTEM_PROXY_BLOCKS.bun };
+  // Each hop, redirects included, is routed again; one whose route cannot be
+  // worked out fails instead of choosing one.
+  return {
+    fetch: proxyFetch({
+      route: (scheme, host) => {
+        const hop = systemProxyRouteFor(scheme, host, settings);
+        if (hop.route === 'stop') throw new Error((SYSTEM_PROXY_BLOCKS[hop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable).message);
+        return hop.route === 'proxy' ? hop.proxy : null;
+      },
+    }),
+  };
 }
 
 // --- Tokens -----------------------------------------------------------------

@@ -126,8 +126,10 @@ function cursorMeters({ start, end, plan, overall, pooled, onDemand }) {
  * Every host that could receive credentials, including fallback and renewal.
  */
 export function cursorQuotaNetworkURLs({ environment = process.env } = {}) {
-  const login = resolveCursorLogin(environment);
-  const service = dashboardService(environment);
+  return networkURLs(environment, resolveCursorLogin(environment), dashboardService(environment));
+}
+
+function networkURLs(environment, login, service) {
   const urls = service ? [`${service}/GetCurrentPeriodUsage`, `${service}/GetPlanInfo`] : [];
   urls.push(summaryURL(environment));
   return login?.kind === 'stored' && !login.unusable ? [...urls, cursorRefreshURL(environment)] : urls;
@@ -156,8 +158,11 @@ export async function fetchCursorQuota({
   // background service follows the system proxy, or sends nothing when it
   // cannot (`cursorRoute()`, #218); the apps keep their own rule there.
   let send = fetchImpl;
+  // Asked at most once per read: for an older app it asks the system proxy.
+  let service;
+  const dashboard = () => (service === undefined ? (service = dashboardService(environment)) : service);
   const proxyPause = signIn => {
-    const route = cursorRoute(cursorQuotaNetworkURLs({ environment }), { env: environment, signIn });
+    const route = cursorRoute(networkURLs(environment, login, dashboard()), { env: environment, signIn });
     send = route.fetch ?? fetchImpl;
     return route.block ? result('unsupported', { pauseReason: 'proxyUnsupported', message: route.block.message }) : null;
   };
@@ -201,7 +206,7 @@ export async function fetchCursorQuota({
   return readCursorQuota(token, token);
 
   async function readCursorQuota(sessionToken, scope) {
-    const service = dashboardService(environment);
+    const service = dashboard();
     const userId = cursorUserId(sessionToken);
     const accountScope = quotaCacheScope('cursor', userId ? `user:${userId}` : sessionToken);
     if (service && !preferCursorWebSummary(accountScope, now.getTime(), environment)) {

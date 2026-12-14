@@ -185,9 +185,11 @@ export async function connectThroughProxy(proxy, host, port, onSocket = () => {}
 
 /**
  * `connectThroughProxy`, then TLS to the target when `secure`, all within
- * `timeoutMs`: past it every socket is destroyed and the request fails.
+ * `timeoutMs`: past it every socket is destroyed and the request fails. The
+ * request's `signal` ends it at once (a request has no socket until the
+ * tunnel is up, so it could not end before).
  */
-function openTunnel(proxy, host, port, secure, options, timeoutMs) {
+function openTunnel(proxy, host, port, secure, options, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     let current = null;
     let settled = false;
@@ -195,6 +197,7 @@ function openTunnel(proxy, host, port, secure, options, timeoutMs) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (error) {
         current?.destroy();
         reject(error);
@@ -202,9 +205,12 @@ function openTunnel(proxy, host, port, secure, options, timeoutMs) {
         resolve(socket);
       }
     };
+    const onAbort = () => finish(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
     const timer = setTimeout(() => {
       finish(Object.assign(new Error('proxy tunnel timed out'), { code: 'ETIMEDOUT' }));
     }, timeoutMs);
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
     // Held from the first byte, so a proxy that never answers is closed too.
     connectThroughProxy(proxy, host, port, socket => {
       if (settled) socket.destroy();
@@ -238,11 +244,11 @@ function tlsOptions(options) {
 }
 
 /**
- * Agent whose connections go through the proxy chosen for its scheme;
- * `bypass(host)` true means a direct connection, and an error it throws
- * fails the request (a hop whose route cannot be decided is not sent).
+ * Agent whose connections go through `proxyFor(host, port)`, a parsed proxy,
+ * or directly when it returns null; an error it throws fails the request (a
+ * hop whose route cannot be decided is not sent).
  */
-function tunnelAgent(Base, secure, proxy, bypass, timeoutMs) {
+function tunnelAgent(Base, secure, proxyFor, timeoutMs) {
   const target = options => ({
     host: String(options.host || options.hostname || 'localhost').replace(/^\[|\]$/g, ''),
     port: Number(options.port) || (secure ? 443 : 80),
@@ -250,7 +256,8 @@ function tunnelAgent(Base, secure, proxy, bypass, timeoutMs) {
   return new (class extends Base {
     addRequest(request, options) {
       const { host, port } = target(options);
-      if (!secure && proxy?.kind === 'http' && !bypass(host, port)) {
+      const proxy = secure ? null : proxyFor(host, port);
+      if (proxy?.kind === 'http') {
         // Plain HTTP through an HTTP proxy: the standard absolute-form
         // request to the proxy (many proxies allow CONNECT to 443 only).
         const name = net.isIPv6(host) ? `[${host}]` : host;
@@ -268,15 +275,16 @@ function tunnelAgent(Base, secure, proxy, bypass, timeoutMs) {
     createConnection(options, callback) {
       if (options.vibeUsageForward) return super.createConnection(options, callback);
       const { host, port } = target(options);
-      let direct;
+      let proxy;
       try {
-        direct = !proxy || bypass(host, port);
+        proxy = proxyFor(host, port);
       } catch (error) {
         callback(error);
         return undefined;
       }
-      if (direct) return super.createConnection(options, callback);
-      openTunnel(proxy, host, port, secure, options, timeoutMs).then(socket => callback(null, socket), callback);
+      if (!proxy) return super.createConnection(options, callback);
+      openTunnel(proxy, host, port, secure, options, timeoutMs, options.vibeUsageSignal)
+        .then(socket => callback(null, socket), callback);
       return undefined;
     }
   })({ keepAlive: false });
@@ -335,8 +343,9 @@ function tunnelFetch(agents) {
       const outgoing = Object.fromEntries(headers.entries());
       if (body) outgoing['content-length'] = String(body.bytes.length);
       const response = await new Promise((resolve, reject) => {
-        const request = mod.request(url, { method, headers: outgoing, agent: secure ? agents.https : agents.http, signal },
-          resolve);
+        // `vibeUsageSignal` reaches the agent (Node keeps `signal` from it).
+        const request = mod.request(url, { method, headers: outgoing, agent: secure ? agents.https : agents.http, signal,
+          vibeUsageSignal: signal }, resolve);
         request.on('error', reject);
         request.end(body ? body.bytes : undefined);
       });
@@ -382,25 +391,26 @@ function tunnelFetch(agents) {
   };
 }
 
-/** The two agents for `proxies`, or null when a value is not a proxy this tunnel can speak. */
-function tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs }) {
-  const chosen = { https: proxies.https ? parseProxy(proxies.https) : null, http: proxies.http ? parseProxy(proxies.http) : null };
-  if ((proxies.https && !chosen.https) || (proxies.http && !chosen.http)) return null;
-  return {
-    https: tunnelAgent(httpsModule.Agent, true, chosen.https, bypass, handshakeTimeoutMs),
-    http: tunnelAgent(httpModule.Agent, false, chosen.http, bypass, handshakeTimeoutMs),
-  };
-}
-
 /**
- * A `fetch` whose requests go through `proxies` (`{ https, http }`, a null
- * scheme goes direct) unless `bypass(host, port)` says direct, with nothing
- * global changed. Null when a value is not a proxy this tunnel can speak.
+ * A `fetch` whose every hop goes where `route(scheme, host, port)` says: a
+ * proxy value (`http://…`, `socks5://…`), or null for a direct connection; an
+ * error it throws fails that hop. Nothing global changes. A value this tunnel
+ * cannot speak fails the hop too.
  */
-export function proxyFetch({ proxies, bypass, httpModule = http, httpsModule = https,
-  handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
-  const agents = tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs });
-  return agents ? tunnelFetch(agents) : null;
+export function proxyFetch({ route, httpModule = http, httpsModule = https, handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
+  const parsed = new Map();
+  const proxyFor = scheme => (host, port) => {
+    const value = route(scheme, host, port);
+    if (!value) return null;
+    if (!parsed.has(value)) parsed.set(value, parseProxy(value));
+    const proxy = parsed.get(value);
+    if (!proxy) throw new Error('not a proxy this tunnel can use');
+    return proxy;
+  };
+  return tunnelFetch({
+    https: tunnelAgent(httpsModule.Agent, true, proxyFor('https'), handshakeTimeoutMs),
+    http: tunnelAgent(httpModule.Agent, false, proxyFor('http'), handshakeTimeoutMs),
+  });
 }
 
 /**
@@ -411,8 +421,13 @@ export function proxyFetch({ proxies, bypass, httpModule = http, httpsModule = h
  */
 export function installProxyTunnel({ proxies, bypass, nativeFetch = globalThis.fetch,
   httpModule = http, httpsModule = https, handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
-  const agents = tunnelAgents({ proxies, bypass, httpModule, httpsModule, handshakeTimeoutMs });
-  if (!agents) return false;
+  const chosen = { https: proxies.https ? parseProxy(proxies.https) : null, http: proxies.http ? parseProxy(proxies.http) : null };
+  if ((proxies.https && !chosen.https) || (proxies.http && !chosen.http)) return false;
+  const proxyFor = proxy => (host, port) => (proxy && !bypass(host, port) ? proxy : null);
+  const agents = {
+    https: tunnelAgent(httpsModule.Agent, true, proxyFor(chosen.https), handshakeTimeoutMs),
+    http: tunnelAgent(httpModule.Agent, false, proxyFor(chosen.http), handshakeTimeoutMs),
+  };
   const throughProxy = tunnelFetch(agents);
   const previous = { fetch: globalThis.fetch, https: httpsModule.globalAgent, http: httpModule.globalAgent };
   httpsModule.globalAgent = agents.https;

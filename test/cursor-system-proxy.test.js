@@ -17,10 +17,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { systemProxyBypass, systemProxyConfigured, systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
+import { proxyFetch } from '../src/proxy-tunnel.js';
 import { cursorCredential, cursorRoute, writeStoredCursorLogin } from '../src/cursor-login.js';
 import { PROXY_SKIP_NOTICE_PREFIX, cursorAccountLabel } from '../src/parsers/cursor.js';
 import { classifyWarning } from '../src/warning-codes.js';
+import { fetchQuotaProducts } from '../src/quotas/registry.js';
 
 const FIXTURE = new URL('./fixtures/proxy-tunnel/', import.meta.url);
 // The only name the test certificate is valid for; `.invalid` never resolves.
@@ -32,11 +36,13 @@ const DAY = 24 * 60 * 60 * 1000;
 const tokenFor = (expiresInMs, nonce) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({
   sub: USER, exp: Math.floor((Date.now() + expiresInMs) / 1000), nonce })).toString('base64url')}.sig`;
 const TOKEN = tokenFor(60 * DAY, 'current');
-// One usage row three hours ago, returned only to an export range that holds it.
+// Cursor's usage rows (one three hours ago unless a test adds more), each
+// returned only to an export range that holds it.
 const ROW_AT = Date.now() - 3 * 60 * 60 * 1000;
-const CSV = (start = 0, end = Infinity) => [
+const CSV = (rows, start = 0, end = Infinity) => [
   'Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens',
-  ...(ROW_AT >= start && ROW_AT <= end ? [`${new Date(ROW_AT).toISOString()},fixture-model,10,20,30,40`] : []),
+  ...rows.filter(row => row.at >= start && row.at <= end)
+    .map(row => `${new Date(row.at).toISOString()},${row.model},10,20,30,40`),
 ].join('\n');
 
 function tempDir(t, prefix = 'vbu-system-proxy-') {
@@ -47,22 +53,42 @@ function tempDir(t, prefix = 'vbu-system-proxy-') {
 
 // --- Recorded answers ---------------------------------------------------------
 
-/** `scutil --proxy` as macOS prints it (keys sorted, per-interface copies under __SCOPED__). */
-function scutil({ http: web, https: secure, socks, pac = false, discovery = false, exceptions = [], simple = false } = {}) {
-  const lines = ['<dictionary> {'];
-  if (exceptions.length) lines.push('  ExceptionsList : <array> {', ...exceptions.map((entry, i) => `    ${i} : ${entry}`), '  }');
-  lines.push(`  ExcludeSimpleHostnames : ${simple ? 1 : 0}`, '  FTPPassive : 1');
+/** The keys of one macOS proxy dictionary, indented to `depth`. */
+function proxyKeys(depth, { http: web, https: secure, socks, pac = false, discovery = false, exceptions, simple, domain } = {}) {
+  const pad = '  '.repeat(depth);
+  const lines = [];
+  if (exceptions) lines.push(`${pad}ExceptionsList : <array> {`, ...exceptions.map((entry, i) => `${pad}  ${i} : ${entry}`), `${pad}}`);
+  if (simple !== undefined) lines.push(`${pad}ExcludeSimpleHostnames : ${simple ? 1 : 0}`);
+  lines.push(`${pad}FTPPassive : 1`);
   for (const [name, server] of [['HTTP', web], ['HTTPS', secure]]) {
-    lines.push(`  ${name}Enable : ${server ? 1 : 0}`);
-    if (server) lines.push(`  ${name}Port : ${server.split(':').pop()}`, `  ${name}Proxy : ${server.split(':')[0]}`);
+    lines.push(`${pad}${name}Enable : ${server ? 1 : 0}`);
+    if (server) lines.push(`${pad}${name}Port : ${server.split(':').pop()}`, `${pad}${name}Proxy : ${server.split(':')[0]}`);
   }
-  if (discovery) lines.push('  ProxyAutoDiscoveryEnable : 1');
-  lines.push(`  ProxyAutoConfigEnable : ${pac ? 1 : 0}`);
-  if (pac) lines.push('  ProxyAutoConfigURLString : http://127.0.0.1:33331/proxy.pac');
-  lines.push(`  SOCKSEnable : ${socks ? 1 : 0}`);
-  if (socks) lines.push(`  SOCKSPort : ${socks.split(':').pop()}`, `  SOCKSProxy : ${socks.split(':')[0]}`);
-  lines.push('  __SCOPED__ : <dictionary> {', '    en0 : <dictionary> {', '      ExceptionsList : <array> {',
-    '        0 : scoped-only.example', '      }', '      HTTPSEnable : 0', '    }', '  }', '}');
+  if (discovery) lines.push(`${pad}ProxyAutoDiscoveryEnable : 1`);
+  lines.push(`${pad}ProxyAutoConfigEnable : ${pac ? 1 : 0}`);
+  if (pac) lines.push(`${pad}ProxyAutoConfigURLString : http://127.0.0.1:33331/proxy.pac`);
+  lines.push(`${pad}SOCKSEnable : ${socks ? 1 : 0}`);
+  if (socks) lines.push(`${pad}SOCKSPort : ${socks.split(':').pop()}`, `${pad}SOCKSProxy : ${socks.split(':')[0]}`);
+  if (domain !== undefined) lines.push(`${pad}SupplementalMatchDomain : ${domain}`);
+  return lines;
+}
+
+/**
+ * `scutil --proxy` as macOS prints it (keys sorted): the top-level settings,
+ * per-interface copies under __SCOPED__ (`scoped`: one entry per network
+ * service), and per-domain settings under __SUPPLEMENTAL__ (`supplemental`).
+ */
+function scutil({ exceptions = [], simple = false, scoped = { en0: { exceptions: ['scoped-only.example'] } }, supplemental, ...top } = {}) {
+  const lines = ['<dictionary> {', ...proxyKeys(1, { ...top, exceptions: exceptions.length ? exceptions : undefined, simple })];
+  lines.push('  __SCOPED__ : <dictionary> {');
+  for (const [name, keys] of Object.entries(scoped)) lines.push(`    ${name} : <dictionary> {`, ...proxyKeys(3, keys), '    }');
+  lines.push('  }');
+  if (supplemental) {
+    lines.push('  __SUPPLEMENTAL__ : <array> {');
+    supplemental.forEach((keys, i) => lines.push(`    ${i} : <dictionary> {`, ...proxyKeys(3, keys), '    }'));
+    lines.push('  }');
+  }
+  lines.push('}');
   return `${lines.join('\n')}\n`;
 }
 
@@ -81,10 +107,9 @@ function reg({ enable = true, server, override, pac } = {}) {
 }
 
 const mac = text => systemProxySettings({ platform: 'darwin', env: {}, run: () => text });
-const win = text => systemProxySettings({ platform: 'win32', env: {}, run: (file, [, key]) => {
-  if (key.includes('Policies')) throw new Error('no policy key');
-  return text;
-} });
+// `reg` exits 1 when a key does not exist.
+const NO_KEY = () => { throw Object.assign(new Error('Command failed: reg query'), { status: 1, signal: null }); };
+const win = text => systemProxySettings({ platform: 'win32', env: {}, run: (file, [, key]) => (key.includes('Policies') ? NO_KEY() : text) });
 
 test('macOS: the secure web proxy for https, else SOCKS; a web proxy alone leaves https direct', () => {
   const exceptions = ['192.168.0.0/16', '10.0.0.0/8', '127.0.0.1', 'localhost', '*.local'];
@@ -119,13 +144,66 @@ test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read'
   assert.deepEqual(systemProxySettings({ platform: 'linux', env: {}, run: () => assert.fail('not asked') }), { kind: 'none' });
 });
 
+test('macOS: per-domain settings (__SUPPLEMENTAL__) apply to their domain, the top level to the rest', () => {
+  const vpn = { domain: 'corp.example', http: '10.8.0.1:3128', https: '10.8.0.1:3128' };
+  // Several network services: Wi-Fi and Ethernet differ (per-interface copies,
+  // not used), a VPN adds a proxy for its own domain.
+  const answer = mac(scutil({ https: '127.0.0.1:7890', socks: '127.0.0.1:7891',
+    scoped: { en0: { https: '127.0.0.1:7890' }, en1: { https: '192.168.1.2:8080' } },
+    supplemental: [vpn, { domain: 'cursor.sh', socks: '127.0.0.1:1080', exceptions: [] }] }));
+  assert.equal(answer.kind, 'fixed');
+  assert.deepEqual(answer.domains.map(({ domain, config }) => [domain, config.proxies]), [
+    ['corp.example', { https: 'http://10.8.0.1:3128', http: 'http://10.8.0.1:3128' }],
+    ['cursor.sh', { https: 'socks5://127.0.0.1:1080', http: 'socks5://127.0.0.1:1080' }],
+  ]);
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', answer), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', answer), { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' });
+  assert.deepEqual(systemProxyRoute('https://wiki.corp.example/', answer), { route: 'proxy', proxy: 'http://10.8.0.1:3128' });
+
+  // Nothing at the top level, a proxy only for Cursor's domain: the
+  // system sends cursor.com through it (the case review found going direct).
+  const only = mac(scutil({ supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:7890', exceptions: [] }] }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/api', only), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(systemProxyRoute('https://www.CURSOR.com/api', only), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', only), { route: 'direct' });
+  // A domain that does not match leaves the top-level settings in charge.
+  const other = mac(scutil({ supplemental: [vpn] }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', other), { route: 'direct' });
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', mac(scutil({ https: '127.0.0.1:7890', supplemental: [vpn] }))),
+    { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  // Top-level PAC, a fixed proxy for one domain: that domain is followed.
+  const pacElsewhere = mac(scutil({ pac: true, supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:7890', exceptions: [] }] }));
+  assert.equal(systemProxyRoute('https://cursor.com/', pacElsewhere).route, 'proxy');
+  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', pacElsewhere), { route: 'stop', reason: 'pac' });
+});
+
+test('macOS: a per-domain setting whose reach cannot be worked out stops the request', () => {
+  const stop = (entries, url = 'https://cursor.com/') => systemProxyRoute(url, mac(scutil({ supplemental: entries })));
+  // Two entries for one host with different proxies.
+  assert.deepEqual(stop([{ domain: 'cursor.com', https: '127.0.0.1:1', exceptions: [] }, { domain: 'com', https: '127.0.0.1:2', exceptions: [] }]),
+    { route: 'stop', reason: 'domainUnsure' });
+  // A suffix without the dot, a wildcard, or no domain at all.
+  assert.deepEqual(stop([{ domain: 'sor.com', https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
+  assert.deepEqual(stop([{ domain: '*cursor.com', https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
+  assert.deepEqual(stop([{ https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
+  // A PAC for Cursor's domain.
+  assert.deepEqual(stop([{ domain: 'cursor.com', pac: true }]), { route: 'stop', reason: 'pac' });
+  // No list of its own: whether the top-level list applies is not documented.
+  const inherited = mac(scutil({ exceptions: ['cursor.com'], supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:1' }] }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', inherited), { route: 'stop', reason: 'bypassUnsure' });
+  const ownList = mac(scutil({ exceptions: ['cursor.com'], supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:1', exceptions: [] }] }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', ownList), { route: 'proxy', proxy: 'http://127.0.0.1:1' });
+  // An empty domain covers every host.
+  assert.equal(stop([{ domain: '', https: '127.0.0.1:1', exceptions: [] }], 'https://api2.cursor.sh/').route, 'proxy');
+});
+
 test('Windows: one address for every scheme, or one per scheme with SOCKS for the rest', () => {
   assert.deepEqual(win(reg({ server: '127.0.0.1:7890', override: 'localhost;127.*;10.*;172.16.*;192.168.*;<local>' })), {
     kind: 'fixed',
     proxies: { https: 'http://127.0.0.1:7890', http: 'http://127.0.0.1:7890' },
     bypass: { entries: ['localhost', '127.*', '10.*', '172.16.*', '192.168.*'], simpleHosts: true, globs: 'windows' },
   });
-  assert.deepEqual(win(reg({ server: 'http=127.0.0.1:8080;https=127.0.0.1:8443;ftp=127.0.0.1:2121' })).proxies,
+  assert.deepEqual(win(reg({ server: 'http=127.0.0.1:8080;https=127.0.0.1:8443;ftp=127.0.0.1:2121;gopher=127.0.0.1:70' })).proxies,
     { https: 'http://127.0.0.1:8443', http: 'http://127.0.0.1:8080' });
   assert.deepEqual(win(reg({ server: 'http=127.0.0.1:8080;socks=127.0.0.1:1080' })).proxies,
     { https: 'socks5://127.0.0.1:1080', http: 'http://127.0.0.1:8080' });
@@ -144,17 +222,30 @@ test('Windows: PAC, off, unreadable values, the machine-wide policy, a failed qu
   assert.deepEqual(win(reg({ enable: false, server: '127.0.0.1:7890' })), { kind: 'none' });
   assert.deepEqual(win(reg({ enable: null })), { kind: 'none' });
   for (const server of [undefined, '', 'https=https://127.0.0.1:1', 'http=a:1=2', '127.0.0.1:7890 10.0.0.1:1',
-    '127.0.0.1:99999', 'socks5://127.0.0.1:1080']) {
+    '127.0.0.1:99999', 'socks5://127.0.0.1:1080',
+    // A scheme name the Windows dialog never writes is not "no proxy for https".
+    'http=127.0.0.1:8080;wss=127.0.0.1:8443', 'secure=127.0.0.1:8443']) {
     assert.equal(win(reg({ server })).kind, 'unreadable', String(server));
   }
   assert.equal(win('').kind, 'unreadable');
   // ProxySettingsPerUser = 0: the machine's settings, not the user's.
-  const machineWide = systemProxySettings({ platform: 'win32', env: {}, run: (file, [, key]) => {
-    if (key.includes('Policies')) return '    ProxySettingsPerUser    REG_DWORD    0x0';
+  const settingsWith = policy => systemProxySettings({ platform: 'win32', env: {}, run: (file, [, key]) => {
+    if (key.includes('Policies')) return policy();
     return key.startsWith('HKLM') ? reg({ server: '10.1.1.1:8080' }) : reg({ enable: false });
   } });
-  assert.equal(machineWide.proxies.https, 'http://10.1.1.1:8080');
+  assert.equal(settingsWith(() => '    ProxySettingsPerUser    REG_DWORD    0x0').proxies.https, 'http://10.1.1.1:8080');
+  assert.deepEqual(settingsWith(() => '    ProxySettingsPerUser    REG_DWORD    0x1'), { kind: 'none' });
+  assert.deepEqual(settingsWith(NO_KEY), { kind: 'none' }, 'no policy key: per user');
+  // The policy query itself failed: it cannot tell which settings apply.
+  for (const failure of [{ code: 'ETIMEDOUT', signal: 'SIGTERM', status: null }, { code: 'ENOENT' }, { status: 5, signal: null }]) {
+    assert.equal(settingsWith(() => { throw Object.assign(new Error('reg'), failure); }).kind, 'unreadable', JSON.stringify(failure));
+  }
   assert.equal(systemProxySettings({ platform: 'win32', env: {}, run: () => { throw new Error('reg failed'); } }).kind, 'unreadable');
+  // The apps' check keeps its 2026-11-25 reading (a failed policy query = per user).
+  assert.equal(systemProxyConfigured({ platform: 'win32', env: {}, run: (file, [, key]) => {
+    if (key.includes('Policies')) throw Object.assign(new Error('reg'), { code: 'ETIMEDOUT' });
+    return reg({ enable: false });
+  } }), false);
 });
 
 test('the test hook hands over a recorded answer; 0 / 1 keep their meaning', t => {
@@ -177,7 +268,10 @@ test('the test hook hands over a recorded answer; 0 / 1 keep their meaning', t =
 
 const settingsWith = (entries, globs = 'mac', simpleHosts = false,
   proxies = { https: 'http://127.0.0.1:7890', http: 'http://127.0.0.1:7890' }) => ({ kind: 'fixed', proxies, bypass: { entries, simpleHosts, globs } });
-const route = (url, settings) => systemProxyRoute(url, settings).route;
+const route = (url, settings) => {
+  const answer = systemProxyRoute(url, settings);
+  return answer.route === 'stop' ? `stop:${answer.reason}` : answer.route;
+};
 const CURSOR_URLS = ['https://cursor.com/api/dashboard/export-usage-events-csv', 'https://api2.cursor.sh/auth/poll'];
 
 test('the bypass lists proxy tools write leave Cursor on the proxy', () => {
@@ -199,16 +293,20 @@ test('a host surely on the bypass list goes direct; one the readings disagree on
   assert.equal(route('https://cursor.com/', settingsWith(['cursor.com'])), 'direct');
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['cursor.com'])), 'proxy');
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['*.cursor.sh'])), 'direct');
-  assert.equal(route('https://cursor.com/', settingsWith(['*'])), 'direct');
+  assert.equal(route('https://cursor.com/', settingsWith(['*'], 'windows')), 'direct');
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['*cursor*'], 'windows')), 'direct');
-  // A bare domain, a leading dot, `*.` over the domain itself, a mid-pattern
-  // wildcard on macOS, a port or a scheme: some reading sends it direct.
-  assert.equal(route('https://api2.cursor.sh/', settingsWith(['cursor.sh'])), 'unsure');
-  assert.equal(route('https://cursor.com/', settingsWith(['.cursor.com'])), 'unsure');
-  assert.equal(route('https://cursor.com/', settingsWith(['*.cursor.com'])), 'unsure');
-  assert.equal(route('https://api2.cursor.sh/', settingsWith(['*cursor*'])), 'unsure');
-  assert.equal(route('https://cursor.com/', settingsWith(['cursor.com:443'])), 'unsure');
-  assert.equal(route('https://cursor.com/', settingsWith(['https://cursor.com'], 'windows')), 'unsure');
+  // A bare domain, a leading dot, `*.` over the domain itself, a wildcard on
+  // macOS other than a leading `*.` (a lone `*` included: macOS still proxies
+  // Cursor's hosts with it), a port or a scheme: the readings disagree.
+  const unsure = 'stop:bypassUnsure';
+  assert.equal(route('https://cursor.com/', settingsWith(['*'])), unsure);
+  assert.equal(route('https://api2.cursor.sh/', settingsWith(['*', 'localhost'])), unsure);
+  assert.equal(route('https://api2.cursor.sh/', settingsWith(['cursor.sh'])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith(['.cursor.com'])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith(['*.cursor.com'])), unsure);
+  assert.equal(route('https://api2.cursor.sh/', settingsWith(['*cursor*'])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith(['cursor.com:443'])), unsure);
+  assert.equal(route('https://cursor.com/', settingsWith(['https://cursor.com'], 'windows')), unsure);
   assert.equal(route('https://cursor.com/', settingsWith(['notcursor.com', '.cursor.com.cn'])), 'proxy');
   // A sure entry wins over an unsure one.
   assert.equal(route('https://cursor.com/', settingsWith(['.cursor.com', 'cursor.com'])), 'direct');
@@ -239,7 +337,17 @@ test('cursorRoute: proxy variables first, then the system proxy; the apps keep t
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...at(settingsWith(['cursor.sh'])) }).block.reason, 'systemProxyBypassUnsure');
   // Bun cannot host the tunnel: a proxied route stops, an all-direct one does not.
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, versions: { bun: '1.3.14' }, ...at(fixed) }).block.reason, 'systemProxyBun');
-  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, versions: { bun: '1.3.14' }, ...at(settingsWith(['*'])) }), {});
+  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, versions: { bun: '1.3.14' }, ...at(settingsWith(['*'], 'windows')) }), {});
+  // macOS: a lone `*` stops it rather than sending Cursor direct.
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...at(settingsWith(['*'])) }).block.reason, 'systemProxyBypassUnsure');
+  // A per-domain setting that may or may not cover Cursor.
+  const domainUnsure = { kind: 'none', domains: [{ domain: 'sor.com', config: fixed }] };
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...at(domainUnsure) }).block.reason, 'systemProxyDomainUnsure');
+  // Proxies only for another domain: nothing to follow for Cursor.
+  assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {}, ...at({ kind: 'none', domains: [{ domain: 'corp.example', config: fixed }] }) }).fetch,
+    'function');
+  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, ...at({ kind: 'none', domains: [{ domain: 'corp.example', config: { kind: 'none' } }] }) }),
+    {});
   // An environment proxy this process cannot follow still stops it first.
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, blockFor: () => ({ reason: 'socks' }), ...at(fixed) }).block.reason, 'socks');
   // Desktop apps hand the system proxy over as variables: unchanged since 2026-11-25.
@@ -289,6 +397,7 @@ function pipeBoth(socket, upstream, greeting) {
 async function harness(t) {
   const home = tempDir(t, 'vbu-system-proxy-home-');
   const seen = { web: [], api: [], plain: [], proxy: [] };
+  const rows = [{ at: ROW_AT, model: 'fixture-model' }];
   const web = https.createServer({ key: readFileSync(new URL('key.pem', FIXTURE)), cert: readFileSync(new URL('cert.pem', FIXTURE)) }, (req, res) => {
     const url = new URL(req.url, 'https://stand-in');
     const path = url.pathname;
@@ -296,7 +405,7 @@ async function harness(t) {
     req.resume();
     if (path === '/api/dashboard/export-usage-events-csv') {
       res.writeHead(200, { 'content-type': 'text/csv' });
-      res.end(CSV(Number(url.searchParams.get('startDate')), Number(url.searchParams.get('endDate'))));
+      res.end(CSV(rows, Number(url.searchParams.get('startDate')), Number(url.searchParams.get('endDate'))));
       return;
     }
     if (path === '/api/auth/me') return reply(res, 200, { email: 'fixture@example.com' });
@@ -318,7 +427,7 @@ async function harness(t) {
     seen.plain.push({ path: new URL(req.url, 'http://stand-in').pathname, cookie: Boolean(req.headers.cookie) });
     req.resume();
     res.writeHead(200, { 'content-type': 'text/csv' });
-    res.end(CSV());
+    res.end(CSV(rows));
   });
   const plainPort = await listen(t, plain);
   // Where a proxy delivers a request for `host:port`: the made-up cursor.com
@@ -388,7 +497,7 @@ async function harness(t) {
     return JSON.parse(stdout.trim().split('\n').pop());
   };
   const clear = () => { for (const list of Object.values(seen)) list.length = 0; };
-  return { home, seen, apiPort, plainPort, httpProxyPort, socksPort, system, run, parse, clear };
+  return { home, seen, rows, apiPort, plainPort, httpProxyPort, socksPort, system, run, parse, clear };
 }
 
 async function writeTokenDb(dbPath) {
@@ -561,9 +670,9 @@ test('`login cursor` in a terminal: through the system proxy, or refused before 
   assert.equal(JSON.parse(readFileSync(join(h.home, 'cursor-login.json'), 'utf8')).accessToken, TOKEN);
 });
 
-test('background-style sync: follows a fixed system proxy, pauses on PAC keeping state, resumes', async t => {
+test('background-style sync: follows the system proxy, pauses on PAC while other tools sync, resumes after 7+ days', async t => {
   const h = await harness(t);
-  const backend = { ingested: [] };
+  const backend = { requests: 0, buckets: [] };
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -571,10 +680,11 @@ test('background-style sync: follows a fixed system proxy, pauses on PAC keeping
       const path = new URL(req.url, 'http://stand-in').pathname;
       if (path === '/api/usage/settings') return reply(res, 200, { uploadProject: true });
       if (path === '/api/usage/ingest') {
+        backend.requests += 1;
         const raw = Buffer.concat(chunks);
         const payload = JSON.parse((req.headers['content-encoding'] === 'gzip' ? gunzipSync(raw) : raw).toString('utf8'));
-        backend.ingested.push(...payload.buckets.map(bucket => bucket.source));
-        return reply(res, 200, { ingested: payload.buckets.length, sessions: 0 });
+        backend.buckets.push(...payload.buckets.map(({ source, model }) => ({ source, model })));
+        return reply(res, 200, { ingested: payload.buckets.length, sessions: payload.sessions?.length ?? 0 });
       }
       return reply(res, 404, {});
     });
@@ -583,49 +693,153 @@ test('background-style sync: follows a fixed system proxy, pauses on PAC keeping
   const configDir = join(h.home, 'config');
   mkdirSync(configDir, { recursive: true });
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy', apiUrl: `http://127.0.0.1:${backendPort}`, hostname: 'proxy-host' }));
+  // Another tool, read from local transcripts: Claude Code.
+  const claudeRoot = join(h.home, 'claude');
+  const claude = (session, at) => {
+    const dir = join(claudeRoot, 'projects', '-tmp-proxy-project');
+    mkdirSync(dir, { recursive: true });
+    const record = (type, offset, extra = {}) => JSON.stringify({ type, timestamp: new Date(at + offset).toISOString(),
+      cwd: '/tmp/proxy-project', sessionId: session, uuid: `${session}-${type}`, ...extra });
+    writeFileSync(join(dir, `${session}.jsonl`), `${[record('user', 0), record('assistant', 1000, { requestId: `req-${session}`,
+      message: { id: `msg-${session}`, model: 'claude-fixture', usage: { input_tokens: 10, output_tokens: 5 } } })].join('\n')}\n`);
+  };
   // What the background service runs: no proxy variables, no app surface.
   const sync = hook => h.run(['--input-type=module', '-e', `
     import { parsers } from './src/parsers/index.js';
-    for (const source of Object.keys(parsers)) if (source !== 'cursor') delete parsers[source];
+    for (const source of Object.keys(parsers)) if (!['cursor', 'claude-code'].includes(source)) delete parsers[source];
     const { setupEnvProxy } = await import('./src/env-proxy.js');
     setupEnvProxy();
     const { runSync } = await import('./src/sync.js');
     await runSync({ throws: true, quiet: true, surface: 'daemon' });
-  `], { VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_SYSTEM_PROXY: hook });
+  `], { VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_SYSTEM_PROXY: hook, VIBE_USAGE_CLAUDE_DIRS: claudeRoot });
   const statePath = join(h.home, 'state.json');
-  const cursorState = () => {
-    const state = JSON.parse(readFileSync(statePath, 'utf8'));
-    return { keys: Object.keys(state.buckets).filter(key => key.startsWith('cursor|')), meta: state.parserMeta.cursor };
-  };
+  const state = () => JSON.parse(readFileSync(statePath, 'utf8'));
+  // Every Cursor key with its full content hash.
+  const cursorHashes = () => Object.fromEntries(Object.entries(state().buckets).filter(([key]) => key.startsWith('cursor|')));
+  const sentSince = from => backend.buckets.slice(from);
   const fixed = h.system('scutil', scutil({ https: `127.0.0.1:${h.httpProxyPort}` }));
+  const now = Date.now();
+  claude('one', now - 2 * 60 * 60 * 1000);
 
   const first = await sync(fixed);
   assert.equal(first.code, 0, first.stderr);
-  assert.ok(backend.ingested.includes('cursor'));
+  assert.deepEqual([...new Set(backend.buckets.map(({ source }) => source))].sort(), ['claude-code', 'cursor']);
   assert.ok(csvRequests(h.seen).length > 0);
   assert.equal(h.seen.proxy.length, h.seen.web.length);
-  // Only Cursor follows the system proxy: the uploads to our server do not.
+  // Only Cursor follows the system proxy: uploads to our server and other tools do not.
   assert.ok(h.seen.proxy.every(line => line === `http CONNECT ${WEB_HOST}:443`), h.seen.proxy.join('\n'));
-  const before = cursorState();
-  assert.ok(before.keys.length > 0 && before.meta.syncedAt);
+  const hashes = cursorHashes();
+  const progress = state().parserMeta.cursor;
+  assert.ok(Object.keys(hashes).length > 0 && progress.syncedAt);
 
+  // PAC: Cursor pauses; Claude Code's new usage still goes up.
   h.clear();
+  claude('two', now - 60 * 60 * 1000);
+  h.rows.push({ at: now - 8 * DAY, model: 'gap-model' }); // Cursor usage nobody can read while paused
+  let sent = backend.buckets.length;
   const paused = await sync(h.system('scutil', scutil({ pac: true })));
   assert.equal(paused.code, 0, paused.stderr);
   assert.match(paused.stderr, /Cursor 本次未同步：系统代理用的是 PAC 脚本/);
   assert.deepEqual(h.seen.web, []);
   assert.deepEqual(h.seen.proxy, []);
-  assert.deepEqual(cursorState(), before, 'state keys and progress kept');
+  assert.ok(sentSince(sent).length > 0 && sentSince(sent).every(({ source }) => source === 'claude-code'), JSON.stringify(sentSince(sent)));
+  assert.deepEqual(cursorHashes(), hashes, 'Cursor keys and hashes kept');
+  assert.deepEqual(state().parserMeta.cursor, progress, 'Cursor progress kept');
   const latest = JSON.parse(readFileSync(join(h.home, 'sync-history.json'), 'utf8')).entries.at(-1);
   assert.equal(latest.surface, 'daemon');
   assert.equal(latest.result, 'success');
   assert.deepEqual(latest.tools.cursor.warnings, { proxy_unsupported: 1 });
+  assert.equal(latest.tools['claude-code'].warnings, undefined);
 
+  // The pause lasted over 7 days: the last Cursor sync is 9 days back.
+  const saved = state();
+  saved.parserMeta.cursor.syncedAt = new Date(now - 9 * DAY).toISOString();
+  writeFileSync(statePath, JSON.stringify(saved));
   h.clear();
+  sent = backend.buckets.length;
   const resumed = await sync(fixed);
   assert.equal(resumed.code, 0, resumed.stderr);
-  assert.ok(csvRequests(h.seen).length > 0);
   assert.equal(h.seen.proxy.length, h.seen.web.length);
+  assert.deepEqual(sentSince(sent), [{ source: 'cursor', model: 'gap-model' }], 'the paused week is filled, nothing else re-sent');
+  const after = cursorHashes();
+  for (const [key, hash] of Object.entries(hashes)) assert.equal(after[key], hash, key);
+  assert.equal(Object.keys(after).length, Object.keys(hashes).length + 1);
+
+  // Nothing new: nothing goes up.
+  const requests = backend.requests;
+  sent = backend.buckets.length;
+  const quiet = await sync(fixed);
+  assert.equal(quiet.code, 0, quiet.stderr);
+  assert.equal(backend.buckets.length, sent);
+  assert.equal(backend.requests, requests);
+});
+
+test('sync: a macOS proxy set only for Cursor\'s domain is followed; one for another domain is not', async t => {
+  const h = await harness(t);
+  const proxy = `127.0.0.1:${h.httpProxyPort}`;
+  const cursorDomain = WEB_HOST.split('.').slice(1).join('.');
+  // Nothing at the top level; the per-domain entry covers cursor.com's stand-in.
+  const followed = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('scutil',
+    scutil({ supplemental: [{ domain: 'corp.example', https: '10.8.0.1:3128', exceptions: [] }, { domain: cursorDomain, https: proxy, exceptions: [] }] })) });
+  assert.deepEqual(followed, READ_ONE);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line === `http CONNECT ${WEB_HOST}:443`), h.seen.proxy.join('\n'));
+  assert.equal(h.seen.proxy.length, h.seen.web.length);
+
+  // Another domain only: direct, as the system sends it (the loopback stand-in counts it).
+  h.clear();
+  const web = `http://127.0.0.1:${h.plainPort}`;
+  const direct = await h.parse({ CURSOR_WEB_BASE_URL: web,
+    VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', scutil({ supplemental: [{ domain: 'corp.example', http: proxy, https: proxy, exceptions: [] }] })) });
+  assert.deepEqual(direct, READ_ONE);
+  assert.ok(h.seen.plain.length > 0);
+  assert.deepEqual(h.seen.proxy, []);
+
+  // A domain that may or may not cover it (a suffix without the dot): nothing sent.
+  h.clear();
+  const unsure = await h.parse({ CURSOR_WEB_BASE_URL: web,
+    VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', scutil({ supplemental: [{ domain: '7.0.0.1', http: proxy, https: proxy, exceptions: [] }] })) });
+  assert.equal(unsure.skipped, true);
+  assert.match(unsure.warnings[0], /按域名生效的设置/);
+  assert.equal(classifyWarning(unsure.warnings[0]), 'proxy_unsupported');
+  assert.deepEqual(h.seen, { web: [], api: [], plain: [], proxy: [] });
+});
+
+test('a cancelled request ends at once while the proxy has not answered', async t => {
+  const sockets = [];
+  const silent = net.createServer(socket => { sockets.push(socket); socket.on('error', () => {}); socket.on('data', () => {}); });
+  const port = await listen(t, silent);
+  for (const [proxy, url] of [[`http://127.0.0.1:${port}`, 'https://cursor-stand-in.invalid/'],
+    [`socks5://127.0.0.1:${port}`, 'https://cursor-stand-in.invalid/'], [`socks5://127.0.0.1:${port}`, 'http://cursor-stand-in.invalid/']]) {
+    const send = proxyFetch({ route: () => proxy });
+    const started = Date.now();
+    await assert.rejects(send(url, { signal: AbortSignal.timeout(300) }),
+      error => error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError', `${proxy} ${url}`);
+    assert.ok(Date.now() - started < 3000, `${proxy} ${url}: ${Date.now() - started} ms`);
+  }
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(sockets.length === 3 && sockets.every(socket => socket.destroyed), 'the half-open tunnels are closed');
+});
+
+test('an older app\'s quota read asks the system proxy twice, as before', async t => {
+  const dir = tempDir(t);
+  const dbPath = join(dir, 'state.vscdb');
+  await writeTokenDb(dbPath);
+  const answer = join(dir, 'scutil.txt');
+  writeFileSync(answer, scutil({ https: '127.0.0.1:7890' }));
+  let reads = 0;
+  const original = fs.readFileSync;
+  fs.readFileSync = function counting(path, ...rest) {
+    if (path === answer) reads += 1;
+    return original.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.readFileSync = original; syncBuiltinESMExports(); });
+  const environment = { CURSOR_STATE_DB_PATH: dbPath, VIBE_USAGE_CONFIG_DIR: dir, VIBE_USAGE_QUOTA_CACHE_DIR: dir,
+    VIBE_USAGE_SURFACE: 'mac-app', VIBE_USAGE_SURFACE_VERSION: '0.8.0', VIBE_USAGE_SYSTEM_PROXY: `scutil:${answer}` };
+  const { products: [product] } = await fetchQuotaProducts(['cursor'], { environment,
+    fetchImpl: async () => Response.json({ membershipType: 'pro', individualUsage: { plan: { totalPercentUsed: 6 } } }) });
+  assert.equal(product.status, 'ok');
+  assert.equal(reads, 2);
 });
 
 test('a stored sign-in in a terminal follows the system proxy for its renewal and reads', async t => {

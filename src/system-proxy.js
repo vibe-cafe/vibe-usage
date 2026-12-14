@@ -7,9 +7,11 @@
 // - `systemProxySettings()` (2026-12-14, #218, plan B): the settings the way
 //   the system applies them to a request, read again on every call -- none, a
 //   fixed proxy per scheme plus its bypass list, PAC, automatic discovery, or
-//   unreadable. `cursorRoute()` (cursor-login.js) sends Cursor's requests
-//   through a fixed one with `proxy-tunnel.js` and pauses them for the rest:
-//   only the system can evaluate a PAC script.
+//   unreadable, and on macOS the per-domain settings that take precedence for
+//   their domains (`__SUPPLEMENTAL__`, e.g. a VPN's). `systemProxyRoute()`
+//   gives the route of one request. `cursorRoute()` (cursor-login.js) sends
+//   Cursor's requests through a fixed proxy with `proxy-tunnel.js` and pauses
+//   them for the rest: only the system can evaluate a PAC script.
 // - `systemProxyConfigured()` (2026-11-25): is anything configured at all.
 //   Kept as it was for the desktop apps' paths, which are unchanged.
 //
@@ -38,17 +40,23 @@ function scutilProxy(run) {
   return run('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
 }
 
-/** The Internet Settings values that apply: HKLM under a machine-wide policy, else HKCU. */
-function windowsInternetSettings(run) {
+/**
+ * The Internet Settings values that apply: HKLM under a machine-wide policy
+ * (ProxySettingsPerUser = 0), else HKCU. `reg` exits 1 when the policy key
+ * does not exist, which means per user. With `strict`, a policy query that did
+ * not run or did not finish throws instead (it could not tell where the
+ * settings are); the apps' 2026-11-25 check keeps reading it as per user.
+ */
+function windowsInternetSettings(run, { strict = false } = {}) {
   const query = key => run('reg', ['query', key], {
     encoding: 'utf8', timeout: 2000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
   });
-  // A machine-wide policy (ProxySettingsPerUser = 0) moves the settings to
-  // HKLM; a missing policy key (reg exits non-zero) means per user.
   let machineWide = false;
   try {
     machineWide = /\bProxySettingsPerUser\s+REG_DWORD\s+0x0+\b/i.test(query(WINDOWS_POLICY_KEY));
-  } catch { /* no policy */ }
+  } catch (error) {
+    if (strict && !(error?.status === 1 && !error.signal)) throw error;
+  }
   return query(`${machineWide ? 'HKLM' : 'HKCU'}\\${WINDOWS_SETTINGS_KEY}`);
 }
 
@@ -74,13 +82,16 @@ function testHook(env) {
  *     for an HTTP CONNECT proxy, `socks5://host:port`), null where the system
  *     sends that scheme direct;
  *   { kind: 'pac' } | { kind: 'autoDiscovery' } | { kind: 'unreadable' }.
+ * On macOS, `domains` (only when there are any) lists the per-domain settings,
+ * `{ domain, config }`, `config` being one of the shapes above; they apply to
+ * hosts in their domain instead of the rest (`systemProxyRoute()`).
  */
 export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
   if (forced) return forced.settings;
   try {
     if (platform === 'darwin') return fromScutil(scutilProxy(run));
-    if (platform === 'win32') return fromRegistry(windowsInternetSettings(run));
+    if (platform === 'win32') return fromRegistry(windowsInternetSettings(run, { strict: true }));
   } catch {
     return platform === 'darwin' || platform === 'win32' ? UNREADABLE : NONE;
   }
@@ -127,60 +138,92 @@ function address(host, port) {
   return `${literal}:${number}`;
 }
 
-function fixed(proxies, entries, simpleHosts, globs) {
-  return { kind: 'fixed', proxies, bypass: { entries, simpleHosts, globs } };
-}
-
 /**
- * `scutil --proxy`: the top-level dictionary is what the system applies
- * (`__SCOPED__` holds per-interface copies). For an https URL macOS uses the
- * secure web proxy (HTTPS), else SOCKS, else none -- a web proxy (HTTP) alone
- * leaves https direct (measured, see the plan's appendix); for http the web
- * proxy, else SOCKS.
+ * `scutil --proxy` as nested objects (dictionaries) and arrays, or null when
+ * it is not one well-formed dictionary.
  */
-function fromScutil(text) {
+function parseScutil(text) {
   const lines = String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (lines[0] !== '<dictionary> {') return UNREADABLE;
-  const top = new Map();
-  const exceptions = [];
-  let depth = 1;
-  let container = null;
+  if (lines[0] !== '<dictionary> {') return null;
+  const root = Object.create(null);
+  const stack = [root];
   for (const line of lines.slice(1)) {
+    if (!stack.length) return null;
     if (line === '}') {
-      depth -= 1;
-      if (depth < 2) container = null;
-      if (depth < 0) return UNREADABLE;
+      stack.pop();
       continue;
     }
     // `Key : value`; an empty value loses its trailing space to the trim.
     const entry = line.match(/^(.+?) :(?: (.*))?$/);
-    if (!entry || depth === 0) return UNREADABLE;
+    if (!entry) return null;
     const [, key, value = ''] = entry;
-    const opens = /^<(?:dictionary|array)> \{$/.test(value);
-    if (depth === 1) {
-      if (opens) container = key;
-      else top.set(key, value);
-    } else if (depth === 2 && container === 'ExceptionsList' && !opens) {
-      exceptions.push(value);
-    }
-    if (opens) depth += 1;
+    const child = value === '<dictionary> {' ? Object.create(null) : value === '<array> {' ? [] : null;
+    const parent = stack.at(-1);
+    if (Array.isArray(parent)) parent.push(child ?? value);
+    else parent[key] = child ?? value;
+    if (child) stack.push(child);
   }
-  if (depth !== 0) return UNREADABLE;
-  const on = name => top.get(`${name}Enable`) === '1';
+  return stack.length ? null : root;
+}
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
+}
+
+/**
+ * One macOS proxy dictionary. For an https URL macOS uses the secure web
+ * proxy (HTTPS), else SOCKS, else none -- a web proxy (HTTP) alone leaves
+ * https direct (measured, see the plan's appendix); for http the web proxy,
+ * else SOCKS. PAC wins over a fixed proxy.
+ */
+function macConfig(dict, bypass) {
+  const on = name => dict[`${name}Enable`] === '1';
   if (on('ProxyAutoConfig')) return PAC;
   if (on('ProxyAutoDiscovery')) return AUTO_DISCOVERY;
   const servers = {};
   for (const name of ['HTTP', 'HTTPS', 'SOCKS']) {
     if (!on(name)) continue;
-    servers[name] = address(top.get(`${name}Proxy`), top.get(`${name}Port`));
+    servers[name] = address(dict[`${name}Proxy`], dict[`${name}Port`]);
     if (!servers[name]) return UNREADABLE;
   }
   if (!Object.keys(servers).length) return NONE;
   const socks = servers.SOCKS ? `socks5://${servers.SOCKS}` : null;
-  return fixed({
-    https: servers.HTTPS ? `http://${servers.HTTPS}` : socks,
-    http: servers.HTTP ? `http://${servers.HTTP}` : socks,
-  }, exceptions, top.get('ExcludeSimpleHostnames') === '1', 'mac');
+  return {
+    kind: 'fixed',
+    proxies: { https: servers.HTTPS ? `http://${servers.HTTPS}` : socks, http: servers.HTTP ? `http://${servers.HTTP}` : socks },
+    bypass,
+  };
+}
+
+/**
+ * `scutil --proxy`. The top-level dictionary applies to every host outside
+ * the per-domain entries of `__SUPPLEMENTAL__` (`SupplementalMatchDomain`,
+ * e.g. a VPN's); `__SCOPED__` holds per-interface copies the system does not
+ * use for an ordinary request. A per-domain entry without its own bypass list
+ * is marked `inherited`: whether the top-level list applies to it is not
+ * documented, so `systemProxyRoute()` reads it as unsure where it would matter.
+ */
+function fromScutil(text) {
+  const root = parseScutil(text);
+  if (!root) return UNREADABLE;
+  const bypass = { entries: stringList(root.ExceptionsList), simpleHosts: root.ExcludeSimpleHostnames === '1', globs: 'mac' };
+  const top = macConfig(root, bypass);
+  const supplemental = root.__SUPPLEMENTAL__;
+  if (supplemental === undefined) return top;
+  if (!Array.isArray(supplemental)) return UNREADABLE;
+  const domains = [];
+  for (const entry of supplemental) {
+    if (typeof entry !== 'object' || Array.isArray(entry)) return UNREADABLE;
+    const own = 'ExceptionsList' in entry || 'ExcludeSimpleHostnames' in entry;
+    const config = macConfig(entry, own
+      ? { entries: stringList(entry.ExceptionsList), simpleHosts: entry.ExcludeSimpleHostnames === '1', globs: 'mac' }
+      : { ...bypass, inherited: true });
+    const names = typeof entry.SupplementalMatchDomain === 'string' ? [entry.SupplementalMatchDomain]
+      : stringList(entry.SupplementalMatchDomains);
+    // An entry whose domain cannot be read may cover any host.
+    for (const domain of names.length ? names : [null]) domains.push({ domain, config });
+  }
+  return domains.length ? { ...top, domains } : top;
 }
 
 function registryValues(text) {
@@ -199,6 +242,8 @@ function windowsAddress(value, defaultPort) {
   return parts ? address(parts[1], parts[2] ?? defaultPort) : null;
 }
 
+const WINDOWS_SCHEMES = new Set(['http', 'https', 'ftp', 'socks', 'gopher']);
+
 /**
  * `ProxyServer`: one address for every scheme (`127.0.0.1:7890`), or one per
  * scheme (`http=…;https=…;socks=…`), where a scheme without its own entry uses
@@ -216,8 +261,10 @@ function windowsProxies(text) {
     const [scheme, value, extra] = item.split('=');
     if (value === undefined || extra !== undefined) return null;
     const name = scheme.trim().toLowerCase();
+    // The schemes the Windows proxy dialog writes; any other is not understood.
+    if (!WINDOWS_SCHEMES.has(name)) return null;
     const server = windowsAddress(value, name === 'socks' ? 1080 : 80);
-    if (!name || !server) return null;
+    if (!server) return null;
     byScheme[name] = server;
   }
   const socks = byScheme.socks ? `socks5://${byScheme.socks}` : null;
@@ -241,7 +288,11 @@ function fromRegistry(text) {
   if (!proxies) return UNREADABLE;
   const entries = (values.get('proxyoverride')?.data ?? '').split(';').map(entry => entry.trim()).filter(Boolean);
   const local = entry => entry.toLowerCase() === '<local>';
-  return fixed(proxies, entries.filter(entry => !local(entry)), entries.some(local), 'windows');
+  return {
+    kind: 'fixed',
+    proxies,
+    bypass: { entries: entries.filter(entry => !local(entry)), simpleHosts: entries.some(local), globs: 'windows' },
+  };
 }
 
 // --- Which route a request takes ----------------------------------------------
@@ -282,14 +333,16 @@ function looselyMatches(pattern, host) {
 /**
  * How one bypass entry covers `host`: 'sure' when every reading sends it
  * direct, 'maybe' when only some do, 'no' when none does. Windows matches
- * entries as wildcard patterns over the host name; how macOS reads anything
- * beyond an exact host and a leading `*.` is not documented, so for macOS that
- * counts as 'maybe'. A scheme or a port in the entry is not interpreted.
+ * entries as wildcard patterns over the host name, `*` alone being every
+ * host; how macOS reads anything beyond an exact host and a leading `*.` is
+ * not documented (a lone `*` there still sends Cursor's hosts through the
+ * proxy, checked against the system's own answer in review), so for macOS
+ * that counts as 'maybe'. A scheme or a port in the entry is not interpreted.
  */
 function entryMatch(raw, host, globs) {
   const entry = raw.trim().toLowerCase();
   if (!entry) return 'no';
-  if (entry === '*') return 'sure';
+  if (entry === '*') return globs === 'windows' ? 'sure' : 'maybe';
   if (entry === '<local>') return host.includes('.') || net.isIP(host) ? 'no' : 'sure';
   if (entry.includes('/') && !entry.includes('://')) return cidrMatch(entry, host);
   if (!/^[a-z0-9.*_-]+$/.test(entry)) {
@@ -317,23 +370,71 @@ export function systemProxyBypass(host, bypass) {
 }
 
 /**
- * The route a request to `url` takes under fixed settings: `{ route: 'proxy',
- * proxy }`, `{ route: 'direct' }` (the system sends it direct: no proxy for
- * its scheme, or its host surely on the bypass list), or `{ route: 'unsure' }`
- * (the bypass list may or may not cover it).
+ * Whether a per-domain entry's domain covers `host`. macOS compares it with
+ * the end of the host name, ignoring case, at a label boundary; an empty
+ * domain (or `.`) covers every host. Anything else that may cover it (a bare
+ * suffix without the dot, a wildcard, a domain that cannot be read) is
+ * 'maybe'.
  */
+function domainMatch(host, raw) {
+  if (typeof raw !== 'string') return 'maybe';
+  const domain = raw.trim().toLowerCase().replace(/\.$/, '');
+  if (!domain) return 'sure';
+  if (!/^[a-z0-9._-]+$/.test(domain)) return looselyMatches(domain, host) ? 'maybe' : 'no';
+  if (host === domain || host.endsWith(`.${domain}`)) return 'sure';
+  return host.endsWith(domain) ? 'maybe' : 'no';
+}
+
+/** The settings that apply to `host`: a per-domain entry's, the top-level ones, or null when unsure. */
+function configFor(host, settings) {
+  const matches = [];
+  for (const { domain, config } of settings.domains ?? []) {
+    const match = domainMatch(host, domain);
+    if (match === 'maybe') return null;
+    if (match === 'sure') matches.push(config);
+  }
+  if (!matches.length) return settings;
+  // Two entries for one host: which one the system picks is not documented.
+  return matches.every(config => JSON.stringify(config) === JSON.stringify(matches[0])) ? matches[0] : null;
+}
+
+/** Whether any proxy or PAC is configured at all, per-domain settings included. */
+export function systemProxyInUse(settings) {
+  return settings.kind !== 'none' || (settings.domains ?? []).some(({ config }) => config.kind !== 'none');
+}
+
+/**
+ * The route a request for `scheme` (`https` / `http`) to `host` takes:
+ *   { route: 'proxy', proxy } | { route: 'direct' } -- no proxy for its
+ *     scheme, or its host surely on the bypass list;
+ *   { route: 'stop', reason } -- the system's choice cannot be worked out:
+ *     'pac', 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass list
+ *     may or may not cover it), 'domainUnsure' (a per-domain setting may or
+ *     may not apply).
+ */
+export function systemProxyRouteFor(scheme, host, settings) {
+  const name = String(host).toLowerCase().replace(/^\[|\]$/g, '');
+  const config = configFor(name, settings);
+  if (!config) return { route: 'stop', reason: 'domainUnsure' };
+  if (config.kind === 'none') return { route: 'direct' };
+  if (config.kind !== 'fixed') return { route: 'stop', reason: config.kind };
+  const proxy = config.proxies[scheme];
+  if (!proxy) return { route: 'direct' };
+  let bypass = systemProxyBypass(name, config.bypass);
+  // A per-domain entry without its own list: the top-level one may or may not apply.
+  if (config.bypass.inherited && bypass === 'sure') bypass = 'maybe';
+  if (bypass === 'sure') return { route: 'direct' };
+  return bypass === 'maybe' ? { route: 'stop', reason: 'bypassUnsure' } : { route: 'proxy', proxy };
+}
+
+/** `systemProxyRouteFor()` for a URL; one that is not http(s) cannot be worked out. */
 export function systemProxyRoute(url, settings) {
   let target;
   try {
     target = new URL(url);
   } catch {
-    return { route: 'unsure' };
+    return { route: 'stop', reason: 'unreadable' };
   }
   const scheme = { 'https:': 'https', 'http:': 'http' }[target.protocol];
-  if (!scheme) return { route: 'unsure' };
-  const proxy = settings.proxies[scheme];
-  if (!proxy) return { route: 'direct' };
-  const bypass = systemProxyBypass(target.hostname, settings.bypass);
-  if (bypass === 'sure') return { route: 'direct' };
-  return bypass === 'maybe' ? { route: 'unsure' } : { route: 'proxy', proxy };
+  return scheme ? systemProxyRouteFor(scheme, target.hostname, settings) : { route: 'stop', reason: 'unreadable' };
 }
