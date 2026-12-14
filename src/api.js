@@ -33,7 +33,8 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
         throw err;
       }
       if (attempt < MAX_RETRIES - 1) {
-        await sleep(retryDelayMs(attempt));
+        // `opts.sleep` / `opts.random`: test hooks, like fetchSettings' `retry`.
+        await (opts?.sleep ?? sleep)(retryDelayMs(attempt, opts?.random));
       }
     }
   }

@@ -195,7 +195,7 @@ function cutAfterHeaders({ chunked = false, status = 200, gzip = false } = {}) {
 
 const CUT_REQUESTS = {
   getJson: url => getJson(url, 'vbu_test', '/api/usage/settings', { timeoutMs: 10_000 }),
-  ingest: url => ingest(url, 'vbu_test', [], { client: { syncId: 'test' } }),
+  ingest: url => ingest(url, 'vbu_test', [], { client: { syncId: 'test' }, sleep: async () => {} }),
   deleteAllData: url => deleteAllData(url, 'vbu_test', { hostname: 'host' }),
   requestDeviceCode: url => requestDeviceCode(url, { clientName: 'test', hostname: 'host' }),
   pollDeviceCode: url => pollDeviceCode(url, 'device-code'),
@@ -255,7 +255,7 @@ test('ingest retries a batch whose response body was cut off (#243)', { timeout:
       res.end(JSON.stringify({ ok: true }));
     });
   }, async url => {
-    assert.deepEqual(await ingest(url, 'vbu_test', []), { ok: true });
+    assert.deepEqual(await ingest(url, 'vbu_test', [], { sleep: async () => {} }), { ok: true });
   });
   assert.equal(requests, 2);
 });
@@ -328,4 +328,51 @@ test('other error statuses keep their meaning when the body is cut off (#243)', 
     assert.equal(await fetchSettings(url, 'vbu_test', { sleep: async () => {}, random: () => 0 }), null);
   });
   assert.equal(requests, 3);
+});
+
+// Review of #243: the new 'close' handler must not turn a complete answer into
+// a failure, and an idle timeout after the headers must still say timeout.
+test('a complete body followed at once by a closed connection still succeeds (#243)', { timeout: 10_000 }, async () => {
+  for (const chunked of [false, true]) {
+    const body = '{"uploadProject":true}';
+    const closeAfterBody = (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          ...(chunked ? {} : { 'content-length': String(Buffer.byteLength(body)) }),
+        });
+        // The whole body, then the connection goes at once.
+        const { socket } = res;
+        res.end(body, () => socket.destroy());
+      });
+    };
+    // One server per call: a pooled connection the server has just closed
+    // is a different, older problem (#264).
+    for (const call of [
+      url => getJson(url, 'vbu_test', '/api/usage/settings'),
+      url => ingest(url, 'vbu_test', [], { sleep: async () => { throw new Error('retried'); } }),
+      url => requestDeviceCode(url, { clientName: 'test', hostname: 'host' }),
+    ]) {
+      assert.deepEqual(await withServer(closeAfterBody, call), { uploadProject: true });
+    }
+  }
+});
+
+test('an idle timeout after the response headers is still reported as a timeout (#243)', { timeout: 10_000 }, async () => {
+  const stall = (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
+      res.write('{"uploadProject":');
+      // ...and nothing more, the connection left open.
+    });
+  };
+  await withServer(stall, async url => {
+    await assert.rejects(getJson(url, 'vbu_test', '/api/usage/settings', { timeoutMs: 300 }), err => {
+      assert.equal(err.message, 'Request timed out (300ms)');
+      assert.equal(err.code, undefined);
+      return true;
+    });
+  });
 });
