@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { encodeIngestBody, fetchAccount, fetchSettings, getJson, retryDelayMs } from '../src/api.js';
+import {
+  deleteAllData, encodeIngestBody, fetchAccount, fetchSettings, getJson, ingest, pollDeviceCode,
+  registerCodexUltrafastStart, requestDeviceCode, retryDelayMs,
+} from '../src/api.js';
 
 async function withServer(handler, run) {
   const server = createServer(handler);
@@ -167,4 +170,110 @@ test('getJson advertises Accept-Encoding: gzip and decodes gzip JSON and error b
   }, async url => {
     await assert.rejects(() => getJson(url, 'vbu_test', '/api/usage'), /Invalid gzip response/);
   });
+});
+
+// #243: a connection that drops after the response headers, before the body
+// is complete. Node reports it on the response, not the request; every
+// request here used to wait for an 'end' that never came.
+function cutAfterHeaders({ chunked = false, status = 200 } = {}) {
+  return (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        ...(chunked ? {} : { 'content-length': '100' }),
+      });
+      res.write('{"uploadProject":');
+      setTimeout(() => res.socket.destroy(), 20);
+    });
+  };
+}
+
+const CUT_REQUESTS = {
+  getJson: url => getJson(url, 'vbu_test', '/api/usage/settings', { timeoutMs: 10_000 }),
+  ingest: url => ingest(url, 'vbu_test', [], { client: { syncId: 'test' } }),
+  deleteAllData: url => deleteAllData(url, 'vbu_test', { hostname: 'host' }),
+  requestDeviceCode: url => requestDeviceCode(url, { clientName: 'test', hostname: 'host' }),
+  pollDeviceCode: url => pollDeviceCode(url, 'device-code'),
+  registerCodexUltrafastStart: url => registerCodexUltrafastStart(url, 'vbu_test', {
+    hostname: 'host', proposedStartAt: '2026-12-01T00:00:00.000Z', client: {},
+  }),
+};
+
+for (const chunked of [false, true]) {
+  const framing = chunked ? 'chunked' : 'content-length';
+  for (const [name, call] of Object.entries(CUT_REQUESTS)) {
+    test(`${name} rejects as a network failure when the ${framing} body is cut off (#243)`, { timeout: 10_000 }, async () => {
+      await withServer(cutAfterHeaders({ chunked }), async url => {
+        await assert.rejects(call(url), err => {
+          assert.equal(err.code, 'ECONNRESET');
+          assert.equal(err.statusCode, undefined);
+          assert.match(err.message, /before the response was complete/);
+          return true;
+        });
+      });
+    });
+  }
+}
+
+test('fetchSettings retries a cut-off body and fetchAccount falls back to null (#243)', { timeout: 10_000 }, async () => {
+  let requests = 0;
+  const cut = cutAfterHeaders();
+  await withServer((req, res) => {
+    requests++;
+    if (requests < 3) return cut(req, res);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ uploadProject: true }));
+  }, async url => {
+    const delays = [];
+    const settings = await fetchSettings(url, 'vbu_test', {
+      sleep: async ms => { delays.push(ms); },
+      random: () => 0,
+    });
+    assert.deepEqual(settings, { uploadProject: true });
+    assert.deepEqual(delays, [500, 1000]);
+  });
+  assert.equal(requests, 3);
+
+  const account = await withServer(cutAfterHeaders(), url => fetchAccount(url, 'vbu_test'));
+  assert.equal(account, null);
+});
+
+test('ingest retries a batch whose response body was cut off (#243)', { timeout: 10_000 }, async () => {
+  let requests = 0;
+  const cut = cutAfterHeaders();
+  await withServer((req, res) => {
+    requests++;
+    if (requests === 1) return cut(req, res);
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  }, async url => {
+    assert.deepEqual(await ingest(url, 'vbu_test', []), { ok: true });
+  });
+  assert.equal(requests, 2);
+});
+
+test('response bodies decode a multi-byte character split across chunks', { timeout: 10_000 }, async () => {
+  const text = JSON.stringify({ error: '服务端说明' });
+  const bytes = Buffer.from(text);
+  const split = bytes.indexOf(Buffer.from('务')) + 1; // inside the 3-byte character
+  const twoChunks = (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write(bytes.subarray(0, split));
+      setTimeout(() => res.end(bytes.subarray(split)), 20);
+    });
+  };
+  for (const call of [
+    url => requestDeviceCode(url, { clientName: 'test', hostname: 'host' }),
+    url => ingest(url, 'vbu_test', []),
+    url => deleteAllData(url, 'vbu_test'),
+    url => getJson(url, 'vbu_test', '/api/usage'),
+  ]) {
+    assert.deepEqual(await withServer(twoChunks, call), { error: '服务端说明' });
+  }
 });
