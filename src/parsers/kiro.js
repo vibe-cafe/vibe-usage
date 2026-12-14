@@ -493,6 +493,7 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
   let pendingInput = 0;  // fresh input accumulated since the last assistant turn
   let curModel = model;
   let promptId;
+  let promptTimestamp;
   let previousContext;
 
   for (const ev of events) {
@@ -503,7 +504,9 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
     if (ev.kind === 'Prompt') {
       promptId = data.message_id;
       const ts = data.meta?.timestamp;
-      if (typeof ts === 'number' && ts > 0) curTs = new Date(ts * 1000);
+      // A fallback timestamp can bucket an undated call, not date its window.
+      promptTimestamp = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : null;
+      if (promptTimestamp) curTs = promptTimestamp;
       for (const item of content) {
         pendingInput += item?.kind === 'image' ? IMAGE_TOKENS : estTokens(item?.data);
       }
@@ -531,10 +534,10 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
       const snapshot = snapshots?.get(data.message_id);
       const matched = snapshot && snapshot.promptId === promptId && snapshot.model === curModel;
       previousContext = estimateKiroInput(matched ? snapshot : null, curModel, previousContext,
-        pendingInput, cumulative, getKiroCliSystemOverheadTokens());
-      const { inputTokens, cachedInputTokens, total } = previousContext;
+        pendingInput, cumulative, getKiroCliSystemOverheadTokens(), promptTimestamp);
+      const { inputTokens, cachedInputTokens, calibrated } = previousContext;
 
-      if (inputTokens > 0 || output > 0 || reasoning > 0 || total > 0) {
+      if (inputTokens > 0 || output > 0 || reasoning > 0 || calibrated) {
         entries.push({
           source: 'kiro',
           model: curModel || ESTIMATE_MODEL,

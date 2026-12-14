@@ -366,3 +366,75 @@ test('Kiro v2 cannot apply the final window of an unverified model retroactively
   metadata({ context_window_tokens: 200_000 });
   assert.equal((await parse()).buckets[0].inputTokens, 10_000);
 });
+
+test('v3 ignores a turn-level snapshot between a tool result and the next response', async t => {
+  const { sessions } = fixture(t);
+  const first = '2026-09-01T10:29:58Z';
+  const second = '2026-09-01T10:30:02Z';
+  const executionId = 'shared';
+  const reasoningModelId = 'gpt-5.6-sol';
+  writeSession(sessions, 'workspace', 'sess_approval', [
+    event('user', first, 'user', { content: 'abcd' }),
+    event('first', first, 'assistant', { executionId, responseMessageId: 'r1', reasoningModelId, content: 'abcd' }),
+    event('tool', first, 'tool_call', { executionId, responseMessageId: 'r1', toolName: 'read', args: {} }),
+    event('result', first, 'tool_result', { executionId, content: 'abcd'.repeat(3) }),
+    event('early', second, 'session_metadata', { executionId, key: 'contextUsage',
+      value: { usagePercentage: 5, contextWindowTokens: 200_000 } }),
+    event('second', second, 'assistant', { executionId, responseMessageId: 'r2', reasoningModelId, content: 'abcd' }),
+    event('done', second, 'turn_end', { executionId }),
+  ]);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => b.inputTokens), [1, 3]);
+});
+
+test('v3 keeps a dated same-model snapshot across a gap and drops it on rewind', async t => {
+  const { sessions } = fixture(t);
+  const rows = [];
+  for (let i = 1; i <= 4; i++) {
+    const timestamp = `2026-09-01T0${i}:00:00Z`;
+    const executionId = 'turn-' + i;
+    if (i === 4) rows.push(event('rewind', timestamp, 'tombstone', {
+      kind: 'checkpoint_revert', effectiveFromMessageId: 'u1',
+    }));
+    rows.push(event('u' + i, timestamp, 'user', { content: 'abcd' }),
+      event('a' + i, timestamp, 'assistant', { executionId, reasoningModelId: 'gpt-5.6-sol', content: 'abcd' }));
+    if (i !== 2) rows.push(event('s' + i, timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+      value: i === 1 ? { usagePercentage: 5 } : { usagePercentage: 7, contextWindowTokens: 200_000 } }));
+    rows.push(event('done' + i, timestamp, 'turn_end', { executionId }));
+  }
+  writeSession(sessions, 'workspace', 'sess_gaps', rows);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.inputTokens, b.cachedInputTokens]), [
+    [13_600, 0], [1, 2], [400, 13_600], [14_000, 0],
+  ]);
+});
+
+test('v3 an unlabeled tool iteration does not erase or inherit the last measured model', async t => {
+  const { sessions } = fixture(t);
+  // Atuin compacted.jsonl order: result, unlabelled call + tool, result,
+  // reasoning + context. The execution id is the same throughout.
+  const executionId = 'shared';
+  const reasoningModelId = 'qdev::claude-sonnet-5.5';
+  const first = '2026-10-08T15:01:00Z';
+  const last = '2026-10-08T15:32:00Z';
+  const tool = { executionId, toolName: 'read', args: {} };
+  const reasoning = { executionId, operationType: 'Reasoning', reasoningModelId, content: 'abcd' };
+  const snapshot = usagePercentage => ({ executionId, key: 'contextUsage', value: { usagePercentage } });
+  writeSession(sessions, 'workspace', 'sess_tool_gap', [
+    event('user', first, 'user', { content: 'abcd' }),
+    event('r1', first, 'assistant', reasoning),
+    event('s1', first, 'session_metadata', snapshot(1.3359)),
+    event('tool1', first, 'tool_call', tool),
+    event('result1', first, 'tool_result', { executionId, content: 'abcd' }),
+    event('say', first, 'assistant', { executionId, content: 'abcd' }),
+    event('tool2', first, 'tool_call', tool),
+    event('result2', first, 'tool_result', { executionId, content: 'abcd' }),
+    event('r3', last, 'assistant', reasoning),
+    event('s3', last, 'session_metadata', snapshot(1.3602)),
+    event('done', last, 'turn_end', { executionId }),
+  ]);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens]), [
+    [reasoningModelId, 13_359], ['kiro-token-estimate', 1], [reasoningModelId, 243],
+  ]);
+});

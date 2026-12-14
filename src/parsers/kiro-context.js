@@ -1,37 +1,54 @@
-// Model ids and prompt-window sizes reported by Kiro CLI 3.5.0's
-// `chat --list-models --format json`. A window recorded with the snapshot
-// wins. Dynamic routes such as `auto` and unrecognized models fall back to text.
+// Effective UTC dates for known Kiro windows, newest first. Sources:
+// https://kiro.dev/docs/models/ (windows), https://kiro.dev/docs/models/available-models/
+// (availability), https://kiro.dev/changelog/models/ (dated launches).
+// Do not backdate the current catalog into periods with no reliable window.
+// https://kiro.dev/changelog/models/gpt-5-6/
+// https://kiro.dev/changelog/models/gpt-5-6-1m-context-window/
+const GPT_56 = [
+  ['2026-12-09', 986_000], // 1M tier: prompt window observed in CLI 3.5.0 --list-models
+  ['2026-09-14', null], // gradual rollout: not all clients had the larger window
+  ['2026-07-14', 272_000],
+];
+// https://kiro.dev/changelog/models/claude-opus-4-6-and-sonnet-4-6-upgraded-to-1m-context-window/
 const CONTEXT_WINDOWS = new Map([
-  ['amazon-ergo', 1_000_000],
-  ['claude-haiku-5.5', 1_000_000],
-  ['claude-opus-4.6', 1_000_000],
-  ['claude-opus-4.7', 1_000_000],
-  ['claude-opus-4.8', 1_000_000],
-  ['claude-opus-5', 1_000_000],
-  ['claude-opus-5.5', 1_000_000],
-  ['claude-sonnet-4.6', 1_000_000],
-  ['claude-sonnet-5', 1_000_000],
-  ['claude-sonnet-5.5', 1_000_000],
-  ['gpt-5.6-luna', 986_000],
-  ['gpt-5.6-sol', 986_000],
-  ['gpt-5.6-terra', 986_000],
-  ['grok-4.7', 500_000],
-  ['qwen3-coder-next', 256_000],
-  ['claude-haiku-4.5', 200_000],
-  ['claude-opus-4.5', 200_000],
-  ['claude-sonnet-4.5', 200_000],
-  ['glm-5', 200_000],
-  ['minimax-m2.1', 196_000],
-  ['minimax-m2.5', 196_000],
-  ['deepseek-3.2', 164_000],
+  ['claude-opus-4.6', [['2026-03-24', 1_000_000], ['2026-02-05', 200_000]]],
+  ['claude-sonnet-4.6', [['2026-03-24', 1_000_000], ['2026-02-17', 200_000]]],
+  ['gpt-5.6-luna', GPT_56],
+  ['gpt-5.6-sol', GPT_56],
+  ['gpt-5.6-terra', GPT_56],
+  ['amazon-ergo', [['2026-12-01', 1_000_000]]],
+  ['claude-haiku-5.5', [['2026-10-23', 1_000_000]]],
+  ['claude-opus-4.7', [['2026-04-17', 1_000_000]]],
+  ['claude-opus-4.8', [['2026-05-29', 1_000_000]]],
+  ['claude-opus-5', [['2026-07-24', 1_000_000]]],
+  ['claude-opus-5.5', [['2026-09-28', 1_000_000]]],
+  ['claude-sonnet-5', [['2026-07-01', 1_000_000]]],
+  ['claude-sonnet-5.5', [['2026-10-02', 1_000_000]]],
+  ['grok-4.7', [['2026-11-10', 500_000]]],
+  ['qwen3-coder-next', [['2026-02-10', 256_000]]],
+  // Kiro's lifecycle table predates https://www.anthropic.com/news/claude-haiku-4-5
+  ['claude-haiku-4.5', [['2025-10-15', 200_000]]],
+  ['claude-opus-4.5', [['2025-11-24', 200_000]]],
+  ['claude-sonnet-4.5', [['2025-09-29', 200_000]]],
+  ['glm-5', [['2026-04-02', 200_000]]],
+  ['minimax-m2.5', [['2026-03-18', 200_000]]],
+  // Current published sizes only: don't infer earlier limits from today's docs.
+  ['minimax-m2.1', [['2026-12-14', 200_000]]],
+  ['deepseek-3.2', [['2026-12-14', 128_000]]],
 ]);
 
-export function calibrateKiroContext(snapshot, model, previous, textInput, textHistory) {
+function windowAt(model, timestamp) {
+  if (!(timestamp instanceof Date) || !Number.isFinite(timestamp.getTime())) return null;
+  const day = timestamp.toISOString().slice(0, 10);
+  return CONTEXT_WINDOWS.get(model)?.find(([since]) => since <= day)?.[1];
+}
+
+export function calibrateKiroContext(snapshot, model, previous, textInput, textHistory, timestamp) {
   const percentage = snapshot?.usagePercentage;
   if (!Number.isFinite(percentage) || percentage <= 0 || percentage > 100) return null;
 
   const recorded = snapshot.contextWindowTokens;
-  const window = Number.isSafeInteger(recorded) && recorded > 0 ? recorded : CONTEXT_WINDOWS.get(model);
+  const window = Number.isSafeInteger(recorded) && recorded > 0 ? recorded : windowAt(model, timestamp);
   if (!window) return null;
   const total = Math.round(window * (percentage / 100));
   if (!total) return null;
@@ -52,21 +69,26 @@ function concreteModel(id) {
   return model && !/^auto$/i.test(model) ? model : undefined;
 }
 
-export function estimateKiroInput(snapshot, callModel, previous, textInput, textHistory, overhead) {
+export function estimateKiroInput(snapshot, callModel, previous, textInput, textHistory, overhead, timestamp) {
   const recordedModel = concreteModel(snapshot?.modelId);
   const model = concreteModel(callModel);
   const contextModel = model ?? recordedModel;
   const switched = Boolean(contextModel && previous?.model && contextModel !== previous.model);
   const conflicting = model && recordedModel && model !== recordedModel;
   const calibrated = conflicting ? null : calibrateKiroContext(snapshot, contextModel,
-    contextModel ? previous : null, textInput, contextModel ? textHistory : 0);
+    contextModel ? previous : null, textInput, contextModel ? textHistory : 0, timestamp);
 
   // A different model still receives the transcript. Without a matched
   // snapshot, estimate those tokens as fresh input on its first request.
   const history = textHistory + overhead;
+  // A turn may only report its final snapshot. Keep the last measured
+  // occupancy across gaps, even if an intermediate tool call lacks a
+  // Reasoning row. It neither inherits a bucket label nor counts as a sample.
+  const carried = !switched && !conflicting ? previous?.total : undefined;
   return {
     model: contextModel ?? previous?.model,
-    total: contextModel ? calibrated?.total : undefined,
+    total: contextModel && calibrated ? calibrated.total : carried,
+    calibrated: Boolean(calibrated),
     inputTokens: calibrated?.inputTokens ?? (textInput + (switched ? history : 0)),
     cachedInputTokens: calibrated?.cachedInputTokens ?? (switched ? 0 : history),
   };
