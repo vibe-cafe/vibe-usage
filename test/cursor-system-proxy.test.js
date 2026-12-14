@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { systemProxyBypass, systemProxyConfigured, systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
+import { systemProxyBypass, systemProxyConfigFor, systemProxyConfigured, systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
 import { proxyFetch } from '../src/proxy-tunnel.js';
 import { cursorCredential, cursorRoute, writeStoredCursorLogin } from '../src/cursor-login.js';
 import { PROXY_SKIP_NOTICE_PREFIX, cursorAccountLabel } from '../src/parsers/cursor.js';
@@ -107,137 +107,110 @@ function reg({ enable = true, server, override, pac } = {}) {
   return lines.join('\r\n');
 }
 
-const mac = text => systemProxySettings({ platform: 'darwin', env: {}, run: () => text });
+/** One macOS proxy dictionary as `scutil` prints it. */
+const dictionary = (keys = {}) => `${['<dictionary> {', ...proxyKeys(1, keys), '}'].join('\n')}\n`;
+/** `scutil --proxy <host>`: the system's own match for that host, one `proxy #n` per matching dictionary. */
+const answer = (host, ...dicts) => `server = ${host}\n${dicts.map((dict, i) => `\nproxy #${i + 1}\n${dict}`).join('')}`;
+// `scutil --proxy cursor.com` as recorded on macOS 27.0.1 without a proxy.
+const RECORDED_NONE = 'server = cursor.com\n\nproxy #1\n<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n'
+  + '  ProxyAutoConfigEnable : 0\n  SOCKSEnable : 0\n}\n';
+
+/** macOS settings with `answers` (host → text, or a function of the host) as the system's; every call recorded. */
+function macSystem(answers) {
+  const calls = [];
+  const settings = systemProxySettings({ platform: 'darwin', env: {}, run: (file, args) => {
+    calls.push([file, ...args]);
+    const text = typeof answers === 'function' ? answers(args[1]) : answers[args[1]] ?? answers.default;
+    if (text === undefined) throw new Error('scutil failed');
+    return text;
+  } });
+  return { settings, calls };
+}
+const mac = (text, host = 'cursor.com') => systemProxyConfigFor(`https://${host}/`, macSystem(() => text).settings);
+
 // `reg` exits 1 when a key does not exist.
 const NO_KEY = () => { throw Object.assign(new Error('Command failed: reg query'), { status: 1, signal: null }); };
 const win = text => systemProxySettings({ platform: 'win32', env: {}, run: (file, [, key]) => (key.includes('Policies') ? NO_KEY() : text) });
 
-test('macOS: the secure web proxy for https, else SOCKS; a web proxy alone leaves https direct', () => {
+test('macOS: the system answers per host; the secure web proxy for https, else SOCKS; a web proxy alone leaves https direct', () => {
   const exceptions = ['192.168.0.0/16', '10.0.0.0/8', '127.0.0.1', 'localhost', '*.local'];
   // ClashX / Clash Verge "system proxy": one mixed port for all three.
-  assert.deepEqual(mac(scutil({ http: '127.0.0.1:7890', https: '127.0.0.1:7890', socks: '127.0.0.1:7890', exceptions, simple: true })), {
+  assert.deepEqual(mac(answer('cursor.com', dictionary({ http: '127.0.0.1:7890', https: '127.0.0.1:7890', socks: '127.0.0.1:7890', exceptions, simple: true }))), {
     kind: 'fixed',
     proxies: { https: 'http://127.0.0.1:7890', http: 'http://127.0.0.1:7890' },
-    // Only the top-level list: __SCOPED__ holds per-interface copies.
     bypass: { entries: exceptions, simpleHosts: true, globs: 'mac' },
   });
-  assert.deepEqual(mac(scutil({ socks: '127.0.0.1:7891' })).proxies,
+  assert.deepEqual(mac(answer('cursor.com', dictionary({ socks: '127.0.0.1:7891' }))).proxies,
     { https: 'socks5://127.0.0.1:7891', http: 'socks5://127.0.0.1:7891' });
-  assert.deepEqual(mac(scutil({ http: '10.0.0.2:3128' })).proxies, { https: null, http: 'http://10.0.0.2:3128' });
-  assert.deepEqual(mac(scutil({ https: 'proxy.example:8443', socks: '127.0.0.1:1080' })).proxies,
+  assert.deepEqual(mac(answer('cursor.com', dictionary({ http: '10.0.0.2:3128' }))).proxies, { https: null, http: 'http://10.0.0.2:3128' });
+  assert.deepEqual(mac(answer('cursor.com', dictionary({ https: 'proxy.example:8443', socks: '127.0.0.1:1080' }))).proxies,
     { https: 'http://proxy.example:8443', http: 'socks5://127.0.0.1:1080' });
-  assert.deepEqual(mac('<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : ::1\n}\n').proxies,
+  assert.deepEqual(mac(answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : ::1\n}\n')).proxies,
     { https: 'http://[::1]:7890', http: null });
+  // Asked as `scutil --proxy <host>`, once per host within one decision.
+  const { settings, calls } = macSystem(host => answer(host, dictionary({ https: '127.0.0.1:7890' })));
+  systemProxyRoute('https://cursor.com/a', settings);
+  systemProxyRoute('https://CURSOR.com/b', settings);
+  systemProxyRoute('https://api2.cursor.sh/', settings);
+  assert.deepEqual(calls, [['/usr/sbin/scutil', '--proxy', 'cursor.com'], ['/usr/sbin/scutil', '--proxy', 'api2.cursor.sh']]);
 });
 
 test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read', () => {
   // PAC wins even with a fixed proxy also switched on.
-  assert.equal(mac(scutil({ https: '127.0.0.1:7890', pac: true })).kind, 'pac');
-  assert.equal(mac(scutil({ discovery: true })).kind, 'autoDiscovery');
-  assert.deepEqual(mac(scutil({})), { kind: 'none' });
-  assert.deepEqual(mac('<dictionary> {\n}\n'), { kind: 'none' });
+  assert.equal(mac(answer('cursor.com', dictionary({ https: '127.0.0.1:7890', pac: true }))).kind, 'pac');
+  assert.equal(mac(answer('cursor.com', dictionary({ discovery: true }))).kind, 'autoDiscovery');
+  assert.deepEqual(mac(RECORDED_NONE), { kind: 'none' });
+  assert.deepEqual(mac(answer('cursor.com', '<dictionary> {\n}\n')), { kind: 'none' });
   // On, but without a usable address: unreadable, never "none".
-  assert.equal(mac('<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n}\n').kind, 'unreadable');
-  assert.equal(mac('<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy :\n}\n').kind, 'unreadable');
-  assert.equal(mac('<dictionary> {\n  HTTPSEnable : 1\n').kind, 'unreadable');
-  assert.equal(mac('Proxy settings unavailable').kind, 'unreadable');
-  assert.equal(systemProxySettings({ platform: 'darwin', env: {}, run: () => { throw new Error('no scutil'); } }).kind, 'unreadable');
+  for (const text of [
+    answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n}\n'),
+    answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy :\n}\n'),
+    answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n'),
+    'server = cursor.com\n', // no dictionary
+    'No matching proxy configurations\n',
+    answer('another.example', dictionary({})), // not the host asked about
+    'Proxy settings unavailable',
+  ]) assert.equal(mac(text).kind, 'unreadable', text);
+  assert.equal(systemProxyConfigFor('https://cursor.com/', macSystem({}).settings).kind, 'unreadable', 'scutil failed');
   assert.deepEqual(systemProxySettings({ platform: 'linux', env: {}, run: () => assert.fail('not asked') }), { kind: 'none' });
 });
 
-test('macOS: per-domain settings (__SUPPLEMENTAL__) apply to their domain, the top level to the rest', () => {
-  const vpn = { domain: 'corp.example', http: '10.8.0.1:3128', https: '10.8.0.1:3128' };
-  // Several network services: Wi-Fi and Ethernet differ (per-interface copies,
-  // not used), a VPN adds a proxy for its own domain.
-  const answer = mac(scutil({ https: '127.0.0.1:7890', socks: '127.0.0.1:7891',
-    scoped: { en0: { https: '127.0.0.1:7890' }, en1: { https: '192.168.1.2:8080' } },
-    supplemental: [vpn, { domain: 'cursor.sh', socks: '127.0.0.1:1080', exceptions: [] }] }));
-  assert.equal(answer.kind, 'fixed');
-  assert.deepEqual(answer.domains.map(({ domain, config }) => [domain, config.proxies]), [
-    ['corp.example', { https: 'http://10.8.0.1:3128', http: 'http://10.8.0.1:3128' }],
-    ['cursor.sh', { https: 'socks5://127.0.0.1:1080', http: 'socks5://127.0.0.1:1080' }],
-  ]);
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', answer), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
-  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', answer), { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' });
-  assert.deepEqual(systemProxyRoute('https://wiki.corp.example/', answer), { route: 'proxy', proxy: 'http://10.8.0.1:3128' });
-
-  // Nothing at the top level, a proxy only for Cursor's domain: the
-  // system sends cursor.com through it (the case review found going direct).
-  const only = mac(scutil({ supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:7890', exceptions: [] }] }));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/api', only), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
-  assert.deepEqual(systemProxyRoute('https://www.CURSOR.com/api', only), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
-  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', only), { route: 'direct' });
-  // A domain that does not match leaves the top-level settings in charge.
-  const other = mac(scutil({ supplemental: [vpn] }));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', other), { route: 'direct' });
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', mac(scutil({ https: '127.0.0.1:7890', supplemental: [vpn] }))),
-    { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
-  // Top-level PAC, a fixed proxy for one domain: that domain is followed.
-  const pacElsewhere = mac(scutil({ pac: true, supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:7890', exceptions: [] }] }));
-  assert.equal(systemProxyRoute('https://cursor.com/', pacElsewhere).route, 'proxy');
-  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', pacElsewhere), { route: 'stop', reason: 'pac' });
-});
-
-test('macOS: a per-domain setting whose reach cannot be worked out stops the request', () => {
-  const stop = (entries, url = 'https://cursor.com/') => systemProxyRoute(url, mac(scutil({ supplemental: entries })));
-  // Two entries for one host with different proxies.
-  assert.deepEqual(stop([{ domain: 'cursor.com', https: '127.0.0.1:1', exceptions: [] }, { domain: 'com', https: '127.0.0.1:2', exceptions: [] }]),
+test('macOS: per-domain settings come with the system\'s own answer for the host', () => {
+  // Only Cursor's domain has a proxy (e.g. a VPN's per-domain entry): the
+  // system answers with that entry for cursor.com, the primary service's
+  // settings for the rest (the case review found going direct).
+  const vpn = dictionary({ https: '127.0.0.1:7890' });
+  const { settings } = macSystem({ 'cursor.com': answer('cursor.com', vpn), 'api2.cursor.sh': answer('api2.cursor.sh', dictionary({})) });
+  assert.deepEqual(systemProxyRoute('https://cursor.com/api', settings), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(systemProxyRoute('https://api2.cursor.sh/', settings), { route: 'direct' });
+  // The matched entry's own bypass list counts, not the primary service's
+  // (checked against the system's own answer in review).
+  assert.deepEqual(mac(answer('cursor.com', dictionary({ https: '127.0.0.1:7890', exceptions: ['other.example'] }))).bypass.entries,
+    ['other.example']);
+  // Several matching dictionaries: the same ones are used; different ones cannot be told apart.
+  assert.equal(mac(answer('cursor.com', vpn, vpn)).kind, 'fixed');
+  assert.deepEqual(mac(answer('cursor.com', vpn, dictionary({ socks: '127.0.0.1:1080' }))), { kind: 'unsure', reason: 'domainUnsure' });
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', macSystem(() => answer('cursor.com', vpn, dictionary({}))).settings),
     { route: 'stop', reason: 'domainUnsure' });
-  // A suffix without the dot, a wildcard, or no domain at all.
-  assert.deepEqual(stop([{ domain: 'sor.com', https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
-  assert.deepEqual(stop([{ domain: '*cursor.com', https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
-  assert.deepEqual(stop([{ https: '127.0.0.1:1' }]), { route: 'stop', reason: 'domainUnsure' });
-  // A PAC for Cursor's domain.
-  assert.deepEqual(stop([{ domain: 'cursor.com', pac: true }]), { route: 'stop', reason: 'pac' });
-  // No list of its own: whether the top-level list applies is not documented.
-  const inherited = mac(scutil({ exceptions: ['cursor.com'], supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:1' }] }));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', inherited), { route: 'stop', reason: 'bypassUnsure' });
-  const ownList = mac(scutil({ exceptions: ['cursor.com'], supplemental: [{ domain: 'cursor.com', https: '127.0.0.1:1', exceptions: [] }] }));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', ownList), { route: 'proxy', proxy: 'http://127.0.0.1:1' });
-  // An empty domain covers every host.
-  assert.equal(stop([{ domain: '', https: '127.0.0.1:1', exceptions: [] }], 'https://api2.cursor.sh/').route, 'proxy');
 });
 
-test('macOS: the domain is read from __MATCH_DOMAIN__, as scutil prints it', () => {
-  // Shaped like `scutil --proxy` with a VPN that proxies one domain.
-  const recorded = ['<dictionary> {', '  ExceptionsList : <array> {', '    0 : *.local', '    1 : 169.254/16', '  }',
-    '  FTPPassive : 1', '  HTTPEnable : 0', '  HTTPSEnable : 0', '  ProxyAutoConfigEnable : 0', '  SOCKSEnable : 1',
-    '  SOCKSPort : 7891', '  SOCKSProxy : 127.0.0.1', '  __SCOPED__ : <dictionary> {', '    en0 : <dictionary> {',
-    '      ExceptionsList : <array> {', '        0 : *.local', '        1 : 169.254/16', '      }', '      FTPPassive : 1',
-    '      HTTPEnable : 0', '      HTTPSEnable : 0', '      ProxyAutoConfigEnable : 0', '      SOCKSEnable : 1',
-    '      SOCKSPort : 7891', '      SOCKSProxy : 127.0.0.1', '    }', '  }', '  __SUPPLEMENTAL__ : <array> {',
-    '    0 : <dictionary> {', '      HTTPEnable : 1', '      HTTPPort : 3128', '      HTTPProxy : 10.8.0.1', '      HTTPSEnable : 1',
-    '      HTTPSPort : 3128', '      HTTPSProxy : 10.8.0.1', '      __MATCH_DOMAIN__ : corp.example', '    }', '  }', '}', ''].join('\n');
-  const settings = mac(recorded);
-  assert.deepEqual(settings.domains.map(({ domain }) => domain), ['corp.example']);
-  assert.equal(settings.scoped, undefined, 'en0 equals the top level');
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', settings), { route: 'proxy', proxy: 'socks5://127.0.0.1:7891' });
-  assert.deepEqual(systemProxyRoute('https://git.corp.example/', settings), { route: 'proxy', proxy: 'http://10.8.0.1:3128' });
-  // Any other key is not a domain: such an entry may cover any host.
-  const otherKey = mac(recorded.replace('__MATCH_DOMAIN__', 'SupplementalMatchDomain'));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', otherKey), { route: 'stop', reason: 'domainUnsure' });
-});
-
-test('macOS: per-interface settings (__SCOPED__) that would proxy what the top level sends direct stop it', () => {
-  // The primary service has no proxy, another interface does: not sure which is used.
-  const split = mac(scutil({ scoped: { en0: {}, en1: { https: '127.0.0.1:7890' } } }));
-  assert.equal(split.kind, 'none');
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', split), { route: 'stop', reason: 'scopedUnsure' });
-  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => split }).block.reason, 'systemProxyScopedUnsure');
-  // Every interface as the top level: followed.
-  const same = mac(scutil({ https: '127.0.0.1:7890', scoped: { en0: { https: '127.0.0.1:7890' }, en1: { https: '127.0.0.1:7890' } } }));
-  assert.equal(same.scoped, undefined);
-  assert.equal(systemProxyRoute('https://cursor.com/', same).route, 'proxy');
-  // The top level proxies; an interface without one cannot make that a direct request.
-  const vpn = mac(scutil({ https: '127.0.0.1:7890', scoped: { en0: { https: '127.0.0.1:7890' }, utun4: { http: '10.8.0.1:3128' } } }));
-  assert.equal(vpn.scoped.length, 1);
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', vpn), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
-  // The top level surely bypasses it, an interface would proxy it.
-  const bypassed = mac(scutil({ https: '127.0.0.1:7890', exceptions: ['cursor.com'],
-    scoped: { en0: { https: '127.0.0.1:7890', exceptions: ['cursor.com'] }, en1: { https: '127.0.0.1:7891' } } }));
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', bypassed), { route: 'stop', reason: 'scopedUnsure' });
-  // An interface with no proxy at all is no reason to stop.
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', mac(scutil({ scoped: { en0: {}, utun4: {} } }))), { route: 'direct' });
+test('macOS: an answer without the host line is read as the top level, and any sign of other proxy settings stops it', () => {
+  // Plain `scutil --proxy` output (a scutil that ignored the host).
+  assert.equal(mac(scutil({ https: '127.0.0.1:7890' })).proxies.https, 'http://127.0.0.1:7890');
+  assert.deepEqual(mac(scutil({})), { kind: 'none' });
+  // Per-domain entries that would proxy (as `scutil -d --proxy` shows them).
+  assert.deepEqual(mac(scutil({ supplemental: [{ domain: 'corp.example', https: '10.8.0.1:3128' }] })), { kind: 'unsure', reason: 'domainUnsure' });
+  assert.deepEqual(mac(scutil({ supplemental: [{ domain: 'corp.example' }] })), { kind: 'none' }, 'no proxy in it');
+  // Per-interface or per-service settings that differ and would proxy.
+  assert.deepEqual(mac(scutil({ scoped: { en0: {}, en1: { https: '127.0.0.1:7890' } } })), { kind: 'unsure', reason: 'scopedUnsure' });
+  const services = scutil({}).replace(/}\n$/, '  __SERVICES__ : <dictionary> {\n    A1B2 : <dictionary> {\n      HTTPSEnable : 1\n'
+    + '      HTTPSPort : 8080\n      HTTPSProxy : 10.0.0.1\n    }\n  }\n}\n');
+  assert.deepEqual(mac(services), { kind: 'unsure', reason: 'scopedUnsure' });
+  // Interfaces equal to the top level, or without a proxy: the top level.
+  assert.equal(mac(scutil({ https: '127.0.0.1:7890', scoped: { en0: { https: '127.0.0.1:7890' }, en1: { https: '127.0.0.1:7890' } } })).kind, 'fixed');
+  assert.deepEqual(mac(scutil({ scoped: { en0: {}, utun4: {} } })), { kind: 'none' });
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => macSystem(() => scutil({ scoped: { en1: { https: '127.0.0.1:1' } } })).settings })
+    .block.reason, 'systemProxyScopedUnsure');
 });
 
 test('Windows: one address for every scheme, or one per scheme with SOCKS for the rest', () => {
@@ -295,9 +268,17 @@ test('the test hook hands over a recorded answer; 0 / 1 keep their meaning', t =
   const dir = tempDir(t);
   writeFileSync(join(dir, 'scutil.txt'), scutil({ https: '127.0.0.1:7890' }));
   writeFileSync(join(dir, 'reg.txt'), reg({ server: '127.0.0.1:7891' }));
+  const hosts = join(dir, 'hosts');
+  mkdirSync(hosts);
+  writeFileSync(join(hosts, 'cursor.com'), answer('cursor.com', dictionary({ https: '127.0.0.1:7892' })));
+  writeFileSync(join(hosts, 'default'), dictionary({}));
   const hooked = value => systemProxySettings({ platform: 'linux', env: { VIBE_USAGE_SYSTEM_PROXY: value },
     run: () => assert.fail('the system is not asked') });
-  assert.equal(hooked(`scutil:${join(dir, 'scutil.txt')}`).proxies.https, 'http://127.0.0.1:7890');
+  const config = (value, url = 'https://cursor.com/') => systemProxyConfigFor(url, hooked(value));
+  assert.equal(config(`scutil:${join(dir, 'scutil.txt')}`).proxies.https, 'http://127.0.0.1:7890');
+  assert.equal(config(`scutil:${hosts}`).proxies.https, 'http://127.0.0.1:7892');
+  assert.deepEqual(config(`scutil:${hosts}`, 'https://api2.cursor.sh/'), { kind: 'none' });
+  assert.equal(config(`scutil:${join(dir, 'missing')}`).kind, 'unreadable');
   assert.equal(hooked(`reg:${join(dir, 'reg.txt')}`).proxies.https, 'http://127.0.0.1:7891');
   assert.equal(hooked(`reg:${join(dir, 'missing.txt')}`).kind, 'unreadable');
   assert.deepEqual(hooked('0'), { kind: 'none' });
@@ -338,12 +319,12 @@ test('a host surely on the bypass list goes direct; one the readings disagree on
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['*.cursor.sh'])), 'direct');
   assert.equal(route('https://cursor.com/', settingsWith(['*'], 'windows')), 'direct');
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['*cursor*'], 'windows')), 'direct');
-  // A bare domain, a leading dot, `*.` over the domain itself, a wildcard on
-  // macOS other than a leading `*.` (a lone `*` included: macOS still proxies
-  // Cursor's hosts with it), a port or a scheme: the readings disagree.
+  // macOS: a lone `*` covers nothing; the system still proxies Cursor's hosts with it.
+  assert.equal(route('https://cursor.com/', settingsWith(['*'])), 'proxy');
+  assert.equal(route('https://api2.cursor.sh/', settingsWith(['*', 'localhost'])), 'proxy');
+  // A bare domain, a leading dot, `*.` over the domain itself, another
+  // wildcard on macOS, a port or a scheme: the readings disagree.
   const unsure = 'stop:bypassUnsure';
-  assert.equal(route('https://cursor.com/', settingsWith(['*'])), unsure);
-  assert.equal(route('https://api2.cursor.sh/', settingsWith(['*', 'localhost'])), unsure);
   assert.equal(route('https://api2.cursor.sh/', settingsWith(['cursor.sh'])), unsure);
   assert.equal(route('https://cursor.com/', settingsWith(['.cursor.com'])), unsure);
   assert.equal(route('https://cursor.com/', settingsWith(['*.cursor.com'])), unsure);
@@ -386,16 +367,16 @@ test('cursorRoute: proxy variables first, then the system proxy; the apps keep t
   // Bun cannot host the tunnel: a proxied route stops, an all-direct one does not.
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, versions: { bun: '1.3.14' }, ...at(fixed) }).block.reason, 'systemProxyBun');
   assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, versions: { bun: '1.3.14' }, ...at(settingsWith(['*'], 'windows')) }), {});
-  // macOS: a lone `*` stops it rather than sending Cursor direct.
-  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...at(settingsWith(['*'])) }).block.reason, 'systemProxyBypassUnsure');
-  // A per-domain setting that may or may not cover Cursor.
-  const domainUnsure = { kind: 'none', domains: [{ domain: 'sor.com', config: fixed }] };
-  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...at(domainUnsure) }).block.reason, 'systemProxyDomainUnsure');
-  // Proxies only for another domain: nothing to follow for Cursor.
-  assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {}, ...at({ kind: 'none', domains: [{ domain: 'corp.example', config: fixed }] }) }).fetch,
-    'function');
-  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, ...at({ kind: 'none', domains: [{ domain: 'corp.example', config: { kind: 'none' } }] }) }),
-    {});
+  // macOS: a lone `*` never sends Cursor direct.
+  assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {}, ...at(settingsWith(['*'])) }).fetch, 'function');
+  // macOS, answered per host: no proxy for any of them, a proxy for one, several that differ.
+  const perHost = answers => ({ systemProxy: () => macSystem(answers).settings });
+  const proxied = dictionary({ https: '127.0.0.1:7890' });
+  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, ...perHost(host => answer(host, dictionary({}))) }), {});
+  assert.equal(typeof cursorRoute(CURSOR_URLS, { env: {},
+    ...perHost({ 'cursor.com': answer('cursor.com', proxied), 'api2.cursor.sh': answer('api2.cursor.sh', dictionary({})) }) }).fetch, 'function');
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, ...perHost(host => answer(host, proxied, dictionary({ socks: '127.0.0.1:1' }))) })
+    .block.reason, 'systemProxyDomainUnsure');
   // An environment proxy this process cannot follow still stops it first.
   assert.equal(cursorRoute(CURSOR_URLS, { env: {}, blockFor: () => ({ reason: 'socks' }), ...at(fixed) }).block.reason, 'socks');
   // Desktop apps hand the system proxy over as variables: unchanged since 2026-11-25.
@@ -532,6 +513,13 @@ async function harness(t) {
     writeFileSync(path, text);
     return `${kind}:${path}`;
   };
+  /** macOS answers per host (`scutil --proxy <host>`), `default` for the rest. */
+  const systemHosts = answers => {
+    const dir = join(home, `system-proxy-${fixtures += 1}`);
+    mkdirSync(dir);
+    for (const [host, text] of Object.entries(answers)) writeFileSync(join(dir, host), text);
+    return `scutil:${dir}`;
+  };
   const baseEnv = {
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(https?|all|no)_proxy$/i.test(key)
       && !['NODE_USE_ENV_PROXY', 'NODE_OPTIONS', 'VIBE_USAGE_SURFACE', 'VIBE_USAGE_SURFACE_VERSION'].includes(key))),
@@ -552,7 +540,7 @@ async function harness(t) {
     return JSON.parse(stdout.trim().split('\n').pop());
   };
   const clear = () => { for (const list of Object.values(seen)) list.length = 0; };
-  return { home, seen, rows, apiPort, plainPort, httpProxyPort, socksPort, system, run, parse, clear };
+  return { home, seen, rows, apiPort, plainPort, httpProxyPort, socksPort, system, systemHosts, run, parse, clear };
 }
 
 async function writeTokenDb(dbPath) {
@@ -845,32 +833,33 @@ test('background-style sync: follows the system proxy, pauses on PAC while other
   assert.equal(backend.requests, requests);
 });
 
-test('sync: a macOS proxy set only for Cursor\'s domain is followed; one for another domain is not', async t => {
+test('sync: macOS per-domain proxies follow the system\'s own answer for Cursor\'s host', async t => {
   const h = await harness(t);
   const proxy = `127.0.0.1:${h.httpProxyPort}`;
-  const cursorDomain = WEB_HOST.split('.').slice(1).join('.');
-  // Nothing at the top level; the per-domain entry covers cursor.com's stand-in.
-  const followed = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('scutil',
-    scutil({ supplemental: [{ domain: 'corp.example', https: '10.8.0.1:3128', exceptions: [] }, { domain: cursorDomain, https: proxy, exceptions: [] }] })) });
+  // Only Cursor's domain has a proxy (a VPN's per-domain entry): the system
+  // answers with it for cursor.com's host, with no proxy for anything else.
+  const followed = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.systemHosts({ [WEB_HOST]: answer(WEB_HOST, dictionary({ https: proxy })),
+    default: dictionary({}) }) });
   assert.deepEqual(followed, READ_ONE);
   assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line === `http CONNECT ${WEB_HOST}:443`), h.seen.proxy.join('\n'));
   assert.equal(h.seen.proxy.length, h.seen.web.length);
 
-  // Another domain only: direct, as the system sends it (the loopback stand-in counts it).
+  // The per-domain proxy is for another domain: no proxy for Cursor's host,
+  // direct as the system sends it (the loopback stand-in counts it).
   h.clear();
   const web = `http://127.0.0.1:${h.plainPort}`;
   const direct = await h.parse({ CURSOR_WEB_BASE_URL: web,
-    VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', scutil({ supplemental: [{ domain: 'corp.example', http: proxy, https: proxy, exceptions: [] }] })) });
+    VIBE_USAGE_SYSTEM_PROXY: h.systemHosts({ '127.0.0.1': answer('127.0.0.1', dictionary({})), default: dictionary({}) }) });
   assert.deepEqual(direct, READ_ONE);
   assert.ok(h.seen.plain.length > 0);
   assert.deepEqual(h.seen.proxy, []);
 
-  // A domain that may or may not cover it (a suffix without the dot): nothing sent.
+  // Two matching settings that differ: nothing sent.
   h.clear();
-  const unsure = await h.parse({ CURSOR_WEB_BASE_URL: web,
-    VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', scutil({ supplemental: [{ domain: '7.0.0.1', http: proxy, https: proxy, exceptions: [] }] })) });
+  const unsure = await h.parse({ CURSOR_WEB_BASE_URL: web, VIBE_USAGE_SYSTEM_PROXY: h.systemHosts({
+    '127.0.0.1': answer('127.0.0.1', dictionary({ http: proxy, https: proxy }), dictionary({ socks: '127.0.0.1:1' })) }) });
   assert.equal(unsure.skipped, true);
-  assert.match(unsure.warnings[0], /按域名生效的设置/);
+  assert.match(unsure.warnings[0], /多份按域名生效的设置/);
   assert.equal(classifyWarning(unsure.warnings[0]), 'proxy_unsupported');
   assert.deepEqual(h.seen, { web: [], api: [], plain: [], proxy: [] });
 });
