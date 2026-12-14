@@ -118,6 +118,7 @@ const RULES = [
   ['read_failed', new RegExp([
     'cannot read',
     'cannot stat',
+    'kiro: failed to read the ',
     '无法读取',
     '读取失败',
     'dsh: skipping',

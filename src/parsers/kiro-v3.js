@@ -17,6 +17,9 @@ function findSessions(root) {
     if (workspace === 'cli') continue;
     const workspaceDir = join(root, workspace);
     for (const id of childDirectories(workspaceDir)) {
+      // Kiro imports a resumed v2 chat into cli_<uuid>_<suffix>. Its
+      // imported replies can carry the import time instead of the call time.
+      // Skip that entire copy, including later turns: no safe boundary yet.
       if (!id.startsWith('sess_')) continue;
       const dir = join(workspaceDir, id);
       const meta = readJsonSafe(join(dir, 'session.json'));
