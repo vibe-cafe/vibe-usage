@@ -187,6 +187,12 @@ test('macOS: per-domain settings come with the system\'s own answer for the host
   // (checked against the system's own answer in review).
   assert.deepEqual(mac(answer('cursor.com', dictionary({ https: '127.0.0.1:7890', exceptions: ['other.example'] }))).bypass.entries,
     ['other.example']);
+  // Spaces around a bypass entry, as `scutil` prints them, are kept: whether
+  // macOS trims them is not documented.
+  const spaced = 'server = cursor.com\n\nproxy #1\n<dictionary> {\n  ExceptionsList : <array> {\n    0 : cursor.com \n  }\n'
+    + '  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}\n';
+  assert.deepEqual(mac(spaced).bypass.entries, ['cursor.com ']);
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', macSystem(() => spaced).settings), { route: 'stop', reason: 'bypassUnsure' });
   // Several matching dictionaries: the same ones are used; different ones cannot be told apart.
   assert.equal(mac(answer('cursor.com', vpn, vpn)).kind, 'fixed');
   assert.deepEqual(mac(answer('cursor.com', vpn, dictionary({ socks: '127.0.0.1:1080' }))), { kind: 'unsure', reason: 'domainUnsure' });
@@ -619,6 +625,22 @@ test('sync: Billing V2 and the web events fallback go through the system proxy t
   assert.ok(h.seen.web.every(({ cookie }) => cookie));
   assert.equal(h.seen.proxy.length, h.seen.web.length);
   assert.ok(h.seen.proxy.every(line => line === `http CONNECT ${WEB_HOST}:443`), h.seen.proxy.join('\n'));
+});
+
+test('sync: a request the system sends direct does not blame the system proxy when it fails', async t => {
+  const h = await harness(t);
+  const port = await deadPort();
+  const proxy = `127.0.0.1:${h.httpProxyPort}`;
+  // https to a closed port; the system has a proxy, but not for this request.
+  for (const answer of [scutil({ http: proxy }), scutil({ https: proxy, exceptions: ['127.0.0.1'] })]) {
+    h.clear();
+    const result = await h.parse({ CURSOR_WEB_BASE_URL: `https://127.0.0.1:${port}`, VIBE_USAGE_SYSTEM_PROXY: h.system('scutil', answer) });
+    assert.equal(result.skipped, true);
+    assert.equal(classifyWarning(result.warnings[0]), 'network_failed');
+    assert.doesNotMatch(result.warnings[0], /已按系统代理连接/);
+    assert.match(result.warnings[0], /请检查终端网络和代理配置/);
+    assert.deepEqual(h.seen.proxy, []);
+  }
 });
 
 test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass send nothing and say why', async t => {

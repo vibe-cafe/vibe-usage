@@ -126,7 +126,9 @@ const SYSTEM_PROXY_BLOCKS = Object.freeze({
  * How this run sends its Cursor requests to `urls` (network-privacy principle
  * rules 1 and 2; #218, plan B approved by the maintainer 2026-12-14):
  *   `{ block }` -- not sent; `reason`, English `message`, Chinese `notice`;
- *   `{ fetch }` -- send with this fetch, which follows the system proxy;
+ *   `{ fetch, proxied }` -- send with this fetch, which follows the system
+ *                  proxy; `proxied(url)` tells whether a request to `url`
+ *                  goes through a proxy or direct, as the system sends it;
  *   `{}`        -- send with the caller's own fetch (the environment's proxy
  *                  through `env-proxy.js`, or no proxy at all).
  * `signIn` is the kind of sign-in the requests carry (`resolveCursorLogin()`:
@@ -172,6 +174,7 @@ export function cursorRoute(urls, {
         return hop.route === 'proxy' ? hop.proxy : null;
       },
     }),
+    proxied: url => systemProxyRoute(url, settings).route === 'proxy',
   };
 }
 
