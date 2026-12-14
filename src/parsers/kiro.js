@@ -454,6 +454,7 @@ async function readCliSessionEntries(sessionsDir, fileName) {
   try { mtime = statSync(filePath).mtime; } catch { mtime = new Date(); }
 
   const events = [];
+  const promptIds = [];
   const rl = createInterface({
     input: createReadStream(filePath, { encoding: 'utf-8' }),
     crlfDelay: Infinity,
@@ -461,10 +462,18 @@ async function readCliSessionEntries(sessionsDir, fileName) {
   for await (const raw of rl) {
     const line = raw.trim();
     if (!line) continue;
-    try { events.push(JSON.parse(line)); } catch { /* skip malformed line */ }
+    try {
+      const event = JSON.parse(line);
+      if (event?.kind === 'Prompt') promptIds.push(event.data?.message_id);
+      events.push(event);
+    } catch {
+      // Still estimate readable v2 calls, but don't infer a cross-store join.
+      promptIds.push(null);
+    }
   }
 
-  return cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime });
+  const entries = cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime });
+  return { entries, promptIds };
 }
 
 // Pure state machine over a Kiro CLI session's ordered events. Exposed for tests.
@@ -549,8 +558,8 @@ async function readCliSessionStreamEntries(dir) {
   }
   for (const name of files) {
     try {
-      const entries = await readCliSessionEntries(dir, name);
-      if (entries.length) sessions.set(name.slice(0, -6), entries);
+      const session = await readCliSessionEntries(dir, name);
+      if (session.entries.length) sessions.set(name.slice(0, -6), session);
     } catch {
       // skip unreadable / concurrently rotated session
     }
@@ -742,15 +751,15 @@ export async function parse() {
   const v2Dir = getKiroCliSessionsDir();
   const sessions = await readCliSessionStreamEntries(v2Dir);
   if (override && v2Dir) {
-    for (const [id, entries] of await readCliSessionStreamEntries(join(v2Dir, 'cli'))) {
-      if (!sessions.has(id)) sessions.set(id, entries);
+    for (const [id, session] of await readCliSessionStreamEntries(join(v2Dir, 'cli'))) {
+      if (!sessions.has(id)) sessions.set(id, session);
     }
   }
-  for (const [id, entries] of await readKiroV3Sessions(sessionRoot, estTokens, IMAGE_TOKENS, getKiroCliSystemOverheadTokens())) {
-    if (!sessions.has(id)) sessions.set(id, entries);
-  }
+  const v3 = await readKiroV3Sessions(sessionRoot, estTokens, IMAGE_TOKENS, getKiroCliSystemOverheadTokens(), sessions);
 
-  const entries = Array.from(sessions.values()).flat();
+  const native = Array.from(sessions.values()).flatMap(session => session.entries);
+  if (native.length && !v3.size) return { buckets: aggregateToBuckets(native), sessions: [] };
+
   const archived = readArchivedConversations(getKiroSessionsDir());
   let conversations = archived;
   let dbReadFailed = false;
@@ -758,7 +767,7 @@ export async function parse() {
   try {
     conversations = [...archived, ...readCliDbConversations(getKiroCliDbPath())];
   } catch (err) {
-    if (!entries.length && !archived.length) {
+    if (!v3.size && !archived.length) {
       if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Kiro CLI');
       throw err;
     }
@@ -766,10 +775,18 @@ export async function parse() {
     // buckets we could only confirm by reading the database successfully.
     dbReadFailed = true;
   }
-  const fallback = conversationsToEstimateEntries(conversations.filter(c => !sessions.has(c.conversation_id)));
-  if (entries.length || fallback.length) {
+  // Keep the shipped v2 > archive/SQLite fallback: backfilling legacy
+  // sessions alongside v2 would expose previously hidden full paths. Even
+  // then, don't re-upload a possible old legacy key under a v3 basename.
+  const entries = native.length ? native : conversationsToEstimateEntries(conversations);
+  const legacyIds = new Set(conversations.filter(c => c.value?.history?.length).map(c => c.conversation_id));
+  for (const [id, calls] of v3) {
+    if (legacyIds.has(id)) continue;
+    for (const entry of calls) entries.push(entry);
+  }
+  if (entries.length) {
     return {
-      buckets: aggregateToBuckets(entries.concat(fallback)),
+      buckets: aggregateToBuckets(entries),
       sessions: [],
       ...(dbReadFailed ? { skipped: true, warnings: ['kiro: failed to read the legacy session database.'] } : {}),
     };

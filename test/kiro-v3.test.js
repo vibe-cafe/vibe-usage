@@ -90,7 +90,7 @@ test('Kiro v3 replays retained calls by date and counts one response with parall
   assert.deepEqual(await parse(), result);
 });
 
-test('Kiro v3, flat v2 and archive-only sessions share one local snapshot', async t => {
+test('Kiro keeps native v2 and independent v3 without exposing backfilled archive paths', async t => {
   const { sessions, archives } = fixture(t);
   const timestamp = '2026-10-30T10:05:00Z';
   writeSession(sessions, 'workspace', 'sess_v3', [
@@ -106,7 +106,7 @@ test('Kiro v3, flat v2 and archive-only sessions share one local snapshot', asyn
     { kind: 'AssistantMessage', data: { content: [{ kind: 'thinking', data: { text: 'efgh', modelId: 'claude-sonnet-4.5' } }] } },
   ].map(row => JSON.stringify(row)).join('\n'));
 
-  for (const id of ['classic', 'sess_v3', 'archive-only']) {
+  for (const id of ['classic', 'archive-only']) {
     writeFileSync(join(archives, `${id}.json`), JSON.stringify({
       conversation_id: id,
       cwd: '/fixtures/archive',
@@ -120,8 +120,68 @@ test('Kiro v3, flat v2 and archive-only sessions share one local snapshot', asyn
   assert.deepEqual(result.buckets.map(({ model, inputTokens, totalTokens }) => [model, inputTokens, totalTokens]), [
     ['claude-sonnet-4.5', 1, 2],
     ['kiro-token-estimate', 2, 4],
-    ['claude-opus-4.5', 2, 2],
   ]);
+});
+
+test('Kiro never re-keys shipped archive history under a v3 basename, even if v2 later appears', async t => {
+  const { sessions, archives } = fixture(t);
+  const timestamp = '2026-10-30T10:05:00Z';
+  const id = 'sess_archive';
+  writeFileSync(join(archives, id + '.json'), JSON.stringify({
+    conversation_id: id,
+    cwd: '/fixtures/project',
+    value: { history: [{
+      user: { text: 'abcdefgh' },
+      request_metadata: { request_start_timestamp_ms: Date.parse(timestamp), model_id: 'claude-opus-4.5' },
+    }] },
+  }));
+  const shipped = await parse();
+  assert.deepEqual(shipped.buckets.map(b => b.project), ['/fixtures/project']);
+  writeSession(sessions, 'workspace', id, [
+    event('u', timestamp, 'user', { content: 'abcdefgh' }),
+    event('a', timestamp, 'assistant', { content: 'ijklmnop' }),
+    event('done', timestamp, 'turn_end'),
+  ]);
+  assert.deepEqual(await parse(), shipped);
+  writeFileSync(join(sessions, 'other.jsonl'), [
+    { kind: 'Prompt', data: { meta: { timestamp: Date.parse(timestamp) / 1000 } } },
+    { kind: 'AssistantMessage', data: { content: [{ kind: 'text', data: 'abcd' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  assert.deepEqual((await parse()).buckets.map(b => b.project), ['unknown']);
+});
+
+test('Kiro requires an ordered, unambiguous prompt overlap and keeps every tool round on its own side', async t => {
+  const { sessions } = fixture(t);
+  const id = 'sess_resume';
+  const timestamp = '2026-10-30T10:05:00Z';
+  const v2 = ids => writeFileSync(join(sessions, id + '.jsonl'), ids.flatMap(message_id => [
+    { kind: 'Prompt', data: { message_id, meta: { timestamp: Date.parse(timestamp) / 1000 } } },
+    { kind: 'AssistantMessage', data: { content: [{ kind: 'text', data: 'abcd' }] } },
+  ]).map(row => JSON.stringify(row)).join('\n'));
+  const v3 = ids => writeSession(sessions, 'workspace', id, ids.flatMap((prompt, i) => {
+    // Different timestamps and content from v2; only the prompt IDs can match.
+    const at = '2026-10-31T1' + i + ':05:00Z';
+    return [
+      event(prompt, at, 'user', { content: 'abcd' }),
+      event('first' + i, at, 'assistant', { content: 'efgh' }),
+      event('tool' + i, at, 'tool_result', { content: 'ijkl' }),
+      event('last' + i, at, 'assistant', { content: 'mnop' }),
+      event('end' + i, at, 'turn_end'),
+    ];
+  }));
+  v2(['a', 'b']);
+  const before = await parse();
+  for (const ids of [['c'], ['a', 'c'], ['b', 'a'], ['b', 'c', 'a'], ['b', 'c', 'c'], ['b', ' '], ['b', ' a '], ['b', null]]) {
+    v3(ids);
+    assert.deepEqual(await parse(), before, JSON.stringify(ids));
+  }
+  v3(['a', 'b', 'c', 'd']);
+  assert.deepEqual((await parse()).buckets.map(b => [b.project, b.totalTokens]), [
+    ['unknown', 2], ['project', 4], ['project', 4],
+  ]);
+  v2(['a', 'b', 'b']);
+  v3(['b', 'c']);
+  assert.deepEqual((await parse()).buckets.map(b => b.project), ['unknown']);
 });
 
 test('an unreadable legacy database preserves native usage and existing sync state', async t => {

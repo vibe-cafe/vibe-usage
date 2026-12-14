@@ -39,6 +39,8 @@ function findSessions(root) {
 async function readSession({ path, meta, size }, estimateTokens, imageTokens, overhead) {
   const project = projectFromCwd(meta.workspacePaths?.[0] || meta.rootPaths?.[0] || meta.cwd);
   const calls = [];
+  const promptIds = [];
+  let promptId;
   const seen = new Set();
   const contextBefore = new Map();
   let pendingInput = 0;
@@ -63,7 +65,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
         outputTokens,
         reasoningOutputTokens,
         cachedInputTokens,
-      } });
+      }, promptId: call.promptId });
     }
     cumulative += callTokens();
     call = null;
@@ -73,11 +75,17 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
   const lines = createInterface({ input, crlfDelay: Infinity });
   for await (const line of lines) {
     let row;
-    try { row = JSON.parse(line); } catch { continue; }
+    try { row = JSON.parse(line); } catch {
+      if (line.trim()) promptIds.push(null);
+      continue;
+    }
     const payload = row?.payload;
     if (!payload) continue;
     const timestamp = typeof row.timestamp === 'string' ? new Date(row.timestamp) : null;
-    if (!timestamp || !Number.isFinite(timestamp.getTime())) continue;
+    if (!timestamp || !Number.isFinite(timestamp.getTime())) {
+      if (payload.type === 'user') promptIds.push(null);
+      continue;
+    }
     const key = typeof row.id === 'string' ? `${row.id}|${row.timestamp}` : null;
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
@@ -87,6 +95,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       flush();
       const boundary = payload.effectiveFromMessageId;
       cumulative = contextBefore.get(boundary) ?? 0;
+      promptId = undefined;
       pendingInput = 0;
       // Checkpoints in the removed suffix can no longer be rewind targets.
       let removed = !contextBefore.has(boundary);
@@ -106,13 +115,20 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
     }
 
     if (payload.type === 'user' || payload.type === 'tool_result') {
+      if (payload.type === 'user') {
+        promptId = row.id;
+        promptIds.push(promptId);
+      }
       pendingInput += estimateTokens(payload.content) + (Array.isArray(payload.images) ? payload.images.length * imageTokens : 0);
       if (call) call.receivedInput = true;
       continue;
     }
     if (payload.type === 'turn_start' || payload.type === 'turn_end' || payload.type === 'usage_summary') {
       flush();
-      if (payload.type !== 'turn_start') pendingInput = 0;
+      if (payload.type !== 'turn_start') {
+        promptId = undefined;
+        pendingInput = 0;
+      }
       continue;
     }
     if (payload.type !== 'assistant' && payload.type !== 'tool_call') continue;
@@ -125,7 +141,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
     }
     if (!call) {
       call = {
-        key, timestamp, executionId, responseMessageId, inputTokens: pendingInput,
+        key, timestamp, executionId, responseMessageId, promptId, inputTokens: pendingInput,
         outputTokens: 0, reasoningOutputTokens: 0, signatureTokens: 0, receivedInput: false,
       };
       pendingInput = 0;
@@ -147,26 +163,48 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
   }
   // A transcript can still be growing. Wait for a closing boundary before
   // assigning a bucket to a tail whose Reasoning row might arrive later.
-  return calls;
+  return { calls, promptIds };
 }
 
-export async function readKiroV3Sessions(root, estimateTokens, imageTokens, overhead) {
+// Only an exact v2 suffix / v3 prefix of user-message IDs establishes a
+// continuation. A shared session ID alone, text and timestamps do not. Keep
+// every call (including tool rounds) of an overlapping prompt on its v2 key.
+function continuationIds(previous, current) {
+  const prior = new Set(previous);
+  const valid = id => typeof id === 'string' && id.length > 0 && id.trim() === id;
+  if (!previous.every(valid) || !current.every(valid) ||
+      prior.size !== previous.length || new Set(current).size !== current.length) return new Set();
+
+  const start = previous.indexOf(current[0]);
+  if (start === -1) return new Set();
+  const overlap = previous.length - start;
+  if (overlap >= current.length) return new Set();
+  for (let i = 0; i < overlap; i++) {
+    if (previous[start + i] !== current[i]) return new Set();
+  }
+  const tail = current.slice(overlap);
+  return tail.some(id => prior.has(id)) ? new Set() : new Set(tail);
+}
+
+export async function readKiroV3Sessions(root, estimateTokens, imageTokens, overhead, v2Sessions) {
   const sessions = new Map();
   const seenCalls = new Set();
   for (const session of findSessions(root)) {
     if (sessions.has(session.id)) continue;
-    let calls;
+    let history;
     try {
-      calls = await readSession(session, estimateTokens, imageTokens, overhead);
+      history = await readSession(session, estimateTokens, imageTokens, overhead);
     } catch {
       continue;
     }
-    if (!calls.length) continue;
+    if (!history.calls.length) continue;
+    const previous = v2Sessions?.get(session.id);
+    const keep = previous && continuationIds(previous.promptIds, history.promptIds);
     const entries = [];
-    for (const { key, entry } of calls) {
+    for (const { key, entry, promptId } of history.calls) {
       if (key && seenCalls.has(key)) continue;
       if (key) seenCalls.add(key);
-      entries.push(entry);
+      if (!keep || keep.has(promptId)) entries.push(entry);
     }
     sessions.set(session.id, entries);
   }
