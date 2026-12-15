@@ -58,7 +58,9 @@ export function calibrateKiroContext(snapshot, model, previous, textInput, textH
   // Only a drop from the last measured occupancy signals a reset. Text
   // estimates in the gap may overshoot, but were already counted as input.
   let reusable = 0;
-  if ((!previous || previous.model === model) && !(previous?.total > total)) {
+  // The first known model is not a switch. Earlier unlabeled calls already
+  // contributed their visible text, even if they had no occupancy reading.
+  if ((!previous?.model || previous.model === model) && !(previous?.total > total)) {
     reusable = previous?.total == null ? textHistory : previous.total + (previous.gapInput ?? 0);
   }
   const cachedInputTokens = Math.min(reusable, Math.max(0, total - textInput));
@@ -68,7 +70,7 @@ export function calibrateKiroContext(snapshot, model, previous, textInput, textH
 function concreteModel(id) {
   if (typeof id !== 'string') return undefined;
   const model = id.trim().replace(/^qdev::/i, '');
-  return model && !/^auto$/i.test(model) ? model : undefined;
+  return model && !/^(?:[^:]+::)*auto$/i.test(model) ? model : undefined;
 }
 
 export function estimateKiroInput(snapshot, callModel, previous, textInput, textHistory, overhead, timestamp) {
@@ -77,8 +79,9 @@ export function estimateKiroInput(snapshot, callModel, previous, textInput, text
   const contextModel = model ?? recordedModel;
   const switched = Boolean(contextModel && previous?.model && contextModel !== previous.model);
   const conflicting = model && recordedModel && model !== recordedModel;
-  const calibrated = conflicting ? null : calibrateKiroContext(snapshot, contextModel,
-    contextModel ? previous : null, textInput, contextModel ? textHistory : 0, timestamp);
+  // A window alone cannot tell us which model owns the occupancy.
+  const calibrated = conflicting || !contextModel ? null :
+    calibrateKiroContext(snapshot, contextModel, previous, textInput, textHistory, timestamp);
 
   // A different model still receives the transcript. Without a matched
   // snapshot, estimate those tokens as fresh input on its first request.
@@ -87,7 +90,7 @@ export function estimateKiroInput(snapshot, callModel, previous, textInput, text
   // fresh input, not outputs or cached history, even for an unlabeled tool
   // call. Before the first measurement, textHistory already covers it.
   const carried = !switched && !conflicting ? previous?.total : undefined;
-  const measured = contextModel ? calibrated?.total : undefined;
+  const measured = calibrated?.total;
   return {
     model: contextModel ?? previous?.model,
     total: measured ?? carried,

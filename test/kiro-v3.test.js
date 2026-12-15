@@ -586,3 +586,54 @@ test('v3 an unlabeled tool iteration does not erase or inherit the last measured
     [reasoningModelId, 13_359, 0], ['kiro-token-estimate', 30_000, 3], [reasoningModelId, 242, 43_359],
   ]);
 });
+
+test('v3 unlabeled and auto calls use text even when the context window is recorded', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-08T15:01:00Z';
+  const content = 'abcd'.repeat(100);
+  const rows = [];
+  for (let i = 0; i < 5; i++) {
+    const executionId = 'turn-' + i;
+    rows.push(
+      event('u' + i, timestamp, 'user', { content }),
+      event('a' + i, timestamp, 'assistant', { executionId, content,
+        ...(i % 2 ? { operationType: 'Reasoning', reasoningModelId: 'qdev::auto' } : { operationType: 'Say' }) }),
+      event('s' + i, timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+        value: { usagePercentage: 5 + i / 10, contextWindowTokens: 200_000 } }),
+      event('end' + i, timestamp, 'turn_end'),
+    );
+  }
+  writeSession(sessions, 'workspace', 'sess_auto', rows);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens]), [
+    ['kiro-token-estimate', 500, 2_000],
+  ]);
+});
+
+test('v3 first model label after two tool calls reuses their text history', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-08T15:01:00Z';
+  const executionId = 'shared';
+  const reasoningModelId = 'claude-sonnet-5.5';
+  const content = 'abcd'.repeat(100);
+  const tool = { executionId, toolName: 'read', args: {} };
+  for (const labeled of [false, true]) {
+    const say = { executionId, operationType: 'Say', content, reasoningModelId: labeled ? reasoningModelId : undefined };
+    writeSession(sessions, 'workspace', 'sess_late_model', [
+      event('user', timestamp, 'user', { content }),
+      event('say1', timestamp, 'assistant', say),
+      event('tool1', timestamp, 'tool_call', tool),
+      event('result1', timestamp, 'tool_result', { executionId, content: 'abcd'.repeat(30_000) }),
+      event('say2', timestamp, 'assistant', say),
+      event('tool2', timestamp, 'tool_call', tool),
+      event('result2', timestamp, 'tool_result', { executionId, content }),
+      event('r3', timestamp, 'assistant', { executionId, operationType: 'Reasoning', reasoningModelId, content }),
+      event('s3', timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+        value: { usagePercentage: 4.0302, contextWindowTokens: 1_000_000 } }),
+      event('done', timestamp, 'turn_end'),
+    ]);
+    const { buckets } = await parse();
+    const sum = key => buckets.reduce((n, b) => n + b[key], 0);
+    assert.deepEqual([sum('inputTokens'), sum('cachedInputTokens')], [40_100, 30_503]);
+  }
+});

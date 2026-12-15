@@ -149,3 +149,21 @@ test('Kiro v2 calibrates only the response identified by both turn and message i
     [timestamp * 1000, 9996, 4, 2],
   ]);
 });
+
+test('v2 auto with a recorded window still counts text, not the full context on each turn', () => {
+  const model = 'auto';
+  const content = [{ kind: 'text', data: 'abcd'.repeat(100) }];
+  const events = [];
+  const snapshots = new Map();
+  for (let i = 0; i < 5; i++) {
+    const promptId = 'p' + i;
+    const replyId = 'r' + i;
+    events.push({ kind: 'Prompt', data: { message_id: promptId, content } },
+      { kind: 'AssistantMessage', data: { message_id: replyId, content } });
+    snapshots.set(replyId, { promptId, model, usagePercentage: 5 + i / 10, contextWindowTokens: 200_000 });
+  }
+  const entries = cliEventsToEntries(events, { model, snapshots });
+  assert.deepEqual(entries.map(e => [e.inputTokens, e.cachedInputTokens]), [
+    [100, 0], [100, 200], [100, 400], [100, 600], [100, 800],
+  ]);
+});
