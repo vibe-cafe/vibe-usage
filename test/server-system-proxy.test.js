@@ -361,11 +361,18 @@ test('PAC: a terminal quota read (ZCode) carries its key only through the proxy 
     assert.deepEqual(h.seen.proxy, [expected], body);
     assert.deepEqual(h.seen.plain, []);
   }
-  // An `HTTPS` address built at run time: the read pauses, nothing is sent.
-  const paused = await read(`function FindProxyForURL(url, host) { var a = "${h.httpProxy}"; return "HTTPS " + a + "; DIRECT"; }`);
-  assert.equal(paused.status, 'unsupported');
-  assert.equal(paused.pauseReason, 'proxyUnsupported');
-  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] });
+  // An `HTTPS` address built at run time, whole or only its port: the read pauses, nothing is sent.
+  const [proxyHost, proxyPort] = h.httpProxy.split(':');
+  for (const body of [
+    `function FindProxyForURL(url, host) { var a = "${h.httpProxy}"; return "HTTPS " + a + "; DIRECT"; }`,
+    `function FindProxyForURL(url, host) { var port = ${proxyPort}; return "HTTPS ${proxyHost}:" + port + "; DIRECT"; }`,
+    `function FindProxyForURL(url, host) { var port = ${proxyPort}; return \`HTTPS ${proxyHost}:\${port}; DIRECT\`; }`,
+  ]) {
+    const paused = await read(body);
+    assert.equal(paused.status, 'unsupported', body);
+    assert.equal(paused.pauseReason, 'proxyUnsupported');
+    assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, body);
+  }
 });
 
 test('the system evaluator: first answer, SOCKS, DIRECT, and anything else not worked out', () => {
@@ -465,7 +472,7 @@ test('the background service retries after 1, 2 and 5 minutes when the system pr
       if (current.fails === 'server') throw Object.assign(new Error('HTTP 500'), { statusCode: 500 });
       if (current.fails === 'unauthorized') throw new Error('UNAUTHORIZED');
     },
-    // The fifth-to-last: a tunnel failed in the round, then the server rejected the key.
+    // The second to last round: a tunnel failed in it, then the server rejected the key.
     trouble: () => current?.fails === 'proxy' || current?.trouble === true,
     sleep: async ms => { delays.push(ms); if (!rounds.length) throw done; },
     log: () => {},
@@ -599,6 +606,14 @@ test('the keyword rewrite: SOCKS5 and HTTPS entries, `https:` left alone, addres
     .replace('\\"SOCKS5 f:1', '\\"SOCKS f:1')
     .replace('"HTTPS " + host', '"PROXY " + host'));
   assert.deepEqual(kept.marks, { tls: [], plain: ['127.0.0.1:7890'], tlsUnknown: true });
+  // An address ending in `:`, or one that ends the literal while the script adds to it, is not whole.
+  for (const source of ['return "HTTPS 127.0.0.1:" + port;', 'return `HTTPS 127.0.0.1:${port}; DIRECT`;',
+    'return "HTTPS proxy" + ".example:443";']) {
+    assert.deepEqual(rewritePacScript(source).marks, { tls: [], plain: [], tlsUnknown: true }, source);
+  }
+  // A whole address, or one without a port that ends the script's answer: as written.
+  assert.deepEqual(rewritePacScript('return "HTTPS proxy.example";').marks, { tls: ['proxy.example'], plain: [], tlsUnknown: false });
+  assert.deepEqual(rewritePacScript('return "HTTPS p:443; DIRECT" + x;').marks, { tls: ['p:443'], plain: [], tlsUnknown: false });
   // An address the script builds after `HTTPS`: no HTTP proxy answer can be trusted.
   assert.deepEqual(pacEvaluator({ evaluate: (_, urls) => ({ answers: urls.map(() => [{ kind: 'http', host: 'q', port: 3128 }]),
     marks: { tls: [], plain: ['q:3128'], tlsUnknown: true } }) }).route({ kind: 'pac', url: 'x' }, 'https://a.example/'),
@@ -627,6 +642,9 @@ const SCRIPT_CASES = [
   ['function FindProxyForURL(url, host) { var a = "127.0.0.1:1080"; return "SOCKS5 " + a + "; DIRECT"; }',
     { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
   ['function FindProxyForURL(url, host) { var a = "127.0.0.1:8443"; return "HTTPS " + a + "; DIRECT"; }', { route: 'stop', reason: 'pac' }],
+  // Only the port built at run time: the address is not whole either (GPT-6.3 Astra).
+  ['function FindProxyForURL(url, host) { var port = 8443; return "HTTPS 127.0.0.1:" + port + "; DIRECT"; }', { route: 'stop', reason: 'pac' }],
+  ['function FindProxyForURL(url, host) { var port = 8443; return `HTTPS 127.0.0.1:${port}; DIRECT`; }', { route: 'stop', reason: 'pac' }],
   ['function FindProxyForURL(url, host) {\n  // HTTPS 10.0.0.1:443 in a comment is not an entry\n'
     + '  if (/^https? "x/.test(url)) return "DIRECT";\n  return `SOCKS5 127.0.0.1:${1000 + 80}; DIRECT`;\n}', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
 ];

@@ -85,10 +85,12 @@ const PAC_PATTERNS = Object.freeze({
 const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'instanceof']);
 
 /**
- * The string literals of a JavaScript source: `[start, end)` of each one's
- * contents ('…', "…", and the text parts of `…` around `${…}`). Comments,
- * regular-expression literals, identifiers, property names and expressions
- * are skipped. The Windows helper's `Literals()` is the same scanner.
+ * The string literals of a JavaScript source: `[start, end, continued]` of
+ * each one's contents ('…', "…", and the text parts of `…` around `${…}`);
+ * `continued` when the script adds something right after it (a `${…}` in a
+ * template, or a `+` after the literal). Comments, regular-expression
+ * literals, identifiers, property names and expressions are skipped. The
+ * Windows helper's `Literals()` is the same scanner.
  */
 export function pacStringLiterals(source) {
   const text = String(source);
@@ -99,12 +101,18 @@ export function pacStringLiterals(source) {
   let start = 0;
   let last = ''; // the last token of code: a punctuation character or a word
   let i = 0;
+  // Whether the next character that is not a space, after `from`, is a `+`.
+  const plusAfter = from => {
+    let k = from;
+    while (k < n && /\s/.test(text[k])) k += 1;
+    return text[k] === '+';
+  };
   while (i < n) {
     const c = text[i];
     if (inTemplate) {
       if (c === '\\') { i += 2; continue; }
-      if (c === '`') { literals.push([start, i]); inTemplate = false; last = '`'; i += 1; continue; }
-      if (c === '$' && text[i + 1] === '{') { literals.push([start, i]); templates.push(0); inTemplate = false; last = '{'; i += 2; continue; }
+      if (c === '`') { literals.push([start, i, plusAfter(i + 1)]); inTemplate = false; last = '`'; i += 1; continue; }
+      if (c === '$' && text[i + 1] === '{') { literals.push([start, i, true]); templates.push(0); inTemplate = false; last = '{'; i += 2; continue; }
       i += 1;
       continue;
     }
@@ -113,7 +121,7 @@ export function pacStringLiterals(source) {
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < n && text[j] !== c && text[j] !== '\n') j += text[j] === '\\' ? 2 : 1;
-      literals.push([i + 1, Math.min(j, n)]);
+      literals.push([i + 1, Math.min(j, n), plusAfter(j + 1)]);
       last = c;
       i = j + 1;
       continue;
@@ -154,7 +162,7 @@ export function pacStringLiterals(source) {
     if (!/\s/.test(c)) last = c;
     i += 1;
   }
-  if (inTemplate) literals.push([start, n]);
+  if (inTemplate) literals.push([start, n, false]);
   return literals;
 }
 
@@ -164,20 +172,24 @@ export function pacStringLiterals(source) {
  * answers; an identifier such as `proxies.https` is never touched -- and what
  * the original said: the addresses named after `HTTPS` (`tls`) and `PROXY`
  * (`plain`), and whether an `HTTPS` address is built at run time
- * (`tlsUnknown`: every HTTP proxy the system answers then stops).
+ * (`tlsUnknown`: every HTTP proxy the system answers then stops) -- an
+ * `HTTPS` with nothing after it in the literal, an address ending in `:`
+ * (`"HTTPS 127.0.0.1:" + port`), or one that ends the literal while the script
+ * adds to it.
  */
 export function rewritePacScript(text) {
   const source = String(text);
   const marks = { tls: [], plain: [], tlsUnknown: false };
   let script = '';
   let at = 0;
-  for (const [start, end] of pacStringLiterals(source)) {
+  for (const [start, end, continued] of pacStringLiterals(source)) {
     const literal = source.slice(start, end);
     for (const match of literal.matchAll(new RegExp(PAC_PATTERNS.proxy, 'gi'))) marks.plain.push(match[1]);
-    const rewritten = literal
-      .replace(new RegExp(PAC_PATTERNS.socks5, 'gi'), 'SOCKS')
-      .replace(new RegExp(PAC_PATTERNS.https, 'gi'), (_, space, address) => {
-        marks.tls.push(address);
+    const withSocks = literal.replace(new RegExp(PAC_PATTERNS.socks5, 'gi'), 'SOCKS');
+    const rewritten = withSocks
+      .replace(new RegExp(PAC_PATTERNS.https, 'gi'), (whole, space, address, offset) => {
+        if (address.endsWith(':') || (continued && offset + whole.length === withSocks.length)) marks.tlsUnknown = true;
+        else marks.tls.push(address);
         return `PROXY${space}${address}`;
       })
       .replace(new RegExp(PAC_PATTERNS.httpsOpen, 'i'), (_, space) => {
@@ -298,7 +310,13 @@ public static class VibeUsagePac {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
   }
   static readonly string[] RegexAfterWords = { "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof" };
-  // pacStringLiterals() in pac.js, step for step.
+  // 1 when the next character that is not a space, from \`from\`, is a '+'.
+  static int PlusAfter(string text, int from) {
+    int k = from;
+    while (k < text.Length && char.IsWhiteSpace(text[k])) k += 1;
+    return k < text.Length && text[k] == '+' ? 1 : 0;
+  }
+  // pacStringLiterals() in pac.js, step for step: { start, end, continued }.
   static List<int[]> Literals(string text) {
     List<int[]> literals = new List<int[]>();
     List<int> templates = new List<int>();
@@ -311,8 +329,8 @@ public static class VibeUsagePac {
       char c = text[i];
       if (inTemplate) {
         if (c == '\\\\') { i += 2; continue; }
-        if (c == '\`') { literals.Add(new int[] { start, i }); inTemplate = false; last = "\`"; i += 1; continue; }
-        if (c == '$' && i + 1 < n && text[i + 1] == '{') { literals.Add(new int[] { start, i }); templates.Add(0); inTemplate = false; last = "{"; i += 2; continue; }
+        if (c == '\`') { literals.Add(new int[] { start, i, PlusAfter(text, i + 1) }); inTemplate = false; last = "\`"; i += 1; continue; }
+        if (c == '$' && i + 1 < n && text[i + 1] == '{') { literals.Add(new int[] { start, i, 1 }); templates.Add(0); inTemplate = false; last = "{"; i += 2; continue; }
         i += 1;
         continue;
       }
@@ -321,7 +339,7 @@ public static class VibeUsagePac {
       if (c == '"' || c == '\\'') {
         int j = i + 1;
         while (j < n && text[j] != c && text[j] != '\\n') j += text[j] == '\\\\' ? 2 : 1;
-        literals.Add(new int[] { i + 1, Math.Min(j, n) });
+        literals.Add(new int[] { i + 1, Math.Min(j, n), PlusAfter(text, j + 1) });
         last = c.ToString();
         i = j + 1;
         continue;
@@ -362,7 +380,7 @@ public static class VibeUsagePac {
       if (!char.IsWhiteSpace(c)) last = c.ToString();
       i += 1;
     }
-    if (inTemplate) literals.Add(new int[] { start, n });
+    if (inTemplate) literals.Add(new int[] { start, n, 0 });
     return literals;
   }
   // rewritePacScript() in pac.js: only inside string literals.
@@ -372,10 +390,13 @@ public static class VibeUsagePac {
     foreach (int[] range in Literals(source)) {
       string literal = source.Substring(range[0], range[1] - range[0]);
       foreach (Match match in Regex.Matches(literal, proxy, RegexOptions.IgnoreCase)) lines.Add("MARK PLAIN " + match.Groups[1].Value);
-      string rewritten = Regex.Replace(literal, socks5, "SOCKS", RegexOptions.IgnoreCase);
-      rewritten = Regex.Replace(rewritten, https, delegate(Match match) {
-        lines.Add("MARK TLS " + match.Groups[2].Value);
-        return "PROXY" + match.Groups[1].Value + match.Groups[2].Value;
+      string withSocks = Regex.Replace(literal, socks5, "SOCKS", RegexOptions.IgnoreCase);
+      bool continued = range[2] == 1;
+      string rewritten = Regex.Replace(withSocks, https, delegate(Match match) {
+        string address = match.Groups[2].Value;
+        if (address.EndsWith(":") || (continued && match.Index + match.Length == withSocks.Length)) lines.Add("MARK TLSUNKNOWN");
+        else lines.Add("MARK TLS " + address);
+        return "PROXY" + match.Groups[1].Value + address;
       }, RegexOptions.IgnoreCase);
       rewritten = new Regex(httpsOpen, RegexOptions.IgnoreCase).Replace(rewritten, delegate(Match match) {
         lines.Add("MARK TLSUNKNOWN");

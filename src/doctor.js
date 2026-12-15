@@ -69,8 +69,12 @@ export function probeErrorCode(err) {
 /**
  * One unauthenticated GET through the same `https` module and default global
  * agent the sync uses, so it takes the same route as an upload: through the
- * environment proxy when NODE_USE_ENV_PROXY is set (Node 22.21+ / 24.5+, what
- * the Windows app sets when the system has a proxy), directly otherwise. Any
+ * environment proxy when one is set (`env-proxy.js`; NODE_USE_ENV_PROXY on
+ * Node 22.21+ / 24.5+ is what the Windows app sets when the system has a
+ * proxy); without one, in a terminal or the background service on macOS /
+ * Windows, by the system proxy -- a PAC answer included -- or not at all when
+ * its route cannot be worked out (`proxy_unresolved`; `setupSystemProxy()`,
+ * #261); directly only where there is no proxy to follow. Any
  * HTTP response counts as reachable; only the time to the response is kept.
  * The request is destroyed after the response, so no keep-alive socket holds
  * the process open.

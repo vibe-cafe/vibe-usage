@@ -25,6 +25,11 @@ import { cursorCredential, cursorRoute, writeStoredCursorLogin } from '../src/cu
 import { PROXY_SKIP_NOTICE_PREFIX, cursorAccountLabel } from '../src/parsers/cursor.js';
 import { classifyWarning } from '../src/warning-codes.js';
 import { fetchQuotaProducts } from '../src/quotas/registry.js';
+import { deadPort as closedPort } from '../test-support/proxy-stand-ins.js';
+
+// A PAC address nothing serves: since #261 the CLI reads it, so it is a port
+// taken and let go, never a fixed one something might listen on.
+const CLOSED_PAC = `http://127.0.0.1:${await closedPort()}/proxy.pac`;
 
 const FIXTURE = new URL('./fixtures/proxy-tunnel/', import.meta.url);
 // The only name the test certificate is valid for; `.invalid` never resolves.
@@ -66,7 +71,7 @@ function proxyKeys(depth, { http: web, https: secure, socks, pac = false, discov
   }
   if (discovery) lines.push(`${pad}ProxyAutoDiscoveryEnable : 1`);
   lines.push(`${pad}ProxyAutoConfigEnable : ${pac ? 1 : 0}`);
-  if (pac) lines.push(`${pad}ProxyAutoConfigURLString : http://127.0.0.1:33331/proxy.pac`);
+  if (pac) lines.push(`${pad}ProxyAutoConfigURLString : ${CLOSED_PAC}`);
   lines.push(`${pad}SOCKSEnable : ${socks ? 1 : 0}`);
   if (socks) lines.push(`${pad}SOCKSPort : ${socks.split(':').pop()}`, `${pad}SOCKSProxy : ${socks.split(':')[0]}`);
   // The key of kSCPropNetProxiesSupplementalMatchDomain, as scutil prints it.
@@ -348,8 +353,8 @@ test('Windows: one address for every scheme, or one per scheme with SOCKS for th
 });
 
 test('Windows: PAC, off, unreadable values, the machine-wide policy, a failed query', () => {
-  assert.equal(win(reg({ server: '127.0.0.1:7890', pac: 'http://127.0.0.1/proxy.pac' })).kind, 'pac');
-  assert.equal(win(reg({ enable: false, pac: 'http://127.0.0.1/proxy.pac' })).kind, 'pac');
+  assert.equal(win(reg({ server: '127.0.0.1:7890', pac: CLOSED_PAC })).kind, 'pac');
+  assert.equal(win(reg({ enable: false, pac: CLOSED_PAC })).kind, 'pac');
   assert.deepEqual(win(reg({ enable: false, server: '127.0.0.1:7890' })), { kind: 'none' });
   assert.deepEqual(win(reg({ enable: null })), { kind: 'none' });
   for (const server of [undefined, '', 'https=https://127.0.0.1:1', 'http=a:1=2', '127.0.0.1:7890 10.0.0.1:1',
@@ -768,7 +773,7 @@ test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass se
   const macAnswer = dict => h.systemHosts({ '127.0.0.1': answer('127.0.0.1', dict) });
   for (const [hook, why] of [
     [macAnswer(dictionary({ http: proxy, https: proxy, pac: true })), /PAC 脚本/],
-    [h.system('reg', reg({ server: proxy, pac: 'http://127.0.0.1/proxy.pac' })), /PAC 脚本/],
+    [h.system('reg', reg({ server: proxy, pac: CLOSED_PAC })), /PAC 脚本/],
     [macAnswer(dictionary({ discovery: true })), /自动发现/],
     [macAnswer('<dictionary> {\n  HTTPEnable : 1\n'), /读不懂系统代理设置/],
     // A switch that is neither 0 nor 1: the system reads it as on.
@@ -870,7 +875,7 @@ test('quota in a terminal: through the system proxy, or paused with the reason',
   assert.deepEqual(h.seen.proxy, [`socks5 127.0.0.1:${h.apiPort}`, `socks5 127.0.0.1:${h.apiPort}`]);
 
   h.clear();
-  const paused = await fetchQuota(h.system('reg', reg({ pac: 'http://127.0.0.1/proxy.pac' })));
+  const paused = await fetchQuota(h.system('reg', reg({ pac: CLOSED_PAC })));
   const [pausedProduct] = JSON.parse(paused.stdout).products;
   assert.equal(pausedProduct.status, 'unsupported');
   assert.equal(pausedProduct.pauseReason, 'proxyUnsupported');
@@ -1160,7 +1165,7 @@ test('a stored sign-in in a terminal follows the system proxy for its renewal an
   h.clear();
   writeStoredCursorLogin(cursorCredential({ accessToken: tokenFor(2 * DAY, 'near-again'), refreshToken: 'fixture-refresh' }),
     { VIBE_USAGE_CONFIG_DIR: h.home });
-  const paused = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('reg', reg({ pac: 'http://127.0.0.1/proxy.pac' })) });
+  const paused = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: h.system('reg', reg({ pac: CLOSED_PAC })) });
   assert.equal(paused.skipped, true);
   assert.match(paused.warnings[0], /PAC 脚本/);
   assert.deepEqual(h.seen, { web: [], api: [], plain: [], proxy: [] });

@@ -15,6 +15,9 @@ import { fileURLToPath } from 'node:url';
 import { vendorRoute, VENDOR_SYSTEM_PROXY_BLOCKS } from '../src/system-route.js';
 import { deadPort, proxyStandIns, regQuery, scutilTop, systemProxyHook, TEST_CA_FILE } from '../test-support/proxy-stand-ins.js';
 
+// A PAC address nothing serves (the CLI reads it since #261): a port taken and let go.
+const CLOSED_PAC = `http://127.0.0.1:${await deadPort()}/proxy.pac`;
+
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const NOW = Date.now();
 const KIMI_USAGE = { usage: { name: 'Weekly', used: 25, limit: 100, reset_at: new Date(NOW + 86400000).toISOString() } };
@@ -119,8 +122,8 @@ test('PAC, automatic discovery, unreadable settings, an empty answer or an unsur
   const h = await harness(t);
   // The vendor on loopback here: a direct request would reach it and be counted.
   for (const [system, why] of [
-    [h.hook('scutil', scutilTop({ https: h.httpProxy, pac: 'http://127.0.0.1:1/proxy.pac' })), /PAC script/],
-    [h.hook('reg', regQuery({ server: h.httpProxy, pac: 'http://127.0.0.1:1/proxy.pac' })), /PAC script/],
+    [h.hook('scutil', scutilTop({ https: h.httpProxy, pac: CLOSED_PAC })), /PAC script/],
+    [h.hook('reg', regQuery({ server: h.httpProxy, pac: CLOSED_PAC })), /PAC script/],
     [h.hook('scutil', scutilTop({ discovery: true })), /automatic discovery/],
     ['1', /could not be read/],
     // #265: the system could not read its own settings.
@@ -161,7 +164,7 @@ test('Kimi\'s renewal and usage read are routed by host: each through the proxy 
 
 test('a cached reading does not stand in for a pause', async t => {
   const h = await harness(t);
-  const pac = h.hook('scutil', scutilTop({ pac: 'http://127.0.0.1:1/proxy.pac' }));
+  const pac = h.hook('scutil', scutilTop({ pac: CLOSED_PAC }));
   for (const id of PRODUCTS) {
     assert.equal((await h.read(id, h.plainBase, { VIBE_USAGE_SYSTEM_PROXY: '0' })).status, 'ok', id);
     h.clear();
@@ -176,7 +179,7 @@ test('a cached reading does not stand in for a pause', async t => {
 
 test('no system proxy goes direct; proxy variables win; a desktop app\'s run is unchanged', async t => {
   const h = await harness(t);
-  const pac = h.hook('scutil', scutilTop({ pac: 'http://127.0.0.1:1/proxy.pac' }));
+  const pac = h.hook('scutil', scutilTop({ pac: CLOSED_PAC }));
   for (const id of PRODUCTS) {
     h.clear();
     const direct = await h.read(id, h.plainBase, { VIBE_USAGE_SYSTEM_PROXY: '0' });
