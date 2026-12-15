@@ -51,10 +51,13 @@ export const PROBE_ERRORS = Object.freeze({
   connection_reset: '连接被重置',
   tls_failed: 'TLS 证书校验失败',
   network_failed: '网络失败',
+  // The system proxy's route could not be worked out: nothing was sent (#261).
+  proxy_unresolved: '读不到系统代理的线路，没有发送',
 });
 
 export function probeErrorCode(err) {
   const code = typeof err?.code === 'string' ? err.code : '';
+  if (code === 'EPROXYUNRESOLVED') return 'proxy_unresolved';
   if (code === 'DOCTOR_TIMEOUT' || code === 'ETIMEDOUT') return 'timeout';
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'dns_failed';
   if (code === 'ECONNREFUSED') return 'connection_refused';

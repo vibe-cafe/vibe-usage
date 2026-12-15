@@ -232,6 +232,8 @@ test('status displays the persisted extra Codex home and detects Codex there', (
   mkdirSync(configDir, { recursive: true });
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({
     apiKey: 'vbu_test',
+    // A closed loopback port: `status` asks the server for the account, never the production one.
+    apiUrl: 'http://127.0.0.1:1',
     codexExtraHome: extra,
   }));
   try {
@@ -418,7 +420,7 @@ test('config add-root accepts a Pi session store and reports it in status', () =
     timestamp: '2026-09-01T00:00:00.000Z',
     cwd: '/work/harness',
   })}\n`);
-  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_test' }));
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_test', apiUrl: 'http://127.0.0.1:1' }));
   const env = { VIBE_USAGE_CONFIG_DIR: configDir, HOME: root };
   try {
     const add = runWithEnv(['config', 'add-root', 'pi-coding-agent', piStore], env);

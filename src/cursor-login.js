@@ -142,11 +142,12 @@ const SYSTEM_PROXY_BLOCKS = Object.freeze({
  * again on every call and follows a fixed one -- the scheme's proxy and the
  * bypass list as the system reads them; on macOS the settings the system
  * itself picks for each host, per-domain ones (a VPN's) included -- through
- * `proxy-tunnel.js`. PAC, automatic discovery, unreadable settings, a bypass
- * list that may or may not cover one of these hosts, or settings that cannot
- * be told apart stop the requests; so does a fixed proxy under Bun, which cannot host
- * the tunnel. No system proxy: direct, the user's network as it is (TUN, a
- * router).
+ * `proxy-tunnel.js`. A PAC script is evaluated by the system (`pac.js`, #261)
+ * and its first answer followed; a PAC the system gives no answer for,
+ * automatic discovery, unreadable settings, a bypass list that may or may not
+ * cover one of these hosts, or settings that cannot be told apart stop the
+ * requests; so does a proxied route under Bun, which cannot host the tunnel.
+ * No system proxy: direct, the user's network as it is (TUN, a router).
  */
 export function cursorRoute(urls, {
   env = process.env, signIn, blockFor = envProxyBlockFor,

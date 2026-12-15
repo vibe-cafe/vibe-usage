@@ -39,6 +39,10 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 20;
 
+// A failure of the proxy itself (it closed, refused the tunnel, is not a SOCKS5
+// proxy): code 'EPROXY', so a sync reads it as a network failure (#261).
+const proxyFailure = message => Object.assign(new Error(message), { code: 'EPROXY' });
+
 /**
  * `{ kind: 'http' | 'https' | 'socks5', host, port, auth? }` for a proxy value,
  * or null for one this tunnel cannot speak (SOCKS4, anything unparseable). A
@@ -75,7 +79,7 @@ function reader(socket) {
   let failure = null;
   const wake = () => { const w = waiting; waiting = null; w?.(); };
   const onData = chunk => { buffered = Buffer.concat([buffered, chunk]); wake(); };
-  const onEnd = () => { failure ??= new Error('proxy closed the connection'); wake(); };
+  const onEnd = () => { failure ??= proxyFailure('proxy closed the connection'); wake(); };
   const onError = error => { failure ??= error; wake(); };
   socket.on('data', onData);
   socket.on('end', onEnd);
@@ -116,7 +120,7 @@ function openProxySocket(proxy, onSocket) {
     socket.once(proxy.kind === 'https' ? 'secureConnect' : 'connect', () => { clearTimeout(timer); resolve(socket); });
     socket.once('error', error => { clearTimeout(timer); reject(error); });
     // Closed by the caller before it connected: no error event follows.
-    socket.once('close', () => { clearTimeout(timer); reject(new Error('proxy connection closed')); });
+    socket.once('close', () => { clearTimeout(timer); reject(proxyFailure('proxy connection closed')); });
     onSocket(socket);
   });
 }
@@ -132,22 +136,22 @@ async function httpConnect(socket, proxy, host, port) {
   const head = (await read.headers()).toString('latin1');
   read.release();
   const status = Number(head.match(/^HTTP\/1\.[01] (\d{3})/)?.[1]);
-  if (status !== 200) throw new Error(`proxy refused the tunnel (${status || 'bad reply'})`);
+  if (status !== 200) throw proxyFailure(`proxy refused the tunnel (${status || 'bad reply'})`);
 }
 
 async function socks5Connect(socket, proxy, host, port) {
   const read = reader(socket);
   socket.write(Buffer.from(proxy.auth ? [5, 2, 0, 2] : [5, 1, 0]));
   const [version, method] = await read.bytes(2);
-  if (version !== 5) throw new Error('not a SOCKS5 proxy');
+  if (version !== 5) throw proxyFailure('not a SOCKS5 proxy');
   if (method === 2 && proxy.auth) {
     const user = Buffer.from(proxy.auth.user);
     const pass = Buffer.from(proxy.auth.pass);
     socket.write(Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([pass.length]), pass]));
     const [, status] = await read.bytes(2);
-    if (status !== 0) throw new Error('SOCKS5 proxy rejected the username or password');
+    if (status !== 0) throw proxyFailure('SOCKS5 proxy rejected the username or password');
   } else if (method !== 0) {
-    throw new Error('SOCKS5 proxy offers no usable authentication');
+    throw proxyFailure('SOCKS5 proxy offers no usable authentication');
   }
   let address;
   if (net.isIPv4(host)) address = Buffer.from([1, ...host.split('.').map(Number)]);
@@ -160,7 +164,7 @@ async function socks5Connect(socket, proxy, host, port) {
   portBytes.writeUInt16BE(port);
   socket.write(Buffer.concat([Buffer.from([5, 1, 0]), address, portBytes]));
   const [, reply, , type] = await read.bytes(4);
-  if (reply !== 0) throw new Error(`SOCKS5 proxy could not connect (code ${reply})`);
+  if (reply !== 0) throw proxyFailure(`SOCKS5 proxy could not connect (code ${reply})`);
   const rest = type === 1 ? 4 + 2 : type === 4 ? 16 + 2 : (await read.bytes(1))[0] + 2;
   await read.bytes(rest);
   read.release();
@@ -250,12 +254,17 @@ function tlsOptions(options) {
   return picked;
 }
 
+// Marks a socket that runs through a proxy: never kept for another request.
+const TUNNELED = Symbol('vibe-usage tunneled socket');
+
 /**
  * Agent whose connections go through `proxyFor(host, port)`, a parsed proxy,
  * or directly when it returns null; an error it throws fails the request (a
- * hop whose route cannot be decided is not sent).
+ * hop whose route cannot be decided is not sent). With `keepAlive`, direct
+ * connections are kept for the next request as by Node's own agent; a
+ * tunnel never is. `onTunnelError(error)` hears every tunnel that failed.
  */
-function tunnelAgent(Base, secure, proxyFor, timeoutMs) {
+function tunnelAgent(Base, secure, proxyFor, timeoutMs, { keepAlive = false, onTunnelError } = {}) {
   const target = options => ({
     host: String(options.host || options.hostname || 'localhost').replace(/^\[|\]$/g, ''),
     port: Number(options.port) || (secure ? 443 : 80),
@@ -298,10 +307,20 @@ function tunnelAgent(Base, secure, proxyFor, timeoutMs) {
       }
       if (!proxy) return super.createConnection(options, callback);
       openTunnel(proxy, host, port, secure, options, timeoutMs, options.vibeUsageSignal)
-        .then(socket => callback(null, socket), callback);
+        .then(socket => {
+          socket[TUNNELED] = true;
+          callback(null, socket);
+        }, error => {
+          onTunnelError?.(error);
+          callback(error);
+        });
       return undefined;
     }
-  })({ keepAlive: false });
+
+    keepSocketAlive(socket) {
+      return socket[TUNNELED] ? false : super.keepSocketAlive(socket);
+    }
+  })({ keepAlive });
 }
 
 function headerList(headers) {
@@ -416,7 +435,7 @@ export function proxyFetch({ route, httpModule = http, httpsModule = https, hand
 }
 
 /** The two agents of `proxyFetch()` / `installRoutedTunnel()`. */
-function routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs) {
+function routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs, agentOptions) {
   const parsed = new Map();
   const proxyFor = scheme => (host, port) => {
     const value = route(scheme, host, port);
@@ -427,8 +446,8 @@ function routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs) {
     return proxy;
   };
   return {
-    https: tunnelAgent(httpsModule.Agent, true, proxyFor('https'), handshakeTimeoutMs),
-    http: tunnelAgent(httpModule.Agent, false, proxyFor('http'), handshakeTimeoutMs),
+    https: tunnelAgent(httpsModule.Agent, true, proxyFor('https'), handshakeTimeoutMs, agentOptions),
+    http: tunnelAgent(httpModule.Agent, false, proxyFor('http'), handshakeTimeoutMs, agentOptions),
   };
 }
 
@@ -440,18 +459,27 @@ function routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs) {
  * `setupSystemProxy()` in system-route.js. `globalThis.fetch` is left alone:
  * every `fetch` to a host other than loopback routes itself (Cursor and the
  * other vendors, system-route.js). Requests that pass their own agent are
- * unaffected. Returns a function that undoes it.
+ * unaffected. Direct connections are kept for the next request, as by Node's
+ * own default agents; a tunnel is not. `onTunnelError(error)` hears every
+ * tunnel that failed. Returns a function that undoes it; its `flush()` closes
+ * the connections kept so far (a new round may route the same host otherwise).
  */
-export function installRoutedTunnel({ route, httpModule = http, httpsModule = https,
+export function installRoutedTunnel({ route, onTunnelError, httpModule = http, httpsModule = https,
   handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
-  const agents = routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs);
+  const agents = routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs, { keepAlive: true, onTunnelError });
   const previous = { https: httpsModule.globalAgent, http: httpModule.globalAgent };
   httpsModule.globalAgent = agents.https;
   httpModule.globalAgent = agents.http;
-  return function uninstall() {
+  const uninstall = () => {
     httpsModule.globalAgent = previous.https;
     httpModule.globalAgent = previous.http;
   };
+  uninstall.flush = () => {
+    for (const agent of [agents.https, agents.http]) {
+      for (const sockets of Object.values(agent.freeSockets)) for (const socket of sockets) socket.destroy();
+    }
+  };
+  return uninstall;
 }
 
 /**

@@ -173,6 +173,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `connection_reset` | 连接被重置 |
 | `tls_failed` | TLS 证书校验失败 |
 | `network_failed` | 网络失败 |
+| `proxy_unresolved` | 读不到系统代理的线路，没有发送（终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现或读不懂的设置；#261） |
 
 ## Example
 

@@ -13,6 +13,7 @@
 // A PAC script is evaluated by the system (`pac.js`), its first answer used.
 import net from 'node:net';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
+import { resetPacRound } from './pac.js';
 import { installRoutedTunnel, proxyFetch } from './proxy-tunnel.js';
 import { prepareSystemProxy, systemProxyConfigFor, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
 
@@ -121,8 +122,9 @@ export function vendorRoute(urls, {
 // would send through a proxy is not sent).
 let installed = { mode: 'off' };
 // The system proxy as read for this round: one sync (the background service
-// reads it again every 30 minutes) or one command. `proxied`: a request of
-// this round went through a proxy.
+// reads it again every 30 minutes) or one command. `trouble`: this round's
+// route to a server could not be worked out, or a tunnel through the system
+// proxy failed -- what the background service retries soon for.
 let round = null;
 
 const STOP_LABELS = Object.freeze({
@@ -146,15 +148,28 @@ const isLoopback = host => {
   return name === 'localhost' || name.endsWith('.localhost') || name === '::1' || (net.isIPv4(name) && name.startsWith('127.'));
 };
 
-/** A new round reads the system proxy again on its next request (a sync calls this first). */
+/**
+ * A new round reads the system proxy again on its next request (a sync calls
+ * this first): settings, PAC script and answers, and no connection kept from
+ * the last round.
+ */
 export function beginSystemProxyRound() {
   round = null;
+  resetPacRound();
+  installed.uninstall?.flush?.();
 }
 
-/** Whether a request of this round went through the system proxy. */
-export function systemProxyRoundProxied() {
-  return Boolean(round?.proxied);
+/**
+ * Whether this round's trouble was the system proxy: the route to a server
+ * could not be worked out, or a tunnel through the system proxy failed (the
+ * proxy tool not running yet). Kept whatever the sync finally reports (a held
+ * Codex, a settings outage).
+ */
+export function systemProxyRoundTrouble() {
+  return Boolean(round?.trouble);
 }
+
+const currentRound = (systemProxy, env) => (round ??= { settings: systemProxy({ env }), trouble: false });
 
 /**
  * Turns on the system-proxy route for the rest of the process, once at start
@@ -177,15 +192,16 @@ export function setupSystemProxy({
   installed.uninstall?.();
   installed = { mode: 'off' };
   round = null;
+  resetPacRound();
   const hooked = Boolean(env.VIBE_USAGE_SYSTEM_PROXY?.trim());
   if (platform !== 'darwin' && platform !== 'win32' && !hooked) return installed;
   const { https, http } = chosenProxies(env);
   if (https || http || isDesktopAppRun(env)) return installed;
   const routeFor = (scheme, host) => {
     if (isLoopback(host)) return { route: 'direct' };
-    round ??= { settings: systemProxy({ env }), proxied: false };
-    const hop = systemProxyRouteFor(scheme, host, round.settings);
-    if (hop.route === 'proxy') round.proxied = true;
+    const current = currentRound(systemProxy, env);
+    const hop = systemProxyRouteFor(scheme, host, current.settings);
+    if (hop.route === 'stop') current.trouble = true;
     return hop;
   };
   if (versions.bun) {
@@ -198,6 +214,7 @@ export function setupSystemProxy({
       if (hop.route === 'stop') throw proxyUnresolvedError(hop.reason);
       return hop.route === 'proxy' ? hop.proxy : null;
     },
+    onTunnelError: () => { currentRound(systemProxy, env).trouble = true; },
   });
   installed = { mode: 'routed', routeFor, uninstall: typeof uninstall === 'function' ? uninstall : undefined };
   return installed;
@@ -229,4 +246,5 @@ export function resetSystemProxyForTests() {
   installed.uninstall?.();
   installed = { mode: 'off' };
   round = null;
+  resetPacRound();
 }

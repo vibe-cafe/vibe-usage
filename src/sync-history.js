@@ -77,6 +77,8 @@ function indexingRecord(indexing) {
 }
 
 const NETWORK_ERROR_CODES = new Set([
+  // EPROXY: the proxy itself failed the tunnel (proxy-tunnel.js).
+  'EPROXY',
   'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN',
   'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EPIPE',
 ]);

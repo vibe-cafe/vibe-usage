@@ -21,9 +21,11 @@
 // is used as `http://host:port` (CONNECT), SOCKS as `socks5://host:port`,
 // DIRECT goes direct. An empty answer, any other kind, an address that does
 // not parse, a script that cannot be read, an error or a timeout: not worked
-// out, and the request is not sent. Answers are kept by the evaluator, which
-// lives as long as the settings it belongs to (one sync, one command), never
-// longer.
+// out, and the request is not sent. The script and the answers are kept for
+// one round -- one sync (`beginSystemProxyRound()` in system-route.js starts
+// the next) or one command -- and shared by every decision in it, so a sync
+// reads the script once and asks the system once per address.
+
 import { execFileSync } from 'node:child_process';
 import net from 'node:net';
 
@@ -230,25 +232,37 @@ function evaluateWindows(config, urls, run, env) {
   });
 }
 
+// This round's scripts (by address) and answers (by script address and URL).
+let shared = { scripts: new Map(), answers: new Map() };
+
+/** Forget this round's scripts and answers. */
+export function resetPacRound() {
+  shared = { scripts: new Map(), answers: new Map() };
+}
+
 /**
- * An evaluator for one set of system settings:
+ * An evaluator for one set of system settings, sharing this round's scripts
+ * and answers:
  *   `prepare(config, urls)` -- evaluates every URL not answered yet in one call;
  *   `route(config, url)` -- `{ route: 'proxy', proxy } | { route: 'direct' } |
  *     { route: 'stop', reason: 'pac' }` for a request to `url`.
  * `config` is a PAC setting with its address (`{ kind: 'pac', url }`); one
  * without an address, or a platform without a system evaluator, stops.
  * `evaluate(config, urls)` replaces the system call in tests: per URL, the
- * answer list (`{ kind, host, port }`) or null.
+ * answer list (`{ kind, host, port }`) or null; such an evaluator keeps its
+ * answers to itself.
  */
 export function pacEvaluator({ platform = process.platform, run = execFileSync, env = process.env, evaluate } = {}) {
-  const scripts = new Map();
-  const answers = new Map();
+  const own = evaluate ? { scripts: new Map(), answers: new Map() } : null;
+  // Read when used: a new round replaces the shared store.
+  const store = () => own ?? shared;
   const system = evaluate
-    ?? (platform === 'darwin' ? (config, urls) => evaluateMac(config, urls, run, scripts)
+    ?? (platform === 'darwin' ? (config, urls) => evaluateMac(config, urls, run, store().scripts)
       : platform === 'win32' ? (config, urls) => evaluateWindows(config, urls, run, env)
         : null);
   const key = (config, url) => `${config.url}\n${url}`;
   const prepare = (config, urls) => {
+    const { answers } = store();
     const missing = [...new Set(urls)].filter(url => !answers.has(key(config, url)));
     if (!missing.length) return;
     let results = missing.map(() => null);
@@ -265,7 +279,7 @@ export function pacEvaluator({ platform = process.platform, run = execFileSync, 
     prepare,
     route(config, url) {
       prepare(config, [url]);
-      return answers.get(key(config, url));
+      return store().answers.get(key(config, url));
     },
   };
 }

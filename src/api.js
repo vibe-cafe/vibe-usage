@@ -347,7 +347,8 @@ export async function fetchAccount(apiUrl, apiKey) {
     // keeps the window (and the scan) small.
     data = await getJson(apiUrl, apiKey, '/api/usage?days=1&bucketsOnly=true', { timeoutMs: 10_000 });
   } catch (err) {
-    if (err.message === 'UNAUTHORIZED') throw err;
+    // A route the system proxy cannot give (#261) is said, not hidden.
+    if (err.message === 'UNAUTHORIZED' || err.code === 'EPROXYUNRESOLVED') throw err;
     return null;
   }
   const account = data?.account;

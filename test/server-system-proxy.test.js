@@ -16,10 +16,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { proxyRetryDelay, PROXY_RETRY_DELAYS_MS } from '../src/daemon.js';
-import { pacEvaluator } from '../src/pac.js';
+import { daemonLoop, proxyRetryDelay, PROXY_RETRY_DELAYS_MS } from '../src/daemon.js';
+import { pacEvaluator, resetPacRound } from '../src/pac.js';
+import { installRoutedTunnel, proxyFetch } from '../src/proxy-tunnel.js';
 import { systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
-import { resetSystemProxyForTests, setupSystemProxy, systemProxyServerBlock } from '../src/system-route.js';
+import { beginSystemProxyRound, resetSystemProxyForTests, setupSystemProxy, systemProxyServerBlock } from '../src/system-route.js';
 import { syncFailureFromError } from '../src/sync-history.js';
 import { deadPort, proxyStandIns, regQuery, scutilTop, SECURE_HOST, systemProxyHook, TEST_CA_FILE } from '../test-support/proxy-stand-ins.js';
 
@@ -89,7 +90,7 @@ async function harness(t) {
   };
   const lastFailure = () => JSON.parse(readFileSync(join(root, 'sync-history.json'), 'utf8')).entries.at(-1)?.failure?.code ?? null;
   const hook = (kind, text) => systemProxyHook(root, kind, text);
-  return { ...stand, root, received, sync, cli, stateKeys, lastFailure, hook };
+  return { ...stand, root, received, settle, sync, cli, stateKeys, lastFailure, hook };
 }
 
 /** A PAC script served on loopback, as proxy tools serve theirs; `script` may be changed later. */
@@ -160,10 +161,16 @@ test('where the route cannot be worked out nothing is sent, and the next sync up
     assert.equal(h.stateKeys(), 0, 'nothing committed');
     assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, 'not a single request');
   }
-  // `summary` says why too, without a request.
+  // `summary`, `status` and `doctor` say why too, without a request.
   const summary = await h.cli(['summary'], { VIBE_USAGE_SYSTEM_PROXY: '1' });
   assert.notEqual(summary.code, 0);
   assert.match(`${summary.stdout}${summary.stderr}`, /读不到系统代理（设置读不懂）的线路，没有连接服务器；可在终端设置 HTTPS_PROXY/);
+  const status = await h.cli(['status'], { VIBE_USAGE_SYSTEM_PROXY: '1' });
+  assert.match(status.stdout, /账号: 读不到系统代理（设置读不懂）的线路，没有连接服务器/);
+  assert.match(status.stdout, /最近一次同步: 读不到系统代理的线路，本次未上传/);
+  const doctor = JSON.parse((await h.cli(['doctor', '--json'], { VIBE_USAGE_SYSTEM_PROXY: '1' })).stdout);
+  assert.equal(doctor.network.server.error, 'proxy_unresolved');
+  assert.equal(doctor.network.npmRegistry.error, 'proxy_unresolved');
   assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] });
   // The proxy back: everything not sent goes up, once.
   const resumed = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('scutil', scutilTop({ https: h.httpProxy })) });
@@ -173,6 +180,61 @@ test('where the route cannot be worked out nothing is sent, and the next sync up
   const quiet = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('scutil', scutilTop({ https: h.httpProxy })) });
   assert.equal(quiet.code, 0, quiet.stderr);
   assert.equal(h.received.length, 3, 'nothing sent twice');
+});
+
+// Two syncs in one process, as the background service runs them: the system
+// proxy is read again for the second, and a tunnel that failed in the first
+// is the round's trouble that the service retries soon for.
+const TWO_ROUNDS = `
+  const { writeFileSync } = await import('node:fs');
+  const { setupEnvProxy } = await import('./src/env-proxy.js');
+  const { setupSystemProxy, systemProxyRoundTrouble } = await import('./src/system-route.js');
+  setupEnvProxy();
+  setupSystemProxy();
+  const { parsers } = await import('./src/parsers/index.js');
+  for (const source of Object.keys(parsers)) delete parsers[source];
+  let round = 0;
+  parsers['system-proxy-test'] = async () => ({
+    buckets: [{ source: 'system-proxy-test', model: 'model-' + round, project: 'project', bucketStart: '2026-12-15T00:00:00.000Z',
+      inputTokens: 1, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 1 }],
+    sessions: [],
+  });
+  const { runSync } = await import('./src/sync.js');
+  const out = [];
+  for (const text of JSON.parse(process.env.TEST_ROUNDS)) {
+    round += 1;
+    writeFileSync(process.env.TEST_HOOK_FILE, text);
+    try {
+      await runSync({ throws: true, quiet: true, surface: 'daemon' });
+      out.push({ ok: true, trouble: systemProxyRoundTrouble() });
+    } catch (err) {
+      out.push({ ok: false, code: err.code ?? err.message, trouble: systemProxyRoundTrouble() });
+    }
+  }
+  console.log(JSON.stringify(out));
+`;
+
+test('two syncs in one process read the system proxy again, and remember a failed tunnel as the round\'s trouble', async t => {
+  const h = await harness(t);
+  const hookFile = join(h.root, 'rounds-scutil.txt');
+  const rounds = async texts => {
+    const { code, stdout, stderr } = await h.settle(['--input-type=module', '-e', TWO_ROUNDS], {
+      VIBE_USAGE_SYSTEM_PROXY: `scutil:${hookFile}`, TEST_HOOK_FILE: hookFile, TEST_ROUNDS: JSON.stringify(texts) });
+    assert.equal(code, 0, stderr);
+    return JSON.parse(stdout.trim().split('\n').pop());
+  };
+  // Automatic discovery, then a fixed proxy: the second sync follows it.
+  const first = await rounds([scutilTop({ discovery: true }), scutilTop({ https: h.httpProxy })]);
+  assert.deepEqual(first, [{ ok: false, code: 'EPROXYUNRESOLVED', trouble: true }, { ok: true, trouble: false }]);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line === `http CONNECT ${SECURE_HOST}:443`), h.seen.proxy.join('\n'));
+  // A proxy that is not running (the tool not started yet): the tunnel failed,
+  // which is trouble whatever the sync reports; then the proxy is up.
+  h.clear();
+  rmSync(join(h.root, 'state.json'), { force: true });
+  const second = await rounds([scutilTop({ https: `127.0.0.1:${await deadPort()}` }), scutilTop({ https: h.httpProxy })]);
+  assert.equal(second[0].ok, false);
+  assert.equal(second[0].trouble, true);
+  assert.deepEqual(second[1], { ok: true, trouble: false });
 });
 
 test('a system proxy that is not running fails the sync, never direct; proxy variables win', async t => {
@@ -353,18 +415,34 @@ test('the global route: off for proxy variables, desktop apps and Linux; Bun kee
   }
 });
 
-test('the background service retries after 1, 2 and 5 minutes when the system proxy failed it, then every 30', () => {
-  const unresolved = Object.assign(new Error('x'), { code: 'EPROXYUNRESOLVED' });
-  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+test('the background service retries after 1, 2 and 5 minutes when the system proxy failed it, then every 30', async () => {
   assert.deepEqual(PROXY_RETRY_DELAYS_MS, [60_000, 120_000, 300_000]);
-  assert.deepEqual([0, 1, 2, 3].map(quickRetries => proxyRetryDelay(unresolved, { quickRetries, proxied: false })),
-    [60_000, 120_000, 300_000, null]);
-  // A network failure counts only when the server was reached through the system proxy.
-  assert.equal(proxyRetryDelay(refused, { quickRetries: 0, proxied: true }), 60_000);
-  assert.equal(proxyRetryDelay(refused, { quickRetries: 0, proxied: false }), null);
-  assert.equal(proxyRetryDelay(new Error('SETTINGS_UNAVAILABLE'), { quickRetries: 1, proxied: true }), 120_000);
-  assert.equal(proxyRetryDelay(new Error('UNAUTHORIZED'), { quickRetries: 0, proxied: true }), null);
-  assert.equal(proxyRetryDelay(Object.assign(new Error('HTTP 500'), { statusCode: 500 }), { quickRetries: 0, proxied: true }), null);
+  assert.deepEqual([0, 1, 2, 3].map(quickRetries => proxyRetryDelay({ quickRetries, trouble: true })), [60_000, 120_000, 300_000, null]);
+  assert.equal(proxyRetryDelay({ quickRetries: 0, trouble: false }), null);
+  // The loop itself: syncs failing for the system proxy, a success, a failure
+  // that is not the proxy's (a server error), a 401, then the proxy again.
+  const HALF_HOUR = 30 * 60_000;
+  const rounds = [
+    { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' },
+    { fails: null }, { fails: 'server' }, { fails: 'unauthorized' }, { fails: 'proxy' },
+  ];
+  let current;
+  const delays = [];
+  const done = new Error('done');
+  await assert.rejects(daemonLoop({
+    sync: async () => {
+      current = rounds.shift();
+      if (!current) throw done;
+      if (current.fails === 'proxy') throw Object.assign(new Error('x'), { code: 'EPROXYUNRESOLVED' });
+      if (current.fails === 'server') throw Object.assign(new Error('HTTP 500'), { statusCode: 500 });
+      if (current.fails === 'unauthorized') throw new Error('UNAUTHORIZED');
+    },
+    trouble: () => current?.fails === 'proxy',
+    sleep: async ms => { delays.push(ms); if (!rounds.length) throw done; },
+    log: () => {},
+    exit: () => assert.fail('no exit'),
+  }), done);
+  assert.deepEqual(delays, [60_000, 120_000, 300_000, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, 60_000]);
 });
 
 test('a plain-http request whose route cannot be worked out fails as a request error, not a throw', async () => {
@@ -379,5 +457,69 @@ test('a plain-http request whose route cannot be worked out fails as a request e
     assert.equal(error?.code, 'EPROXYUNRESOLVED');
   } finally {
     uninstall();
+  }
+});
+
+test('a proxy that fails the tunnel is a network failure (code EPROXY), not an unexpected error', async t => {
+  const refusing = http.createServer();
+  refusing.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
+  await new Promise(resolve => refusing.listen(0, '127.0.0.1', resolve));
+  t.after(() => { refusing.closeAllConnections?.(); refusing.close(); });
+  const fetch = proxyFetch({ route: () => `http://127.0.0.1:${refusing.address().port}` });
+  const error = await fetch('https://unreachable.example/').then(() => null, err => err);
+  assert.equal(error?.code, 'EPROXY', String(error));
+  assert.deepEqual(syncFailureFromError(error), { code: 'network_failed' });
+});
+
+test('the global route keeps direct connections for the next request, never a tunnel, and a new round closes them', async t => {
+  const stand = await proxyStandIns(t, (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
+  let connections = 0;
+  const plain = http.createServer((req, res) => res.end('ok'));
+  plain.on('connection', () => { connections += 1; });
+  await new Promise(resolve => plain.listen(0, '127.0.0.1', resolve));
+  t.after(() => { plain.closeAllConnections?.(); plain.close(); });
+  let viaProxy = false;
+  const uninstall = installRoutedTunnel({ route: () => (viaProxy ? `socks5://${stand.socks}` : null) });
+  t.after(() => uninstall());
+  const get = () => new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${plain.address().port}/`, res => { res.resume(); res.on('end', resolve); }).on('error', reject);
+  });
+  await get();
+  await get();
+  assert.equal(connections, 1, 'one direct connection for both');
+  uninstall.flush();
+  await get();
+  assert.equal(connections, 2, 'a new round opens a new one');
+  viaProxy = true;
+  uninstall.flush();
+  await get();
+  await get();
+  assert.equal(stand.seen.proxy.length, 2, 'one tunnel per request');
+  assert.equal(connections, 4);
+});
+
+test('a round reads a PAC script once and asks the system once per address, whoever asks', () => {
+  const calls = [];
+  const run = (file, args, options) => {
+    calls.push(file.split('/').pop());
+    if (file.endsWith('curl')) return 'function FindProxyForURL(url, host) { return "DIRECT"; }';
+    return JSON.stringify(JSON.parse(options.input).urls.map(() => [{ type: 'kCFProxyTypeNone' }]));
+  };
+  const config = { kind: 'pac', url: 'http://127.0.0.1:1/proxy.pac' };
+  try {
+    resetPacRound();
+    pacEvaluator({ platform: 'darwin', run }).prepare(config, ['https://vibefriends.com/', 'https://cursor.com/']);
+    // Another decision in the same round (another settings object): nothing read or asked again.
+    assert.deepEqual(pacEvaluator({ platform: 'darwin', run }).route(config, 'https://cursor.com/'), { route: 'direct' });
+    assert.deepEqual(calls, ['curl', 'osascript']);
+    // A new address: asked, the script not read again.
+    pacEvaluator({ platform: 'darwin', run }).route(config, 'https://api.kimi.com/');
+    assert.deepEqual(calls, ['curl', 'osascript', 'osascript']);
+    // The next round reads both again.
+    beginSystemProxyRound();
+    pacEvaluator({ platform: 'darwin', run }).route(config, 'https://cursor.com/');
+    assert.deepEqual(calls, ['curl', 'osascript', 'osascript', 'curl', 'osascript']);
+  } finally {
+    resetPacRound();
   }
 });

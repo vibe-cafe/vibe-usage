@@ -1,25 +1,23 @@
 import { loadConfig } from './config.js';
 import { runSync } from './sync.js';
 import { failure, dim } from './output.js';
-import { syncFailureFromError } from './sync-history.js';
-import { systemProxyRoundProxied } from './system-route.js';
+import { systemProxyRoundTrouble } from './system-route.js';
 
 const INTERVAL = 30 * 60_000; // 30 minutes
 
 // After a sync that failed because of the system proxy, try again after 1, 2
 // and 5 minutes before going back to every 30 minutes (#261, approved by the
 // maintainer 2026-12-16): at login the background service often starts before
-// the proxy software does. Only for that: the route could not be worked out,
-// or the server was reached through the system proxy and the connection
-// failed. Reset by a sync that succeeds.
+// the proxy software does. Only for that -- the route to our server could not
+// be worked out, or a tunnel through the system proxy failed during the sync
+// (`systemProxyRoundTrouble()`), whatever the sync finally reported (a held
+// Codex, a settings outage) -- not for a server error. Reset by a sync that
+// succeeds; after the three, every 30 minutes until one does.
 export const PROXY_RETRY_DELAYS_MS = Object.freeze([1, 2, 5].map(minutes => minutes * 60_000));
 
-/** How long to wait after a failed sync: a short retry (`PROXY_RETRY_DELAYS_MS[quickRetries]`) or null. */
-export function proxyRetryDelay(err, { quickRetries, proxied }) {
-  if (quickRetries >= PROXY_RETRY_DELAYS_MS.length) return null;
-  const { code } = syncFailureFromError(err);
-  const proxyTrouble = code === 'proxy_unresolved' || (proxied && (code === 'network_failed' || code === 'settings_unavailable'));
-  return proxyTrouble ? PROXY_RETRY_DELAYS_MS[quickRetries] : null;
+/** The short retry after a failed sync (`PROXY_RETRY_DELAYS_MS[quickRetries]`), or null. */
+export function proxyRetryDelay({ quickRetries, trouble }) {
+  return trouble && quickRetries < PROXY_RETRY_DELAYS_MS.length ? PROXY_RETRY_DELAYS_MS[quickRetries] : null;
 }
 
 function log(msg) {
@@ -39,7 +37,16 @@ export async function runDaemon({ codexExtraHome } = {}) {
   }
 
   log('daemon started (sync every 30m, Ctrl+C to stop)');
+  await daemonLoop({ sync: () => runSync({ throws: true, quiet: true, surface: 'daemon', codexExtraHome }) });
+}
 
+/**
+ * Sync, wait, repeat. `sync`, `sleep`, `trouble`, `log` and `exit` are the
+ * test hooks (`trouble`: `systemProxyRoundTrouble()`).
+ */
+export async function daemonLoop({
+  sync, sleep: wait = sleep, trouble = systemProxyRoundTrouble, log: write = log, exit = code => process.exit(code),
+}) {
   // Why we don't exit on the first 401: launchd KeepAlive / systemd
   // Restart=on-failure relaunch in ~10s, which used to turn a single bad/
   // revoked key into ~360 ingest-401s per hour per machine. Sleeping a full
@@ -54,27 +61,28 @@ export async function runDaemon({ codexExtraHome } = {}) {
   while (true) {
     let delay = INTERVAL;
     try {
-      await runSync({ throws: true, quiet: true, surface: 'daemon', codexExtraHome });
+      await sync();
       consecutiveAuthFailures = 0;
       quickRetries = 0;
     } catch (err) {
       if (err.message === 'UNAUTHORIZED') {
         consecutiveAuthFailures++;
         if (consecutiveAuthFailures >= MAX_AUTH_FAILURES) {
-          log(`API key invalid for ${MAX_AUTH_FAILURES} consecutive syncs, exiting.`);
-          process.exit(1);
+          write(`API key invalid for ${MAX_AUTH_FAILURES} consecutive syncs, exiting.`);
+          exit(1);
+          return;
         }
-        log(`API key invalid (attempt ${consecutiveAuthFailures}/${MAX_AUTH_FAILURES}), retrying in 30m.`);
+        write(`API key invalid (attempt ${consecutiveAuthFailures}/${MAX_AUTH_FAILURES}), retrying in 30m.`);
       } else {
-        log(`sync error: ${err.message}`);
+        write(`sync error: ${err.message}`);
       }
-      const retry = proxyRetryDelay(err, { quickRetries, proxied: systemProxyRoundProxied() });
+      const retry = proxyRetryDelay({ quickRetries, trouble: trouble() });
       if (retry !== null) {
         quickRetries += 1;
         delay = retry;
-        log(`system proxy: retrying in ${retry / 60_000}m`);
+        write(`system proxy: retrying in ${retry / 60_000}m`);
       }
     }
-    await sleep(delay);
+    await wait(delay);
   }
 }

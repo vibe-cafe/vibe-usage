@@ -59,6 +59,11 @@ async function showStatus() {
     console.log(`  API URL: ${currentApiUrl(config.apiUrl)}`);
     // 数据算在谁名下,是这里最该回答、以前偏偏答不出的一件事。
     await printBoundAccount(currentApiUrl(config.apiUrl), config.apiKey);
+    // The newest sync could not work out the system proxy's route to the
+    // server (#261): say so, it is why nothing new arrived.
+    if (readSyncHistory().entries[0]?.failure?.code === 'proxy_unresolved') {
+      console.log(warn('最近一次同步: 读不到系统代理的线路，本次未上传（下次自动重试；可在终端设置 HTTPS_PROXY）'));
+    }
     if (config.codexExtraHome) {
       console.log(`  Extra Codex Home: ${config.codexExtraHome}`);
     }
@@ -165,6 +170,10 @@ async function printBoundAccount(apiUrl, apiKey) {
   } catch (err) {
     if (err.message === 'UNAUTHORIZED') {
       console.log(warn('账号: Key 已失效,请重新运行 `npx @vibe-cafe/vibe-usage init`'));
+      return;
+    }
+    if (err.code === 'EPROXYUNRESOLVED') {
+      console.log(warn(`账号: ${err.message}`));
       return;
     }
     console.log(dimText('  账号: 读取失败'));
