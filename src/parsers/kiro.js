@@ -17,6 +17,7 @@ const KIRO_AGENT_RELATIVE = join('User', 'globalStorage', 'kiro.kiroagent');
 const KIRO_USER_RELATIVE = 'User';
 const CREDIT_MODEL = 'kiro-credits';
 const ESTIMATE_MODEL = 'kiro-token-estimate';
+const IDE_CREDIT_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
 const CHARS_PER_TOKEN = 4;
 const IMAGE_TOKENS = 1600;
 
@@ -746,17 +747,17 @@ function withholdUpload(reason) {
 async function readCredits() {
   const userPath = getKiroUserPath();
   const snapshots = userPath ? await readUsageSnapshots(userPath) : [];
-  // null: no IDE readings. []: valid readings, but no whole credit yet.
-  // Uploading v3 estimates in the latter case would lock out future credits.
-  return snapshots.length ? snapshotsToCreditEntries(snapshots) : null;
+  let latestAt = -Infinity;
+  for (const { timestamp } of snapshots) latestAt = Math.max(latestAt, timestamp.getTime());
+  return { entries: snapshotsToCreditEntries(snapshots), latestAt };
 }
 
-export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
+export async function parse({ previousBucketKeys = [], previousInfo, uploadKey } = {}) {
   // IDE snapshots cover the whole account, not just IDE calls. Stick to one
   // unit for this upload target, even through rotation of the active log.
   if (previousBucketKeys.some(key => key.startsWith(`kiro|${CREDIT_MODEL}|`))) {
-    const credits = await readCredits();
-    if (!credits?.length) return withholdUpload('no whole-credit delta available');
+    const { entries: credits } = await readCredits();
+    if (!credits.length) return withholdUpload('no whole-credit delta available');
     return { buckets: aggregateToBuckets(credits), sessions: [] };
   }
 
@@ -792,18 +793,35 @@ export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
     return readFailure('legacy session database');
   }
 
-  // Preserve the pre-v3 priority: v2 > SQLite/archive > shared credits.
-  // If we already sent tokens, never add shared credits in a later sync.
   const entries = native.length ? native : conversationsToEstimateEntries(conversations);
   const archiveFallback = !native.length && entries.length > 0;
-  if (!entries.length && !previousBucketKeys.length) {
-    const credits = await readCredits();
-    if (credits !== null) return { buckets: aggregateToBuckets(credits), sessions: [] };
-  }
+  const chooseUnit = !entries.length && !previousBucketKeys.length;
   const legacyIds = new Set(conversations.filter(c => c.value?.history?.length).map(c => c.conversation_id));
+  let newestV3CallAt = -Infinity;
   for (const [id, calls] of v3) {
     if (legacyIds.has(id)) continue;
-    for (const entry of calls) entries.push(entry);
+    for (const entry of calls) {
+      if (chooseUnit) newestV3CallAt = Math.max(newestV3CallAt, entry.timestamp.getTime());
+      entries.push(entry);
+    }
+  }
+  // Preserve v2 > SQLite/archive > shared credits, and never add credits to
+  // a target that has token buckets. With only v3, an IDE reading may indicate
+  // ongoing shared-credit use, but old readings must not block CLI indefinitely.
+  if (chooseUnit) {
+    const credits = await readCredits();
+    const latestIdeCreditAt = Math.max(
+      credits.latestAt,
+      Number.isFinite(previousInfo?.latestIdeCreditAt) ? previousInfo.latestIdeCreditAt : -Infinity,
+    );
+    if (Number.isFinite(latestIdeCreditAt) && newestV3CallAt <= latestIdeCreditAt + IDE_CREDIT_WAIT_MS) {
+      if (credits.entries.length) return { buckets: aggregateToBuckets(credits.entries), sessions: [] };
+      // Reuse target-scoped parser metadata to protect the wait even if the
+      // last reading disappears on rotation. It never goes to the server.
+      const info = { latestIdeCreditAt };
+      if (entries.length) return { ...withholdUpload('waiting for the first whole IDE credit'), info };
+      return { buckets: [], sessions: [], info };
+    }
   }
   if (entries.length) {
     const buckets = aggregateToBuckets(entries);
