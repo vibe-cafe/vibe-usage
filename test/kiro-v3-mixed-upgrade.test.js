@@ -23,7 +23,7 @@ const nodeRunner = `
   await runSync({ throws: true, quiet: true });
 `;
 
-async function localIngest(t) {
+async function localIngest(t, uploadProject = true) {
   const root = mkdtempSync(join(tmpdir(), 'kiro-mixed-upgrade-'));
   const sessions = join(root, 'sessions');
   const archives = join(root, 'archives');
@@ -32,7 +32,7 @@ async function localIngest(t) {
   const uploads = [];
   const server = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
-    if (req.url.split('?')[0] === '/api/usage/settings') return res.end(JSON.stringify({ uploadProject: true }));
+    if (req.url.split('?')[0] === '/api/usage/settings') return res.end(JSON.stringify({ uploadProject }));
     if (req.url === '/api/usage/ingest' && req.method === 'POST') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -64,12 +64,12 @@ async function localIngest(t) {
 
 const windows = 'C:\\fixtures\\classic';
 
-function writeNative(sessions, id, turns = [1, 2]) {
+function writeNative(sessions, id, turns = [1, 2], promptPrefix = 'u') {
   const dir = join(sessions, 'wk', id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'session.json'), JSON.stringify({ id, workspacePaths: [windows], modelId: model }));
   const v3 = turns.flatMap(i => [
-    { id: 'u' + i, timestamp: date[i], payload: { type: 'user', content: input[i] } },
+    { id: promptPrefix + i, timestamp: date[i], payload: { type: 'user', content: input[i] } },
     { id: 'r' + i, timestamp: date[i], payload: {
       type: 'assistant', operationType: 'Reasoning', reasoningModelId: model, executionId: 'call' + i, content: output[i],
     } },
@@ -78,7 +78,7 @@ function writeNative(sessions, id, turns = [1, 2]) {
   writeFileSync(join(dir, 'messages.jsonl'), v3.map(r => JSON.stringify(r)).join('\n'));
 }
 
-async function replay(t, { sharedId = true, promptIds = true } = {}) {
+async function replay(t, { sharedId = true, promptIds = true, promptPrefix = 'u' } = {}) {
   const context = await localIngest(t);
   const { sessions, sync, uploads } = context;
   const id = 'sess_upgraded';
@@ -99,7 +99,7 @@ async function replay(t, { sharedId = true, promptIds = true } = {}) {
   ], 'the shipped keys for A and B must not change');
   uploads.length = 0;
 
-  writeNative(sessions, sharedId ? id : 'sess_other');
+  writeNative(sessions, sharedId ? id : 'sess_other', [1, 2], promptPrefix);
   await sync();
   const upgrade = uploads.splice(0);
   await sync();
@@ -121,8 +121,13 @@ test('Kiro same-ID upgrade without v2 prompt IDs preserves v2 despite identical 
   assert.deepEqual((await replay(t, { promptIds: false })).upgrade, []);
 });
 
-test('Kiro different session IDs keep independent B,C despite identical IDs, text and timing', async t => {
+test('a renamed sess_ copy with a v2 prompt ID cannot re-upload its imported history', async t => {
   const { upgrade } = await replay(t, { sharedId: false });
+  assert.deepEqual(upgrade, [], 'hold the whole copy, including its unverified tail');
+});
+
+test('independent prompt IDs keep B,C despite identical text and timing', async t => {
+  const { upgrade } = await replay(t, { sharedId: false, promptPrefix: 'independent-' });
   assert.deepEqual(upgrade.map(bucketKey), [b, c]);
 });
 
@@ -133,7 +138,7 @@ test('an unreadable v2 file never re-uploads B or exposes the archive while wait
   renameSync(file, file + '.saved');
   mkdirSync(file); // An actual read error even on Windows or when running as root.
   writeArchive(archives);
-  writeNative(sessions, 'sess_new', [0]);
+  writeNative(sessions, 'sess_new', [0], 'independent-');
   const result = await sync();
   assert.deepEqual(uploads, [], 'skipped alone does not suppress uploads');
   assert.match(result.stderr, /kiro: failed to read the v2 session store/);
@@ -210,6 +215,45 @@ function writeCredits(env, values) {
   }).join('\n'));
 }
 
+for (const uploadProject of [true, false]) {
+  test(`a fractional first IDE sync waits for credits instead of locking in v3 (projects: ${uploadProject})`, async t => {
+    const { sessions, env, sync, uploads } = await localIngest(t, uploadProject);
+    writeNative(sessions, 'sess_new');
+    writeCredits(env, [1.1, 1.2]);
+    await sync();
+    assert.deepEqual(uploads, [], 'no CLI token key before the first whole credit');
+    writeCredits(env, [1.1, 1.2, 6.7]);
+    await sync();
+    assert.deepEqual(uploads.splice(0).map(b => [bucketKey(b), b.totalTokens]), [
+      ['kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z', 5],
+    ]);
+    await sync();
+    assert.deepEqual(uploads, [], 'an unchanged credit delta is not re-sent');
+  });
+}
+
+test('a log without any valid credit readings does not suppress v3', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  writeNative(sessions, 'sess_new');
+  writeCredits(env, [null, '', -1]);
+  await sync();
+  assert.deepEqual(uploads.map(bucketKey), [b, c]);
+});
+
+test('when the last token source disappears, warn and retain the prior keys', async t => {
+  const { sessions, sync, uploads } = await localIngest(t);
+  writeNative(sessions, 'sess_new');
+  await sync();
+  assert.deepEqual(uploads.splice(0).map(bucketKey), [b, c]);
+  const dir = join(sessions, 'wk', 'sess_new');
+  renameSync(dir, join(sessions, 'held'));
+  const gap = await sync();
+  assert.match(gap.stderr, /kiro: upload withheld: no token history available/);
+  renameSync(join(sessions, 'held'), dir);
+  await sync();
+  assert.deepEqual(uploads, []);
+});
+
 test('an existing IDE user keeps shared credits through a v3 upgrade and log rotation', async t => {
   const { sessions, env, sync, uploads } = await localIngest(t);
   writeCredits(env, [1, 3]);
@@ -221,7 +265,8 @@ test('an existing IDE user keeps shared credits through a v3 upgrade and log rot
   await sync();
   assert.deepEqual(uploads, []);
   writeCredits(env, []);
-  await sync();
+  const gap = await sync();
+  assert.match(gap.stderr, /kiro: upload withheld: no whole-credit delta available/);
   await sync();
   assert.deepEqual(uploads, [], 'do not fill a gap in credit snapshots with CLI estimates');
   writeCredits(env, [1, 3, 8]);
@@ -269,7 +314,8 @@ test('a zero-byte v2 stream cannot replace prior keys with archive projects', as
   const original = readFileSync(file);
   writeFileSync(file, '');
   writeArchive(archives);
-  await sync();
+  const gap = await sync();
+  assert.match(gap.stderr, /kiro: upload withheld: prior token keys cannot be reproduced/);
   assert.deepEqual(uploads, [], 'no full path from the archive while a shipped v2 key is missing');
   writeFileSync(file, original.toString().split('\n')[0]);
   await sync();

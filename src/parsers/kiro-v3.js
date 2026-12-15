@@ -205,9 +205,15 @@ function continuationIds(previous, current) {
   return tail.some(id => prior.has(id)) ? new Set() : new Set(tail);
 }
 
-export async function readKiroV3Sessions(root, estimateTokens, imageTokens, overhead, v2Sessions) {
+export async function readKiroV3Sessions(root, estimateTokens, imageTokens, overhead, v2Sessions = new Map()) {
   const sessions = new Map();
   const seenCalls = new Set();
+  const v2Prompts = new Set();
+  for (const { promptIds } of v2Sessions.values()) {
+    for (const id of promptIds) {
+      if (typeof id === 'string' && id.trim()) v2Prompts.add(id);
+    }
+  }
   for (const session of findSessions(root)) {
     if (sessions.has(session.id)) continue;
     let history;
@@ -217,7 +223,10 @@ export async function readKiroV3Sessions(root, estimateTokens, imageTokens, over
       continue;
     }
     if (!history.calls.length) continue;
-    const previous = v2Sessions?.get(session.id);
+    const previous = v2Sessions.get(session.id);
+    // A fork of an import can have a native-looking name but still contain
+    // v2 prompts. Only a same-ID continuation has a provable cut point.
+    if (!previous && history.promptIds.some(id => v2Prompts.has(id))) continue;
     const keep = previous && continuationIds(previous.promptIds, history.promptIds);
     const entries = [];
     for (const { key, entry, promptId } of history.calls) {
