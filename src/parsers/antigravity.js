@@ -2,7 +2,12 @@ import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { additionalAntigravityDbDirs, antigravityConversationDirs, t3AntigravityDbDirs } from '../extra-roots.js';
+import {
+  additionalAntigravityDbDirs,
+  antigravityConversationDirs,
+  orcaAntigravityDbDirs,
+  t3AntigravityDbDirs,
+} from '../extra-roots.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
   hasTokenUsage,
@@ -503,9 +508,12 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
   // Keep the original paths first. An existing symlink wins a same-size
   // cascade tie, including its cache key and the session identity it uploaded.
   const strictDirs = new Set(additional.dirs);
-  const t3Warnings = [];
-  const t3Dirs = new Set(t3AntigravityDbDirs(home, t3Warnings));
-  const dedupDirs = new Set([...strictDirs, ...t3Dirs]);
+  const autoWarnings = [];
+  const t3Dirs = new Set(t3AntigravityDbDirs(home, autoWarnings));
+  // Orca's per-session agy stores are auto-discovered like T3's: non-strict,
+  // deduped by cascade id, and never able to blank the official stores.
+  const orcaDirs = new Set(orcaAntigravityDbDirs(home));
+  const dedupDirs = new Set([...strictDirs, ...t3Dirs, ...orcaDirs]);
   const conversationDirs = [...new Set([...defaultDirs, ...dedupDirs])];
   const candidates = [];
   const scannedDirs = [];
@@ -519,8 +527,8 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
     } catch (err) {
       if (!strict && err.code === 'ENOENT') continue;
       const warning = `antigravity: cannot read directory ${dir}: ${err.message}`;
-      if (!strict && t3Dirs.has(dir)) {
-        t3Warnings.push(warning);
+      if (!strict && (t3Dirs.has(dir) || orcaDirs.has(dir))) {
+        autoWarnings.push(warning);
         continue;
       }
       return {
@@ -612,7 +620,7 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
         }
       } catch (err) {
         if (!strict) {
-          const fileWarnings = t3Dirs.has(dir) ? t3Warnings : warnings;
+          const fileWarnings = (t3Dirs.has(dir) || orcaDirs.has(dir)) ? autoWarnings : warnings;
           fileWarnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
           continue;
         }
@@ -625,9 +633,9 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
 
     const { project, hasRecords, records: compactRecords, events: compactEvents } = parsedCascade;
     // A zero-byte file is an empty shell (creation interrupted); official stores skip it silently too.
-    if (t3Dirs.has(dir) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length
+    if ((t3Dirs.has(dir) || orcaDirs.has(dir)) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length
       && statSync(dbPath, { throwIfNoEntry: false })?.size) {
-      t3Warnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
+      autoWarnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
     }
     if (hasRecords) {
       dbHandled.add(cascadeId);
@@ -776,6 +784,6 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
     ...(warnings.length > 0 ? { skipped: true } : {}),
-    ...(warnings.length || t3Warnings.length ? { warnings: [...warnings, ...t3Warnings] } : {}),
+    ...(warnings.length || autoWarnings.length ? { warnings: [...warnings, ...autoWarnings] } : {}),
   };
 }

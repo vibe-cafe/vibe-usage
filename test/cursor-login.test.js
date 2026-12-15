@@ -832,11 +832,12 @@ test('the app hands its sign-in over on stdin: quota reads with it, refresh prin
   assert.match(unusable.stderr, /无法识别/);
 });
 
-test('a terminal sign-in is refused on a system proxy the CLI was not told about; an app\'s is not', async t => {
+// A fixed system proxy is followed instead (#218): test/cursor-system-proxy.test.js.
+test('a terminal sign-in is refused on a system proxy the CLI cannot work out; an app\'s is not', async t => {
   const { state, home, run } = await standIn(t);
   const terminal = await run(['login', 'cursor', '--no-browser'], '', { VIBE_USAGE_SYSTEM_PROXY: '1' });
   assert.equal(terminal.code, 1);
-  assert.match(terminal.stderr, /检测到系统代理，但这个进程没有收到代理环境变量/);
+  assert.match(terminal.stderr, /未发送任何请求：读不懂系统代理设置（可在终端设置 HTTPS_PROXY，或交给桌面端同步）/);
   assert.equal(state.polls, 0, 'nothing sent');
   assert.equal(existsSync(join(home, 'cursor-login.json')), false);
   // --json alone is not an app: still refused.
@@ -881,12 +882,12 @@ test('the api2 stand-in hook only takes a loopback address', () => {
   assert.equal(cursorApiBase({ VIBE_USAGE_CURSOR_API_BASE_URL: 'not a url' }), 'https://api2.cursor.sh');
 });
 
-test('sync and quota: a stored sign-in sends nothing on a system proxy the process was not told about', async t => {
+test('sync and quota: a stored sign-in sends nothing on a system proxy the process cannot work out', async t => {
   isolateParser(t, { VIBE_USAGE_SYSTEM_PROXY: '1' });
   writeStoredCursorLogin(cursorCredential({ accessToken: tokenFor('user_a', DAY), refreshToken: 'r' }), process.env);
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => { throw new Error('no request'); });
   const result = await cursor.parse({ previousInfo: RECENT_INFO('user_a') });
-  assert.match(result.warnings[0], /检测到系统代理/);
+  assert.match(result.warnings[0], /Cursor 本次未同步：读不懂系统代理设置/);
   const quota = await fetchCursorQuota({ environment: process.env, fetchImpl: async () => assert.fail('no request') });
   assert.equal(quota.status, 'unsupported');
   assert.match(quota.message, /system proxy/);

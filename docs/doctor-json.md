@@ -145,7 +145,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `backfill_paused` | 历史补齐本次暂停，下次继续 |
 | `account_changed` | 登录账号已更换 |
 | `events_regressed` | 最新事件时间回退（可能换成了另一个账号） |
-| `upload_withheld` | 部分窗口暂停上传（Magpie / Kiki 切点保护） |
+| `upload_withheld` | 部分用量暂缓上传（Codex Ultrafast / Magpie / Kiki 切点保护，或 Trae 副本找不到原时间桶） |
 | `parser_error` | 解析出错 |
 | `invalid_result` | 解析结果无效 |
 | `other` | 其他（新的或改过措辞的警告） |

@@ -17,6 +17,7 @@ import {
 } from '../src/parsers/antigravity-db.js';
 import { parse, parseWinProcessList } from '../src/parsers/antigravity.js';
 import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roots.js';
+import { orcaConfigDir } from '../src/orca-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
 import { antigravityActivity } from '../src/quotas/providers/antigravity-state.js';
 
@@ -27,6 +28,19 @@ test.after(() => {
   if (previousParserCacheDir === undefined) delete process.env.VIBE_USAGE_CACHE_DIR;
   else process.env.VIBE_USAGE_CACHE_DIR = previousParserCacheDir;
   rmSync(parserCacheDir, { recursive: true, force: true });
+});
+
+// Discovery reads the machine's Orca root even when a test passes only `home`
+// as a fixture. Clear the relocating variables for the whole file so tests
+// never pick up a developer's real Orca stores (PR #255 review).
+const orcaEnvKeys = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA'];
+const previousOrcaEnv = Object.fromEntries(orcaEnvKeys.map(key => [key, process.env[key]]));
+for (const key of orcaEnvKeys) delete process.env[key];
+test.after(() => {
+  for (const key of orcaEnvKeys) {
+    if (previousOrcaEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousOrcaEnv[key];
+  }
 });
 
 // ── Minimal protobuf encoder (mirrors the wire format the decoder reads) ──
@@ -913,6 +927,56 @@ test('database failure inside a configured Antigravity home skips the source', a
     else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Orca isolated agy sessions are discovered for usage and detection', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const home = mkdtempSync(join(tmpdir(), 'vibe-agy-orca-'));
+  // CI sets XDG_CONFIG_HOME; discovery must see the fixture's own Orca root,
+  // not the runner's, and the platform default differs on macOS/Windows.
+  const envKeys = ['VIBE_USAGE_ANTIGRAVITY_DIRS', 'XDG_CONFIG_HOME', 'ORCA_CONFIG_DIR', 'APPDATA'];
+  const previous = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  t.after(() => {
+    for (const key of envKeys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const sessions = join(orcaConfigDir(home, {}, process.platform), 'agy-sessions');
+  const conversations = join(sessions, 'session-hash', 'conversations');
+  mkdirSync(conversations, { recursive: true });
+  const db = new DatabaseSync(join(conversations, 'cascade.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB)');
+    db.prepare('INSERT INTO gen_metadata VALUES (1, ?)').run(buildBlob({
+      input: 777, totalOutput: 20, seconds: 1783484000, displayName: 'Orca (Neon)',
+    }));
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, buildStep({ source: 4, seconds: 1783484000 }));
+  } finally { db.close(); }
+
+  const result = await parse({ home });
+  assert.equal(result.skipped, undefined);
+  assert.deepEqual(Object.fromEntries(result.buckets.map(b => [b.model, b.inputTokens])), {
+    'Orca (Neon)': 777,
+  });
+  assert.ok(findAntigravityDataDirs([], home).includes(dirname(conversations)));
+  // Quota activity deliberately does not include Orca stores yet: that changes
+  // when account-bearing requests are sent to Google, so it is reviewed
+  // separately from usage discovery (issue #252, PR #255 review).
+  assert.equal(antigravityActivity(home).files, 0);
+
+  // A half-written Orca store is warning-only: it cannot blank the good one.
+  mkdirSync(join(sessions, 'broken-hash', 'conversations'), { recursive: true });
+  writeFileSync(join(sessions, 'broken-hash', 'conversations', 'broken.db'), 'not sqlite');
+  const still = await parse({ home });
+  assert.equal(still.skipped, undefined);
+  assert.equal(still.buckets[0].inputTokens, 777);
+  assert.ok(still.warnings?.some(w => /broken\.db/.test(w)));
 });
 
 test('a locked cascade keeps its usage after unlocking and reusing the cache', async t => {

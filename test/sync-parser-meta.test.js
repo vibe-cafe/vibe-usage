@@ -159,6 +159,7 @@ for (const [label, mode] of [['fails', 'fail'], ['is killed after the state was 
           VIBE_USAGE_STATE_DIR: stateDir,
           CURSOR_STATE_DB_PATH: dbPath,
           CURSOR_WEB_BASE_URL: backend.url,
+          VIBE_USAGE_SYSTEM_PROXY: '0',
         };
         const command = `
           import { parsers } from './src/parsers/index.js';
@@ -317,7 +318,7 @@ async function cursorClient(backend) {
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_fallback', apiUrl: backend.url, hostname: 'fallback-host' }));
   const env = {
     ...process.env, HOME: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_STATE_DIR: stateDir,
-    CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url,
+    CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_SYSTEM_PROXY: '0',
   };
   const command = `
     import { parsers } from './src/parsers/index.js';

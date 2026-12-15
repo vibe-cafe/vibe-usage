@@ -168,7 +168,7 @@ test('Alma emits usage buckets without chat content or session metadata', async 
       timestamp, cache_write_input_tokens
     ) VALUES
       ('usage_1', 'message_1', 'thread_1', 'claude-sonnet', 'private-provider',
-       100, 30, 400, 10, '2026-08-06T09:05:00.000Z', 20),
+       520, 30, 400, 10, '2026-08-06T09:05:00.000Z', 20),
       ('usage_2', 'message_2', 'thread_1', 'claude-sonnet', 'private-provider',
        50, 15, 0, 5, '2026-08-06T09:25:00.000Z', 0),
       ('usage_3', 'message_3', 'thread_2', NULL, NULL,
@@ -184,25 +184,25 @@ test('Alma emits usage buckets without chat content or session metadata', async 
         project: 'Public Project',
         bucketStart: '2026-08-06T09:00:00.000Z',
         inputTokens: 170,
-        outputTokens: 45,
+        outputTokens: 30,
         cachedInputTokens: 400,
         reasoningOutputTokens: 15,
         cacheCreation5mTokens: 0,
         cacheCreation1hTokens: 0,
-        totalTokens: 230,
+        totalTokens: 215,
       },
       {
         source: 'alma',
         model: 'unknown',
         project: 'safe-basename',
         bucketStart: '2026-08-06T09:30:00.000Z',
-        inputTokens: 8,
+        inputTokens: 5,
         outputTokens: 3,
         cachedInputTokens: 2,
         reasoningOutputTokens: 0,
         cacheCreation5mTokens: 0,
         cacheCreation1hTokens: 0,
-        totalTokens: 11,
+        totalTokens: 8,
       },
     ]);
     assert.deepEqual(result.sessions, []);
@@ -210,6 +210,122 @@ test('Alma emits usage buckets without chat content or session metadata', async 
     assert.equal(serialized.includes('PRIVATE_ALMA'), false);
     assert.equal(serialized.includes('/Users/private'), false);
     assert.equal(serialized.includes('private-provider'), false);
+  });
+});
+
+test('Alma deducts cached input and reasoning tokens from inclusive usage_records', async () => {
+  await withAlmaDb(`${schema}
+    INSERT INTO workspaces (id, path, name) VALUES
+      ('ws_1', '/Users/private/demo', 'Demo');
+    INSERT INTO chat_threads (id, workspace_id) VALUES
+      ('thread_1', 'ws_1');
+    INSERT INTO usage_records (
+      id, message_id, thread_id, model, provider_id,
+      input_tokens, output_tokens, cached_input_tokens, reasoning_tokens,
+      timestamp, cache_write_input_tokens
+    ) VALUES
+      ('usage_1', 'message_1', 'thread_1', 'provider:model-reasoning', NULL,
+       175675, 42067, 166093, 11963, '2026-08-06T10:05:00.000Z', 0),
+      ('usage_2', 'message_2', 'thread_1', 'provider:model-cached', NULL,
+       244359, 881, 244111, 0, '2026-08-06T10:35:00.000Z', 0);
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, [
+      {
+        source: 'alma',
+        model: 'model-reasoning',
+        project: 'Demo',
+        bucketStart: '2026-08-06T10:00:00.000Z',
+        inputTokens: 9582,
+        outputTokens: 30104,
+        cachedInputTokens: 166093,
+        reasoningOutputTokens: 11963,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 51649,
+      },
+      {
+        source: 'alma',
+        model: 'model-cached',
+        project: 'Demo',
+        bucketStart: '2026-08-06T10:30:00.000Z',
+        inputTokens: 248,
+        outputTokens: 881,
+        cachedInputTokens: 244111,
+        reasoningOutputTokens: 0,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 1129,
+      },
+    ]);
+  });
+});
+
+test('Alma does not double-count Anthropic cache_write_input_tokens included in input_tokens', async () => {
+  await withAlmaDb(`${schema}
+    INSERT INTO workspaces (id, path, name) VALUES
+      ('ws_1', '/Users/private/demo', 'Demo');
+    INSERT INTO chat_threads (id, workspace_id) VALUES
+      ('thread_1', 'ws_1');
+    INSERT INTO usage_records (
+      id, message_id, thread_id, model, provider_id,
+      input_tokens, output_tokens, cached_input_tokens, reasoning_tokens,
+      timestamp, cache_write_input_tokens
+    ) VALUES
+      ('usage_1', 'message_1', 'thread_1', 'anthropic:claude-sonnet', NULL,
+       700, 100, 400, 30, '2026-08-06T11:05:00.000Z', 200);
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, [
+      {
+        source: 'alma',
+        model: 'claude-sonnet',
+        project: 'Demo',
+        bucketStart: '2026-08-06T11:00:00.000Z',
+        inputTokens: 300,
+        outputTokens: 70,
+        cachedInputTokens: 400,
+        reasoningOutputTokens: 30,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 400,
+      },
+    ]);
+  });
+});
+
+test('Alma clamps negative deductions per row so malformed rows cannot erode other rows in the same bucket', async () => {
+  await withAlmaDb(`${schema}
+    INSERT INTO workspaces (id, path, name) VALUES
+      ('ws_1', '/Users/private/demo', 'Demo');
+    INSERT INTO chat_threads (id, workspace_id) VALUES
+      ('thread_1', 'ws_1');
+    INSERT INTO usage_records (
+      id, message_id, thread_id, model, provider_id,
+      input_tokens, output_tokens, cached_input_tokens, reasoning_tokens,
+      timestamp, cache_write_input_tokens
+    ) VALUES
+      ('usage_1', 'message_1', 'thread_1', 'claude-sonnet', NULL,
+       100, 10, 400, 25, '2026-08-06T09:05:00.000Z', 20),
+      ('usage_2', 'message_2', 'thread_1', 'claude-sonnet', NULL,
+       50, 30, 0, 0, '2026-08-06T09:25:00.000Z', 0);
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, [
+      {
+        source: 'alma',
+        model: 'claude-sonnet',
+        project: 'Demo',
+        bucketStart: '2026-08-06T09:00:00.000Z',
+        inputTokens: 70,
+        outputTokens: 30,
+        cachedInputTokens: 400,
+        reasoningOutputTokens: 25,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 125,
+      },
+    ]);
   });
 });
 
