@@ -13,6 +13,18 @@ import { gunzipSync } from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 
+// Orca discovery reads these and falls back to the home directory (HOME, or
+// USERPROFILE on Windows). In a terminal Orca started, CHISEL_SESSION_DB names
+// the developer's real Devin store, so every test that discovers Devin stores
+// through the environment starts from a copy without them.
+const ORCA_ENV_KEYS = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA', 'CHISEL_SESSION_DB'];
+
+function envWithoutOrca(env, home) {
+  const isolated = { ...env, HOME: home, USERPROFILE: home };
+  for (const key of ORCA_ENV_KEYS) delete isolated[key];
+  return isolated;
+}
+
 async function withServer(handler, run) {
   const server = createServer(handler);
   await new Promise((resolve, reject) => {
@@ -544,8 +556,7 @@ test('devin partial read protects upload state until the failed store recovers',
       apiKey: 'vbu_devin_recovery_test', apiUrl, hostname: 'devin-recovery-test',
     }));
     const env = {
-      ...process.env,
-      HOME: homeDir,
+      ...envWithoutOrca(process.env, homeDir),
       VIBE_USAGE_DEV: '0',
       VIBE_USAGE_CONFIG_DIR: configDir,
       VIBE_USAGE_STATE_DIR: stateDir,
@@ -713,13 +724,14 @@ test('devin status detection includes configured extra roots', async t => {
     rmSync(db.root, { recursive: true, force: true });
     rmSync(emptyData, { recursive: true, force: true });
   });
-  const keys = ['XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'APPDATA', 'ORCA_CONFIG_DIR', 'CHISEL_SESSION_DB'];
+  const keys = ['XDG_DATA_HOME', 'HOME', 'USERPROFILE', ...ORCA_ENV_KEYS];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  for (const key of ORCA_ENV_KEYS) delete process.env[key];
+  process.env.HOME = emptyData;
+  process.env.USERPROFILE = emptyData;
   process.env.XDG_DATA_HOME = emptyData;
   process.env.APPDATA = emptyData;
   process.env.ORCA_CONFIG_DIR = emptyData;
-  delete process.env.XDG_CONFIG_HOME;
-  delete process.env.CHISEL_SESSION_DB;
   t.after(() => {
     for (const key of keys) {
       if (previous[key] === undefined) delete process.env[key];

@@ -17,13 +17,19 @@ function writeSession(root, projectSlug, sessionId, { settings, records }) {
 
 async function withDroidSessions(run, { catalog } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-droid-'));
+  const home = mkdtempSync(join(tmpdir(), 'vibe-usage-droid-home-'));
   const previousSessions = process.env.VIBE_USAGE_DROID_SESSIONS;
   const previousSettings = process.env.VIBE_USAGE_DROID_SETTINGS;
-  // detectInstalledTools() enumerates default Orca dirs too; isolate the
-  // fixture from the developer machine's real Orca stores.
-  const orcaEnvKeys = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA'];
-  const previousOrcaEnv = Object.fromEntries(orcaEnvKeys.map(key => [key, process.env[key]]));
+  // detectInstalledTools() enumerates Orca stores too. Removing the Orca
+  // variables alone would send discovery to the default Orca directory under
+  // the real home (and CHISEL_SESSION_DB, set in a terminal Orca started,
+  // names the real Devin store), so the home moves to an empty directory too.
+  const orcaEnvKeys = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA', 'CHISEL_SESSION_DB'];
+  const savedKeys = [...orcaEnvKeys, 'HOME', 'USERPROFILE'];
+  const previousEnv = Object.fromEntries(savedKeys.map(key => [key, process.env[key]]));
   for (const key of orcaEnvKeys) delete process.env[key];
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.VIBE_USAGE_DROID_SESSIONS = root;
   if (catalog) {
     const settingsPath = join(root, 'factory-settings.json');
@@ -39,11 +45,12 @@ async function withDroidSessions(run, { catalog } = {}) {
     else process.env.VIBE_USAGE_DROID_SESSIONS = previousSessions;
     if (previousSettings === undefined) delete process.env.VIBE_USAGE_DROID_SETTINGS;
     else process.env.VIBE_USAGE_DROID_SETTINGS = previousSettings;
-    for (const key of orcaEnvKeys) {
-      if (previousOrcaEnv[key] === undefined) delete process.env[key];
-      else process.env[key] = previousOrcaEnv[key];
+    for (const key of savedKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
     }
     rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 }
 

@@ -489,45 +489,52 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `d
   27,725,394 tokens and 92 sessions. With projects hidden, all 67 upload bucket keys
   and all 92 session keys were unique and matched their hashes in the copied upload
   state. The machine had no `~/.t3` or configured Antigravity root.
- - **Orca harness stores (issues #252, #254):** `src/orca-roots.js` discovers the
-   read-only data roots Orca gives its agents, grouped by source id:
-   `<orca>/agy-sessions/<id>/conversations/*.db` for Antigravity and
-   `<orca>/managed-data-accounts/devin/<id>/.../sessions.db` (plus an explicit
-   `CHISEL_SESSION_DB`) for Devin. The Orca root is `ORCA_CONFIG_DIR`, else the
-   platform Electron `userData` path (`~/Library/Application Support/orca` on
-   macOS, `$XDG_CONFIG_HOME/orca` / `~/.config/orca` on Linux,
-   `%APPDATA%\orca` on Windows); `orcaConfigDir()` is pure and takes `home`,
-   `env` and `platform`. Antigravity's Orca dirs join T3 as non-strict
-   auto-discovery for usage: they take part in cascade-id dedup and
-   `findAntigravityDataDirs()`, but a broken or half-written store only warns
-   and cannot blank the official stores. They deliberately do **not** join the
-   quota activity fingerprint: counting Orca-only activity there would start
-   sending account-bearing quota requests for users who were never asked, so
-   that change needs its own maintainer decision (PR #255 review).
-   `VIBE_USAGE_ANTIGRAVITY_DIRS` disables Orca discovery just as it disables T3,
-   and `VIBE_USAGE_DEVIN_DB` disables Devin Orca discovery the same way, so
-   fixtures never read a developer machine's real Orca stores. Devin merges
-   every discovered database into one row set and relies on its existing
-   `(session_id, message_id)` dedup (a session copied into two managed
-   accounts counts once), pushing rows one by one rather than spreading them
-   into call arguments. `VIBE_USAGE_DEVIN_DB` accepts multiple path-delimited
-   paths, `config add-root devin <path>` accepts a DB file or a
-   data/managed-accounts container (including `<account>/cli/sessions.db`),
-   a configured root that resolves to nothing skips the source, and read
-   errors are isolated per store: healthy stores still sync, but a failure
-   in the default store or a configured root returns `skipped: true` with
-   the warning so sync.js keeps that store's prior upload state (a copied
-   session keeps the larger copy until recovery). A broken auto-discovered
-   Orca store only warns, so one stray empty account DB cannot keep Devin
-   skipped forever; if no store can be read at all the source skips.
-   `CHISEL_SESSION_DB` and `ORCA_CONFIG_DIR` are in `PRESERVED_SERVICE_ENV`;
-   `XDG_CONFIG_HOME` is deliberately not, because it relocates unrelated
-   tools' config (e.g. Cursor) and would change the daemon's network
-   behaviour. A custom `XDG_CONFIG_HOME` without `ORCA_CONFIG_DIR` is a
-   documented limitation for background sync.
-   Codex homes under Orca are not discovered here; that discovery needs the
-   Codex first-sync measurement below and `config add-root codex` remains the
-   manual path.
+- **Orca harness stores (issues #252, #254):** `src/orca-roots.js` discovers the
+  read-only data roots Orca gives its agents, grouped by source id:
+  `<orca>/agy-sessions/<id>/conversations/*.db` for Antigravity and
+  `<orca>/managed-data-accounts/devin/<id>/.../sessions.db` (plus an explicit
+  `CHISEL_SESSION_DB`) for Devin. The Orca root is `ORCA_CONFIG_DIR`, else the
+  platform Electron `userData` path (`~/Library/Application Support/orca` on
+  macOS, `$XDG_CONFIG_HOME/orca` / `~/.config/orca` on Linux,
+  `%APPDATA%\orca` on Windows); `orcaConfigDir()` is pure and takes `home`,
+  `env` and `platform`. Antigravity's Orca dirs join T3 as non-strict
+  auto-discovery for usage: they take part in cascade-id dedup and
+  `findAntigravityDataDirs()`, but a broken or half-written store only warns
+  and cannot blank the official stores. They deliberately do **not** join the
+  quota activity fingerprint: counting Orca-only activity there would start
+  sending account-bearing quota requests for users who were never asked, so
+  that change needs its own maintainer decision (PR #255 review).
+  `VIBE_USAGE_ANTIGRAVITY_DIRS` disables Orca discovery just as it disables T3,
+  and `VIBE_USAGE_DEVIN_DB` disables Devin Orca discovery the same way, so
+  fixtures never read a developer machine's real Orca stores. Devin merges
+  every discovered database into one row set and relies on its existing
+  `(session_id, message_id)` dedup (a session copied into two managed
+  accounts counts once), pushing rows one by one rather than spreading them
+  into call arguments. `VIBE_USAGE_DEVIN_DB` accepts multiple path-delimited
+  paths, `config add-root devin <path>` accepts a DB file or a
+  data/managed-accounts container (including `<account>/cli/sessions.db`),
+  a configured root that resolves to nothing skips the source, and read
+  errors are isolated per store: healthy stores still sync, but a failure
+  in the default store or a configured root returns `skipped: true` with
+  the warning. `skipped` only stops sync.js from pruning Devin's local state
+  keys, so the failed store's earlier keys stay in `state.json`; whatever the
+  healthy stores returned is still uploaded. A session copied into both the
+  failed store and a readable one is sent from the readable copy, so until
+  recovery the server shows that (possibly shorter) copy of the session; on
+  recovery the full copy hashes differently again and is uploaded once more.
+  Token buckets do not drop on the server meanwhile, but only because the
+  server keeps the larger value per bucket; the parser itself takes the
+  first readable copy, not the larger one. A broken auto-discovered
+  Orca store only warns, so one stray empty account DB cannot keep Devin
+  skipped forever; if no store can be read at all the source skips.
+  `CHISEL_SESSION_DB` and `ORCA_CONFIG_DIR` are in `PRESERVED_SERVICE_ENV`;
+  `XDG_CONFIG_HOME` is deliberately not, because it relocates unrelated
+  tools' config (e.g. Cursor) and would change the daemon's network
+  behaviour. A custom `XDG_CONFIG_HOME` without `ORCA_CONFIG_DIR` is a
+  documented limitation for background sync.
+  Codex homes under Orca are not discovered here; that discovery needs the
+  Codex first-sync measurement below and `config add-root codex` remains the
+  manual path.
 - **Fixture isolation:** overrides should isolate normal machine discovery.
   Grok ignores configured roots when `VIBE_USAGE_GROK_SESSIONS` is set. Pi
   currently still validates and appends explicit `extraRoots` when
