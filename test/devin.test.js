@@ -724,20 +724,21 @@ test('devin status detection includes configured extra roots', async t => {
     rmSync(db.root, { recursive: true, force: true });
     rmSync(emptyData, { recursive: true, force: true });
   });
-  const keys = ['XDG_DATA_HOME', 'HOME', 'USERPROFILE', ...ORCA_ENV_KEYS];
+  const keys = ['XDG_DATA_HOME', 'HOME', 'USERPROFILE', 'VIBE_USAGE_DEVIN_DB', ...ORCA_ENV_KEYS];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
-  for (const key of ORCA_ENV_KEYS) delete process.env[key];
-  process.env.HOME = emptyData;
-  process.env.USERPROFILE = emptyData;
-  process.env.XDG_DATA_HOME = emptyData;
-  process.env.APPDATA = emptyData;
-  process.env.ORCA_CONFIG_DIR = emptyData;
+  // Registered before any change, so the environment is restored whatever fails.
   t.after(() => {
     for (const key of keys) {
       if (previous[key] === undefined) delete process.env[key];
       else process.env[key] = previous[key];
     }
   });
+  for (const key of ['VIBE_USAGE_DEVIN_DB', ...ORCA_ENV_KEYS]) delete process.env[key];
+  process.env.HOME = emptyData;
+  process.env.USERPROFILE = emptyData;
+  process.env.XDG_DATA_HOME = emptyData;
+  process.env.APPDATA = emptyData;
+  process.env.ORCA_CONFIG_DIR = emptyData;
   const detected = extraRoots => detectInstalledTools({ extraRoots }).some(tool => tool.id === 'devin');
   assert.equal(detected({}), false);
   assert.equal(detected({ devin: [db.root] }), true);

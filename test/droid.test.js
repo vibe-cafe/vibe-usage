@@ -18,33 +18,29 @@ function writeSession(root, projectSlug, sessionId, { settings, records }) {
 async function withDroidSessions(run, { catalog } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-droid-'));
   const home = mkdtempSync(join(tmpdir(), 'vibe-usage-droid-home-'));
-  const previousSessions = process.env.VIBE_USAGE_DROID_SESSIONS;
-  const previousSettings = process.env.VIBE_USAGE_DROID_SETTINGS;
-  // detectInstalledTools() enumerates Orca stores too. Removing the Orca
-  // variables alone would send discovery to the default Orca directory under
-  // the real home (and CHISEL_SESSION_DB, set in a terminal Orca started,
-  // names the real Devin store), so the home moves to an empty directory too.
-  const orcaEnvKeys = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA', 'CHISEL_SESSION_DB'];
-  const savedKeys = [...orcaEnvKeys, 'HOME', 'USERPROFILE'];
+  // detectInstalledTools() enumerates Orca and Devin stores too. Removing the
+  // Orca variables alone would send discovery to the default Orca directory
+  // under the real home (CHISEL_SESSION_DB, set in a terminal Orca started,
+  // names the real Devin store, and Devin's default store sits under
+  // XDG_DATA_HOME), so those go and the home moves to an empty directory.
+  const clearedKeys = [
+    'ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'APPDATA',
+    'CHISEL_SESSION_DB', 'VIBE_USAGE_DEVIN_DB', 'VIBE_USAGE_DROID_SETTINGS',
+  ];
+  const savedKeys = [...clearedKeys, 'HOME', 'USERPROFILE', 'VIBE_USAGE_DROID_SESSIONS'];
   const previousEnv = Object.fromEntries(savedKeys.map(key => [key, process.env[key]]));
-  for (const key of orcaEnvKeys) delete process.env[key];
-  process.env.HOME = home;
-  process.env.USERPROFILE = home;
-  process.env.VIBE_USAGE_DROID_SESSIONS = root;
-  if (catalog) {
-    const settingsPath = join(root, 'factory-settings.json');
-    writeFileSync(settingsPath, `${JSON.stringify({ customModels: catalog }, null, 2)}\n`);
-    process.env.VIBE_USAGE_DROID_SETTINGS = settingsPath;
-  } else {
-    delete process.env.VIBE_USAGE_DROID_SETTINGS;
-  }
   try {
+    for (const key of clearedKeys) delete process.env[key];
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.VIBE_USAGE_DROID_SESSIONS = root;
+    if (catalog) {
+      const settingsPath = join(root, 'factory-settings.json');
+      writeFileSync(settingsPath, `${JSON.stringify({ customModels: catalog }, null, 2)}\n`);
+      process.env.VIBE_USAGE_DROID_SETTINGS = settingsPath;
+    }
     return await run(root);
   } finally {
-    if (previousSessions === undefined) delete process.env.VIBE_USAGE_DROID_SESSIONS;
-    else process.env.VIBE_USAGE_DROID_SESSIONS = previousSessions;
-    if (previousSettings === undefined) delete process.env.VIBE_USAGE_DROID_SETTINGS;
-    else process.env.VIBE_USAGE_DROID_SETTINGS = previousSettings;
     for (const key of savedKeys) {
       if (previousEnv[key] === undefined) delete process.env[key];
       else process.env[key] = previousEnv[key];

@@ -516,15 +516,20 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `d
   a configured root that resolves to nothing skips the source, and read
   errors are isolated per store: healthy stores still sync, but a failure
   in the default store or a configured root returns `skipped: true` with
-  the warning. `skipped` only stops sync.js from pruning Devin's local state
-  keys, so the failed store's earlier keys stay in `state.json`; whatever the
-  healthy stores returned is still uploaded. A session copied into both the
-  failed store and a readable one is sent from the readable copy, so until
-  recovery the server shows that (possibly shorter) copy of the session; on
-  recovery the full copy hashes differently again and is uploaded once more.
-  Token buckets do not drop on the server meanwhile, but only because the
-  server keeps the larger value per bucket; the parser itself takes the
-  first readable copy, not the larger one. A broken auto-discovered
+  the warning. For that run `skipped` keeps sync.js from pruning Devin's
+  local state keys (the failed store's earlier keys stay in `state.json`)
+  and from sending Devin's activity rows (`buildActivityRows()` takes only
+  sources that were not skipped); the buckets and sessions the healthy
+  stores returned are still uploaded. A session copied into both the failed
+  store and a readable one is sent from the readable copy, so until recovery
+  the server may show that (possibly shorter) copy of the session. After
+  recovery the full copy is uploaded again only if the session it yields
+  differs, i.e. its hash in `state.json` changes; two copies with the same
+  messages and times yield the same session even when their token counts
+  differ, and then only the buckets change. Token buckets do not drop on the
+  server meanwhile, but only because the server keeps the larger value per
+  bucket; the parser itself takes the first readable copy, not the larger
+  one. A broken auto-discovered
   Orca store only warns, so one stray empty account DB cannot keep Devin
   skipped forever; if no store can be read at all the source skips.
   `CHISEL_SESSION_DB` and `ORCA_CONFIG_DIR` are in `PRESERVED_SERVICE_ENV`;
