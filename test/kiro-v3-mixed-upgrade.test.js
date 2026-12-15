@@ -64,16 +64,16 @@ async function localIngest(t, uploadProject = true) {
 
 const windows = 'C:\\fixtures\\classic';
 
-function writeNative(sessions, id, turns = [1, 2], promptPrefix = 'u') {
+function writeNative(sessions, id, turns = [1, 2], promptPrefix = 'u', timestamps = date) {
   const dir = join(sessions, 'wk', id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'session.json'), JSON.stringify({ id, workspacePaths: [windows], modelId: model }));
   const v3 = turns.flatMap(i => [
-    { id: promptPrefix + i, timestamp: date[i], payload: { type: 'user', content: input[i] } },
-    { id: 'r' + i, timestamp: date[i], payload: {
+    { id: promptPrefix + i, timestamp: timestamps[i], payload: { type: 'user', content: input[i] } },
+    { id: 'r' + i, timestamp: timestamps[i], payload: {
       type: 'assistant', operationType: 'Reasoning', reasoningModelId: model, executionId: 'call' + i, content: output[i],
     } },
-    { id: 'end' + i, timestamp: date[i], payload: { type: 'turn_end', executionId: 'call' + i } },
+    { id: 'end' + i, timestamp: timestamps[i], payload: { type: 'turn_end', executionId: 'call' + i } },
   ]);
   writeFileSync(join(dir, 'messages.jsonl'), v3.map(r => JSON.stringify(r)).join('\n'));
 }
@@ -202,7 +202,7 @@ test('SQLite failure holds both the full-path archive and potentially shipped v3
   assert.deepEqual(uploads, [], 'recovering must not resend prior keys');
 });
 
-function writeCredits(env, values) {
+function writeCredits(env, values, timestamps = date) {
   const dir = join(env.KIRO_USER_PATH, '..', 'logs');
   mkdirSync(env.KIRO_USER_PATH, { recursive: true });
   mkdirSync(dir, { recursive: true });
@@ -211,7 +211,7 @@ function writeCredits(env, values) {
       commandName: 'GetUsageLimitsCommand',
       output: { usageBreakdownList: [{ resourceType: 'CREDIT', unit: 'INVOCATIONS', currentUsage }] },
     };
-    return date[i].replace('T', ' ').replace('Z', '.000') + ' [info] ' + JSON.stringify(line);
+    return timestamps[i].replace('T', ' ').replace('Z', '.000') + ' [info] ' + JSON.stringify(line);
   }).join('\n'));
 }
 
@@ -236,6 +236,78 @@ test('a log without any valid credit readings does not suppress v3', async t => 
   const { sessions, env, sync, uploads } = await localIngest(t);
   writeNative(sessions, 'sess_new');
   writeCredits(env, [null, '', -1]);
+  await sync();
+  assert.deepEqual(uploads.map(bucketKey), [b, c]);
+});
+
+test('the first IDE credit wait ends only when a v3 call is over seven days newer', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  // These are historic timestamps; the current wall clock must not expire the
+  // wait. Scan the newest call by time, not the first/last directory visited.
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-06T10:05:00Z']);
+  writeCredits(env, [1.1]);
+  const waiting = await sync();
+  assert.match(waiting.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  const history = JSON.parse(readFileSync(join(env.VIBE_USAGE_STATE_DIR, 'sync-history.json'), 'utf8'));
+  assert.equal(history.entries.at(-1).tools.kiro.warnings.upload_withheld, 1);
+  assert.deepEqual(uploads, [], 'an IDE reading exactly seven days older still wins');
+
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-06T10:05:01Z']);
+  writeNative(sessions, 'sess_older', [0], 'second', ['2026-10-31T11:05:00Z']);
+  const released = await sync();
+  assert.doesNotMatch(released.stderr, /kiro: upload withheld/);
+  assert.deepEqual(uploads.splice(0).map(bucketKey).sort(), [
+    c, 'kiro|claude-sonnet-4.5|classic|kiro-mixed-fixture|2026-11-06T10:00:00.000Z',
+  ]);
+  writeCredits(env, [1.1, 6.7], ['2026-11-06T10:06:00Z', '2026-11-06T10:07:00Z']);
+  await sync();
+  assert.deepEqual(uploads, [], 'later IDE use must not add a second unit or resend Kiro');
+});
+
+test('pre-upgrade IDE deltas do not lock a new target out of newer v3 usage', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  writeCredits(env, [1, 3]);
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-08T10:05:00Z']);
+  await sync();
+  assert.deepEqual(uploads.map(bucketKey), [
+    'kiro|claude-sonnet-4.5|classic|kiro-mixed-fixture|2026-11-08T10:00:00.000Z',
+  ]);
+});
+
+test('a first-sync log rotation inside the wait window does not lock in v3 tokens', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  // Observe a fractional reading even before the first v3 call exists.
+  writeCredits(env, [1.1]);
+  await sync();
+  writeNative(sessions, 'sess_new');
+  const log = join(env.KIRO_USER_PATH, '..', 'logs', 'q-client.log');
+  renameSync(log, `${log}.1`);
+  writeCredits(env, []);
+  const rotated = await sync();
+  assert.match(rotated.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  assert.deepEqual(uploads, [], 'a visible rotated log still supplies the latest reading');
+  rmSync(`${log}.1`);
+  const gap = await sync();
+  assert.match(gap.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  assert.deepEqual(uploads, [], 'even with no remaining readings the same-target watermark still applies');
+
+  writeCredits(env, [1.2, 6.7], date.slice(1));
+  await sync();
+  assert.deepEqual(uploads.map(b => [bucketKey(b), b.totalTokens]), [
+    ['kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z', 5],
+  ]);
+});
+
+test('an IDE watermark does not carry over when the upload target changes', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  writeNative(sessions, 'sess_new');
+  writeCredits(env, [1.1]);
+  await sync();
+  assert.deepEqual(uploads, []);
+  writeCredits(env, []);
+  const path = join(env.VIBE_USAGE_CONFIG_DIR, 'config.json');
+  const config = JSON.parse(readFileSync(path, 'utf8'));
+  writeFileSync(path, JSON.stringify({ ...config, apiKey: 'vbu_new_synthetic_account' }));
   await sync();
   assert.deepEqual(uploads.map(bucketKey), [b, c]);
 });
