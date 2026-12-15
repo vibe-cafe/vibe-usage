@@ -70,9 +70,9 @@ async function harness(t) {
     NODE_EXTRA_CA_CERTS: TEST_CA_FILE,
   };
   /** One product's quota read against `base`, with `extra` in its environment; Kimi's login expired unless `keepLogin`. */
-  const read = (id, base, extra = {}, { keepLogin = false } = {}) => {
+  const read = (id, base, extra = {}, { keepLogin = false, oauthBase = base } = {}) => {
     if (id === 'kimi-code' && !keepLogin) writeKimi();
-    const options = { id, home, usageURL: `${base}${USAGE_PATH[id]}`, oauthURL: `${base}/api/oauth/token` };
+    const options = { id, home, usageURL: `${base}${USAGE_PATH[id]}`, oauthURL: `${oauthBase}/api/oauth/token` };
     return new Promise((resolve, reject) => {
       execFile(process.execPath, ['--input-type=module', '-e', SCRIPT], {
         cwd: ROOT, env: { ...baseEnv, ...extra, QUOTA_TEST_OPTIONS: JSON.stringify(options) }, timeout: 60_000,
@@ -140,6 +140,37 @@ test('PAC, automatic discovery, unreadable settings, an empty answer or an unsur
     }
     // Kimi's login was not renewed either.
     assert.equal(JSON.parse(readFileSync(h.kimiFile, 'utf8')).access_token, 'expired-access');
+  }
+});
+
+test('Kimi\'s renewal and usage read are routed by host: each through the proxy the system names for it', async t => {
+  const h = await harness(t);
+  // macOS answers per host (`scutil --proxy <host>`): the login server (here
+  // the loopback stand-in) through SOCKS, the usage host through the HTTPS proxy.
+  const dir = join(h.home, 'per-host');
+  mkdirSync(dir);
+  const perHost = (host, settings) => writeFileSync(join(dir, host), `server = ${host}\n\nproxy #1\n${settings}`);
+  perHost('127.0.0.1', scutilTop({ socks: h.socks }));
+  perHost('tunnel-target.vibe-usage-proxy-test.invalid', scutilTop({ https: h.httpProxy }));
+  const product = await h.read('kimi-code', h.secureBase, { VIBE_USAGE_SYSTEM_PROXY: `scutil:${dir}` }, { oauthBase: h.plainBase });
+  assert.equal(product.status, 'ok', product.message);
+  assert.deepEqual(h.seen.proxy, [`socks5 127.0.0.1:${h.plainPort}`, 'http CONNECT tunnel-target.vibe-usage-proxy-test.invalid:443']);
+  assert.deepEqual(h.seen.plain.map(request => request.path), ['/api/oauth/token']);
+  assert.deepEqual(h.seen.secure.map(request => [request.path, request.authorization]), [['/coding/v1/usages', 'Bearer fresh-access']]);
+});
+
+test('a cached reading does not stand in for a pause', async t => {
+  const h = await harness(t);
+  const pac = h.hook('scutil', scutilTop({ pac: 'http://127.0.0.1:1/proxy.pac' }));
+  for (const id of PRODUCTS) {
+    assert.equal((await h.read(id, h.plainBase, { VIBE_USAGE_SYSTEM_PROXY: '0' })).status, 'ok', id);
+    h.clear();
+    const paused = await h.read(id, h.plainBase, { VIBE_USAGE_SYSTEM_PROXY: pac }, { keepLogin: true });
+    assert.equal(paused.status, 'unsupported', id);
+    assert.equal(paused.pauseReason, 'proxyUnsupported');
+    assert.notEqual(paused.source, 'cache');
+    assert.deepEqual(paused.meters, []);
+    assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, id);
   }
 });
 

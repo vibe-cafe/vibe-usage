@@ -1,5 +1,6 @@
 // The operating system's proxy settings, for the requests the CLI makes with a
-// Cursor account (network-privacy principle rules 1 and 2, workspace
+// vendor account -- Cursor's (#218) and the Kimi, ZCode and OpenCode Go quota
+// reads (#260) -- (network-privacy principle rules 1 and 2, workspace
 // AGENTS.md). The CLI otherwise follows only the proxy its environment names
 // (`env-proxy.js`); the desktop apps turn the system proxy and PAC into those
 // variables, but a terminal or the background service gets none.
@@ -10,9 +11,9 @@
 //   unreadable. On macOS the system itself picks the settings for each host
 //   (`scutil --proxy <host>`, per-domain settings such as a VPN's included).
 //   `systemProxyRoute()` gives the route of one request. `cursorRoute()`
-//   (cursor-login.js) sends Cursor's requests through a fixed proxy with
-//   `proxy-tunnel.js` and pauses them for the rest: only the system can
-//   evaluate a PAC script.
+//   (cursor-login.js) and `vendorRoute()` (system-route.js, the three quota
+//   reads) send those requests through a fixed proxy with `proxy-tunnel.js`
+//   and pause them for the rest: only the system can evaluate a PAC script.
 // - `systemProxyConfigured()` (2026-11-25): is anything configured at all.
 //   Kept for the desktop apps' paths: a stored Cursor sign-in in an app's run,
 //   and older Mac apps' (before 0.8.1) Cursor quota, which then reads the web
