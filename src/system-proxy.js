@@ -14,7 +14,10 @@
 //   `proxy-tunnel.js` and pauses them for the rest: only the system can
 //   evaluate a PAC script.
 // - `systemProxyConfigured()` (2026-11-25): is anything configured at all.
-//   Kept as it was for the desktop apps' paths, which are unchanged.
+//   Kept for the desktop apps' paths: a stored Cursor sign-in in an app's run,
+//   and older Mac apps' (before 0.8.1) Cursor quota, which then reads the web
+//   endpoint. It answers yes where the system cannot read its own settings
+//   (#265), as `systemProxySettings()` reads them as unreadable.
 //
 // Only read, never changed. A query that fails on macOS / Windows counts as
 // unreadable (when unsure, do not send). Not covered: Linux desktop proxy
@@ -26,7 +29,9 @@
 // settings cannot be read; `reg:<file>` that file read as the output of
 // `reg query` of the Internet Settings key; `scutil:<file>` that file read as
 // the output of `scutil --proxy <host>` for every host, `scutil:<directory>`
-// the file named after the host, else `default`.
+// the file named after the host, else `default`. With a `scutil` hook,
+// `VIBE_USAGE_SYSTEM_PROXY_STORE=<file>` is the recorded answer of
+// `show State:/Network/Global/Proxies` (#265; none: the store cannot be read).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -46,10 +51,44 @@ function scutilProxy(run, host) {
 }
 
 /**
+ * Whether `scutil` can read the system's network configuration at all (#265,
+ * approved by the maintainer 2026-12-16), asked only after an empty answer.
+ * `scutil --proxy` prints an empty dictionary in two cases that must not be
+ * confused: a process that may not reach the configuration service
+ * (com.apple.SystemConfiguration.configd) -- Codex's default sandboxes run
+ * commands that way -- and a machine whose network service has no proxy entry
+ * at all (a full-tunnel VPN such as WireGuard, Tailscale or sing-box as the
+ * primary service; probably no network yet), where the system sends direct.
+ * Reading the global proxy key from the dynamic store tells them apart: the
+ * sandbox answers `Permission denied` (exit code 0), any other process a
+ * dictionary or `No such key`. Only read.
+ */
+function storeAnswerReadable(text) {
+  const answer = String(text).trim();
+  if (/Permission denied/i.test(answer)) return false;
+  return answer === 'No such key' || answer.startsWith('<dictionary> {');
+}
+
+function configStoreReadable(run) {
+  try {
+    return storeAnswerReadable(run('/usr/sbin/scutil', [],
+      { input: 'show State:/Network/Global/Proxies\n', encoding: 'utf8', timeout: 2000, stdio: ['pipe', 'pipe', 'ignore'] }));
+  } catch {
+    return false;
+  }
+}
+
+/** Asked at most once per set of settings. */
+function once(ask) {
+  let answer;
+  return () => (answer === undefined ? (answer = ask()) : answer);
+}
+
+/**
  * macOS: the settings for each host, asked of the system when first needed
  * (`scutil --proxy <host>`, about 15 ms) and kept for this call's lifetime.
  */
-function byHost(answer) {
+function byHost(answer, readable) {
   const answers = new Map();
   return {
     kind: 'byHost',
@@ -57,7 +96,7 @@ function byHost(answer) {
       if (!answers.has(host)) {
         let config;
         try {
-          config = fromScutilHost(answer(host), host);
+          config = fromScutilHost(answer(host), host, readable);
         } catch {
           config = UNREADABLE;
         }
@@ -88,6 +127,16 @@ function windowsInternetSettings(run, { strict = false } = {}) {
   return query(`${machineWide ? 'HKLM' : 'HKCU'}\\${WINDOWS_SETTINGS_KEY}`);
 }
 
+/** The test hook's recorded `show State:/Network/Global/Proxies`; none: the store cannot be read. */
+function hookedStoreReadable(env) {
+  const path = env.VIBE_USAGE_SYSTEM_PROXY_STORE?.trim();
+  try {
+    return Boolean(path) && storeAnswerReadable(readFileSync(path, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 function testHook(env) {
   const forced = env.VIBE_USAGE_SYSTEM_PROXY?.trim();
   if (forced === '0') return { settings: NONE };
@@ -99,7 +148,7 @@ function testHook(env) {
     return { settings: byHost(host => {
       if (!statSync(path).isDirectory()) return readFileSync(path, 'utf8');
       return readFileSync(existsSync(join(path, host)) ? join(path, host) : join(path, 'default'), 'utf8');
-    }) };
+    }, once(() => hookedStoreReadable(env))) };
   }
   try {
     return { settings: fromRegistry(readFileSync(file[2], 'utf8')) };
@@ -123,7 +172,7 @@ function testHook(env) {
 export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
   if (forced) return forced.settings;
-  if (platform === 'darwin') return byHost(host => scutilProxy(run, host));
+  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), once(() => configStoreReadable(run)));
   try {
     if (platform === 'win32') return fromRegistry(windowsInternetSettings(run, { strict: true }));
   } catch {
@@ -145,7 +194,7 @@ export function systemProxyConfigured({ platform = process.platform, env = proce
     if (platform === 'darwin') {
       const text = scutilProxy(run);
       const root = parseScutil(text);
-      if (root && isEmptyDictionary(root)) return true;
+      if (root && isEmptyDictionary(root)) return !configStoreReadable(run);
       return /\b(?:HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)\s*:\s*1\b/
         .test(text);
     }
@@ -210,17 +259,16 @@ function stringList(value) {
 }
 
 /**
- * Whether `scutil` answered with an empty dictionary. Where the system cannot
- * read its own proxy settings -- a sandbox that may not reach the network
- * configuration service (configd), as Codex's default sandboxes run commands
- * -- `scutil --proxy` prints `<dictionary> {` `}` and exits 0, nothing on
- * stderr (#265, approved by the maintainer 2026-12-16): that cannot be read,
- * never "no proxy". Only a dictionary without any key counts. A machine whose
- * proxy settings were never touched answers without a single switch, only the
- * defaults (`ExceptionsList` *.local, 169.254/16 and `FTPPassive`; macOS 26 on
- * GitHub's runners), which is no proxy; missing switches read as off.
+ * Whether `scutil` answered with an empty dictionary (#265): no proxy where the
+ * system can read its settings, unreadable where it cannot
+ * (`configStoreReadable()`). Only a dictionary without any key counts. A
+ * machine whose proxy settings were never touched answers without a single
+ * switch, only the defaults (`ExceptionsList` *.local, 169.254/16 and
+ * `FTPPassive`; macOS 26 on GitHub's runners), which is no proxy; missing
+ * switches read as off.
  */
 const isEmptyDictionary = dict => Object.keys(dict).length === 0;
+const emptyAnswer = readable => (readable?.() ? NONE : UNREADABLE);
 
 /**
  * One macOS proxy dictionary. For an https URL macOS uses the secure web
@@ -272,22 +320,24 @@ const anyEnabled = node => isDictionary(node)
  * host in its domain, else the primary network service's settings) and
  * prints `server = <host>`, then each matching dictionary as `proxy #n`.
  * Several that differ cannot be told apart; none at all ("No matching proxy
- * configurations"), or an empty one (`isEmptyDictionary()`), is unreadable. An
- * answer without the `server` line is read as `scutil --proxy` alone
+ * configurations") is unreadable; an empty one (`isEmptyDictionary()`) is no
+ * proxy only where the system can read its settings (`readable()`). An answer
+ * without the `server` line is read as `scutil --proxy` alone
  * (`fromScutilTop()`).
  */
-function fromScutilHost(text, host) {
+function fromScutilHost(text, host, readable) {
   const answer = String(text);
   const header = answer.match(/^server = (.*)\r?\n/);
-  if (!header) return fromScutilTop(answer);
+  if (!header) return fromScutilTop(answer, readable);
   if (header[1].trim().toLowerCase() !== host) return UNREADABLE;
   const blocks = answer.slice(header[0].length).split(/^proxy #\d+\r?\n/m);
   if (blocks.shift().trim() || !blocks.length) return UNREADABLE;
   const configs = [];
   for (const block of blocks) {
     const dict = parseScutil(block);
-    if (!dict || isEmptyDictionary(dict)) return UNREADABLE;
-    configs.push(macConfig(dict, ownBypass(dict)));
+    if (!dict) return UNREADABLE;
+    if (isEmptyDictionary(dict) && emptyAnswer(readable) === UNREADABLE) return UNREADABLE;
+    configs.push(isEmptyDictionary(dict) ? NONE : macConfig(dict, ownBypass(dict)));
   }
   return configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))
     ? configs[0] : { kind: 'unsure', reason: 'domainUnsure' };
@@ -298,11 +348,12 @@ function fromScutilHost(text, host) {
  * still shows per-domain (`__SUPPLEMENTAL__`) or other per-interface or
  * per-service settings (`__SCOPED__`, `__SERVICES__`) that would proxy,
  * which of them applies to a host cannot be told from here. An empty answer is
- * unreadable (`isEmptyDictionary()`).
+ * read as in `fromScutilHost()`.
  */
-function fromScutilTop(text) {
+function fromScutilTop(text, readable) {
   const root = parseScutil(text);
-  if (!root || isEmptyDictionary(root)) return UNREADABLE;
+  if (!root) return UNREADABLE;
+  if (isEmptyDictionary(root)) return emptyAnswer(readable);
   const top = macConfig(root, ownBypass(root));
   if (anyEnabled(root.__SUPPLEMENTAL__)) return { kind: 'unsure', reason: 'domainUnsure' };
   const others = [...Object.values(isDictionary(root.__SCOPED__) ? root.__SCOPED__ : {}),

@@ -123,11 +123,30 @@ const RECORDED_SANDBOXED_TOP = '<dictionary> {\n}\n';
 const RECORDED_PRISTINE = 'server = cursor.com\n\nproxy #1\n<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n'
   + '    1 : 169.254/16\n  }\n  FTPPassive : 1\n}\n';
 
-/** macOS settings with `answers` (host → text, or a function of the host) as the system's; every call recorded. */
-function macSystem(answers) {
+// `show State:/Network/Global/Proxies` piped to `scutil`, asked after an empty
+// answer (#265): in a sandbox denied configd (recorded on macOS 27.0.1, also in
+// Codex's `:read-only` / `:workspace` sandboxes, exit code 0), where the global
+// key is missing, and where only per-interface settings exist (a full-tunnel VPN
+// as the primary service; `scutil --proxy <host>` then answers an empty
+// dictionary, byte for byte RECORDED_SANDBOXED).
+const STORE_DENIED = '  Permission denied\n  Permission denied\n';
+const STORE_NO_KEY = '  No such key\n';
+const STORE_SCOPED_ONLY = '<dictionary> {\n  __SCOPED__ : <dictionary> {\n    utun4 : <dictionary> {\n      ExceptionsList : <array> {\n'
+  + '        0 : *.local\n      }\n      FTPPassive : 1\n    }\n  }\n}\n';
+
+/**
+ * macOS settings with `answers` (host → text, or a function of the host) as
+ * the system's, and `store` as the dynamic store's answer (none: the query
+ * fails); every call recorded.
+ */
+function macSystem(answers, { store } = {}) {
   const calls = [];
   const settings = systemProxySettings({ platform: 'darwin', env: {}, run: (file, args) => {
     calls.push([file, ...args]);
+    if (!args.length) {
+      if (store === undefined) throw new Error('scutil failed');
+      return store;
+    }
     const text = typeof answers === 'function' ? answers(args[1]) : answers[args[1]] ?? answers.default;
     if (text === undefined) throw new Error('scutil failed');
     return text;
@@ -192,28 +211,47 @@ test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read'
   assert.deepEqual(systemProxySettings({ platform: 'linux', env: {}, run: () => assert.fail('not asked') }), { kind: 'none' });
 });
 
-test('macOS: an empty answer cannot be read (#265)', () => {
-  // Recorded on macOS 27.0.1 in a sandbox denied the network configuration
-  // service (com.apple.SystemConfiguration.configd), exit code 0, nothing on
-  // stderr -- as `scutil` answers inside Codex's default sandboxes.
-  for (const text of [RECORDED_SANDBOXED, RECORDED_SANDBOXED_TOP,
-    // Each matching dictionary counts: one empty among several is enough.
-    answer('cursor.com', dictionary({}), '<dictionary> {\n}\n'),
-    answer('cursor.com', '<dictionary> {\n}\n', dictionary({ https: '127.0.0.1:7890' })),
-  ]) assert.deepEqual(mac(text), { kind: 'unreadable' }, text);
-  // Any key at all is an answer: the defaults of settings never touched, a top level with only per-interface settings.
-  assert.deepEqual(mac(RECORDED_PRISTINE), { kind: 'none' });
-  assert.deepEqual(mac('<dictionary> {\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 0\n    }\n  }\n}\n'),
-    { kind: 'none' });
-  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {},
-    systemProxy: () => macSystem(host => RECORDED_PRISTINE.replace('cursor.com', host)).settings }), {});
-  assert.deepEqual(systemProxyRoute('https://cursor.com/', macSystem(() => RECORDED_SANDBOXED).settings),
+test('macOS: an empty answer is unreadable only where the system cannot read its settings (#265)', () => {
+  const macWith = (store, text) => systemProxyConfigFor('https://cursor.com/', macSystem(() => text, { store }).settings);
+  const empty = '<dictionary> {\n}\n';
+  // A sandbox denied the network configuration service: the store says so (or
+  // cannot be asked at all). One empty dictionary among several is enough.
+  for (const store of [STORE_DENIED, undefined, 'something else\n']) {
+    for (const text of [RECORDED_SANDBOXED, RECORDED_SANDBOXED_TOP, answer('cursor.com', dictionary({}), empty),
+      answer('cursor.com', empty, dictionary({ https: '127.0.0.1:7890' }))]) {
+      assert.deepEqual(macWith(store, text), { kind: 'unreadable' }, `${store} ${text}`);
+    }
+  }
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', macSystem(() => RECORDED_SANDBOXED, { store: STORE_DENIED }).settings),
     { route: 'stop', reason: 'unreadable' });
-  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => macSystem(() => RECORDED_SANDBOXED).settings }).block.reason,
-    'systemProxyUnreadable');
-  // The apps' check (`scutil --proxy` alone): an empty answer counts as a proxy, so a stored sign-in is not sent.
-  const configured = text => systemProxyConfigured({ platform: 'darwin', env: {}, run: () => text });
-  assert.equal(configured(RECORDED_SANDBOXED_TOP), true);
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {},
+    systemProxy: () => macSystem(host => answer(host, empty), { store: STORE_DENIED }).settings }).block.reason, 'systemProxyUnreadable');
+  // The system can read its settings and none applies (a full-tunnel VPN as
+  // the primary service, no global key): no proxy, direct through the VPN.
+  for (const store of [STORE_NO_KEY, STORE_SCOPED_ONLY]) {
+    assert.deepEqual(macWith(store, RECORDED_SANDBOXED), { kind: 'none' }, store);
+    assert.deepEqual(macWith(store, RECORDED_SANDBOXED_TOP), { kind: 'none' }, store);
+    assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => macSystem(host => answer(host, empty), { store }).settings }), {});
+  }
+  // Readable, one empty among dictionaries that differ: which applies cannot be told.
+  assert.deepEqual(macWith(STORE_NO_KEY, answer('cursor.com', empty, dictionary({ https: '127.0.0.1:7890' }))),
+    { kind: 'unsure', reason: 'domainUnsure' });
+  // The store is asked once per decision, and only after an empty answer.
+  const asked = macSystem(host => answer(host, empty), { store: STORE_NO_KEY });
+  cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => asked.settings });
+  assert.equal(asked.calls.filter(call => call.length === 1).length, 1);
+  const pristine = macSystem(host => RECORDED_PRISTINE.replace('cursor.com', host));
+  assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => pristine.settings }), {});
+  assert.equal(pristine.calls.filter(call => call.length === 1).length, 0, 'settings never touched: an answer, the store not asked');
+  assert.deepEqual(macWith(undefined, RECORDED_PRISTINE), { kind: 'none' });
+  // The apps' check (`scutil --proxy` alone): an empty answer counts as a
+  // proxy only where the store cannot be read, so a stored sign-in is not sent.
+  const configured = (text, store) => systemProxyConfigured({ platform: 'darwin', env: {},
+    run: (file, args) => { if (args.length) return text; if (store === undefined) throw new Error('scutil failed'); return store; } });
+  assert.equal(configured(RECORDED_SANDBOXED_TOP, STORE_DENIED), true);
+  assert.equal(configured(RECORDED_SANDBOXED_TOP, undefined), true);
+  assert.equal(configured(RECORDED_SANDBOXED_TOP, STORE_NO_KEY), false);
+  assert.equal(configured(RECORDED_SANDBOXED_TOP, STORE_SCOPED_ONLY), false);
   assert.equal(configured('<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 0\n  SOCKSEnable : 0\n}\n'), false);
   assert.equal(configured(RECORDED_PRISTINE.replace(/^[^<]*/, '')), false, 'settings never touched');
   assert.equal(configured('<dictionary> {\n  HTTPSEnable : 0\n}\n'), false, 'some of the switches');
@@ -267,10 +305,17 @@ test('macOS: an answer without the host line is read as the top level, and any s
     .block.reason, 'systemProxyScopedUnsure');
 });
 
-test('macOS: this machine\'s own `scutil --proxy cursor.com` reads (read-only)', { skip: process.platform !== 'darwin' }, () => {
+// Strict on GitHub's runners (or with VIBE_USAGE_STRICT_SCUTIL=1): it warns
+// when a macOS release prints answers this reader cannot read in an ordinary
+// session. On a developer's machine inside a sandbox, it is skipped instead.
+test('macOS: this machine\'s own `scutil --proxy cursor.com` reads (read-only)', { skip: process.platform !== 'darwin' }, t => {
   const text = execFileSync('/usr/sbin/scutil', ['--proxy', 'cursor.com'], { encoding: 'utf8', timeout: 5000 });
   assert.equal(text.split('\n')[0], 'server = cursor.com');
   const config = systemProxyConfigFor('https://cursor.com/', systemProxySettings({ platform: 'darwin', env: {} }));
+  if (config.kind === 'unreadable' && !process.env.GITHUB_ACTIONS && process.env.VIBE_USAGE_STRICT_SCUTIL !== '1') {
+    t.skip('this process cannot read the proxy settings (a sandbox?); strict on GitHub CI');
+    return;
+  }
   assert.notEqual(config.kind, 'unreadable', text);
 });
 
@@ -739,6 +784,31 @@ test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass se
     assert.equal(classifyWarning(result.warnings[0]), 'proxy_unsupported');
     assert.deepEqual(h.seen, { web: [], api: [], plain: [], proxy: [] }, 'not a single request');
   }
+});
+
+test('sync: an empty answer goes direct where the system can read its settings (a full-tunnel VPN), pauses where it cannot (#265)', async t => {
+  const h = await harness(t);
+  // cursor.com on loopback: only a direct request reaches it.
+  const web = `http://127.0.0.1:${h.plainPort}`;
+  const empty = h.systemHosts({ '127.0.0.1': answer('127.0.0.1', '<dictionary> {\n}\n') });
+  const store = text => {
+    const path = join(h.home, `store-${Math.random().toString(36).slice(2)}.txt`);
+    writeFileSync(path, text);
+    return path;
+  };
+  for (const answerOfStore of [STORE_NO_KEY, STORE_SCOPED_ONLY]) {
+    h.clear();
+    const result = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: empty, VIBE_USAGE_SYSTEM_PROXY_STORE: store(answerOfStore), CURSOR_WEB_BASE_URL: web });
+    assert.deepEqual(result, READ_ONE, answerOfStore);
+    assert.ok(h.seen.plain.length > 0);
+    assert.deepEqual(h.seen.proxy, []);
+  }
+  h.clear();
+  const paused = await h.parse({ VIBE_USAGE_SYSTEM_PROXY: empty, VIBE_USAGE_SYSTEM_PROXY_STORE: store(STORE_DENIED), CURSOR_WEB_BASE_URL: web });
+  assert.equal(paused.skipped, true);
+  assert.equal(paused.buckets, 0);
+  assert.match(paused.warnings[0], /读不懂系统代理设置/);
+  assert.deepEqual(h.seen, { web: [], api: [], plain: [], proxy: [] });
 });
 
 test('sync: proxy variables win over the system proxy; a proxy that is not running fails, never direct', async t => {
