@@ -31,10 +31,11 @@
 // `https://host:port` (an address it names both ways cannot be told apart),
 // SOCKS as `socks5://host:port`, DIRECT goes direct. An empty answer, any other kind, an address that does
 // not parse, a script that cannot be read, an error or a timeout: not worked
-// out, and the request is not sent. The script and the answers are kept for
-// one round -- one sync (`beginSystemProxyRound()` in system-route.js starts
-// the next) or one command -- and shared by every decision in it, so a sync
-// reads the script once and asks the system once per address.
+// out, and the request is not sent. The answers are kept for one round -- one
+// sync (`beginSystemProxyRound()` in system-route.js starts the next) or one
+// command -- and shared by every decision in it, so the system is asked once
+// per address. On macOS the script, too, is read once per round; on Windows
+// each call reads it again (it runs inside the PowerShell call).
 
 import { execFileSync } from 'node:child_process';
 import net from 'node:net';
@@ -68,30 +69,125 @@ ObjC.import('CoreServices');
 `;
 
 // The two keywords the system evaluators skip, and the PROXY entries an
-// address may also appear in (`rewritePacScript()`); the same patterns run in
-// the Windows helper. An entry's address: anything up to a space, `;` or a
-// quote. `HTTPS` only before a space, so `https:` in a script is left alone.
+// address may also appear in, as they are matched inside one string literal
+// of the script (`rewritePacScript()`); the Windows helper runs the same
+// patterns. An entry's address: anything up to a space or `;`. `HTTPS` only
+// before whitespace, so `https:` in a URL is left alone; `HTTPS ` at the end
+// of a literal (`"HTTPS " + address`) names an address the CLI cannot see.
 const PAC_PATTERNS = Object.freeze({
   socks5: String.raw`\bSOCKS5(?=\s)`,
-  https: String.raw`\bHTTPS(\s+)([^\s;"'` + '`' + String.raw`]+)`,
-  proxy: String.raw`\bPROXY\s+([^\s;"'` + '`' + String.raw`]+)`,
+  https: String.raw`\bHTTPS(\s+)([^\s;]+)`,
+  httpsOpen: String.raw`\bHTTPS(\s+)$`,
+  proxy: String.raw`\bPROXY\s+([^\s;]+)`,
 });
+
+// Words after which a `/` starts a regular expression, not a division.
+const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'instanceof']);
+
+/**
+ * The string literals of a JavaScript source: `[start, end)` of each one's
+ * contents ('…', "…", and the text parts of `…` around `${…}`). Comments,
+ * regular-expression literals, identifiers, property names and expressions
+ * are skipped. The Windows helper's `Literals()` is the same scanner.
+ */
+export function pacStringLiterals(source) {
+  const text = String(source);
+  const n = text.length;
+  const literals = [];
+  const templates = []; // brace depth inside each open `${`
+  let inTemplate = false;
+  let start = 0;
+  let last = ''; // the last token of code: a punctuation character or a word
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (inTemplate) {
+      if (c === '\\') { i += 2; continue; }
+      if (c === '`') { literals.push([start, i]); inTemplate = false; last = '`'; i += 1; continue; }
+      if (c === '$' && text[i + 1] === '{') { literals.push([start, i]); templates.push(0); inTemplate = false; last = '{'; i += 2; continue; }
+      i += 1;
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '/') { while (i < n && text[i] !== '\n') i += 1; continue; }
+    if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? n : end + 2; continue; }
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < n && text[j] !== c && text[j] !== '\n') j += text[j] === '\\' ? 2 : 1;
+      literals.push([i + 1, Math.min(j, n)]);
+      last = c;
+      i = j + 1;
+      continue;
+    }
+    if (c === '`') { inTemplate = true; start = i + 1; i += 1; continue; }
+    if (c === '/' && (last === '' || '(,=:[!&|?{};+-*%<>~^'.includes(last) || REGEX_AFTER_WORDS.has(last))) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n && text[j] !== '\n') {
+        if (text[j] === '\\') { j += 2; continue; }
+        if (text[j] === '[') inClass = true;
+        else if (text[j] === ']') inClass = false;
+        else if (text[j] === '/' && !inClass) break;
+        j += 1;
+      }
+      last = '/';
+      i = j + 1;
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(text[j])) j += 1;
+      last = text.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (templates.length && c === '{') templates[templates.length - 1] += 1;
+    if (templates.length && c === '}') {
+      if (templates[templates.length - 1] === 0) {
+        templates.pop();
+        inTemplate = true;
+        start = i + 1;
+        i += 1;
+        continue;
+      }
+      templates[templates.length - 1] -= 1;
+    }
+    if (!/\s/.test(c)) last = c;
+    i += 1;
+  }
+  if (inTemplate) literals.push([start, n]);
+  return literals;
+}
 
 /**
  * The script with `SOCKS5` and `HTTPS` entries rewritten for the system
- * evaluators, and the addresses named after `HTTPS` (`tls`) and `PROXY`
- * (`plain`) in the original.
+ * evaluators -- only inside string literals, where a PAC script writes its
+ * answers; an identifier such as `proxies.https` is never touched -- and what
+ * the original said: the addresses named after `HTTPS` (`tls`) and `PROXY`
+ * (`plain`), and whether an `HTTPS` address is built at run time
+ * (`tlsUnknown`: every HTTP proxy the system answers then stops).
  */
 export function rewritePacScript(text) {
-  const plain = [...String(text).matchAll(new RegExp(PAC_PATTERNS.proxy, 'gi'))].map(match => match[1]);
-  const tls = [];
-  const script = String(text)
-    .replace(new RegExp(PAC_PATTERNS.socks5, 'gi'), 'SOCKS')
-    .replace(new RegExp(PAC_PATTERNS.https, 'gi'), (_, space, address) => {
-      tls.push(address);
-      return `PROXY${space}${address}`;
-    });
-  return { script, marks: { tls, plain } };
+  const source = String(text);
+  const marks = { tls: [], plain: [], tlsUnknown: false };
+  let script = '';
+  let at = 0;
+  for (const [start, end] of pacStringLiterals(source)) {
+    const literal = source.slice(start, end);
+    for (const match of literal.matchAll(new RegExp(PAC_PATTERNS.proxy, 'gi'))) marks.plain.push(match[1]);
+    const rewritten = literal
+      .replace(new RegExp(PAC_PATTERNS.socks5, 'gi'), 'SOCKS')
+      .replace(new RegExp(PAC_PATTERNS.https, 'gi'), (_, space, address) => {
+        marks.tls.push(address);
+        return `PROXY${space}${address}`;
+      })
+      .replace(new RegExp(PAC_PATTERNS.httpsOpen, 'i'), (_, space) => {
+        marks.tlsUnknown = true;
+        return `PROXY${space}`;
+      });
+    script += source.slice(at, start) + rewritten;
+    at = end;
+  }
+  return { script: script + source.slice(at), marks };
 }
 
 // Windows: read the script (no proxy, 3 s, 1 MiB), rewrite it with the same
@@ -198,7 +294,100 @@ public static class VibeUsagePac {
       }
     }
   }
-  public static string[] Resolve(string pac, string[] urls, string socks5, string https, string proxy) {
+  static bool IsWordChar(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+  }
+  static readonly string[] RegexAfterWords = { "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof" };
+  // pacStringLiterals() in pac.js, step for step.
+  static List<int[]> Literals(string text) {
+    List<int[]> literals = new List<int[]>();
+    List<int> templates = new List<int>();
+    bool inTemplate = false;
+    int start = 0;
+    string last = "";
+    int n = text.Length;
+    int i = 0;
+    while (i < n) {
+      char c = text[i];
+      if (inTemplate) {
+        if (c == '\\\\') { i += 2; continue; }
+        if (c == '\`') { literals.Add(new int[] { start, i }); inTemplate = false; last = "\`"; i += 1; continue; }
+        if (c == '$' && i + 1 < n && text[i + 1] == '{') { literals.Add(new int[] { start, i }); templates.Add(0); inTemplate = false; last = "{"; i += 2; continue; }
+        i += 1;
+        continue;
+      }
+      if (c == '/' && i + 1 < n && text[i + 1] == '/') { while (i < n && text[i] != '\\n') i += 1; continue; }
+      if (c == '/' && i + 1 < n && text[i + 1] == '*') { int end = text.IndexOf("*/", i + 2, StringComparison.Ordinal); i = end < 0 ? n : end + 2; continue; }
+      if (c == '"' || c == '\\'') {
+        int j = i + 1;
+        while (j < n && text[j] != c && text[j] != '\\n') j += text[j] == '\\\\' ? 2 : 1;
+        literals.Add(new int[] { i + 1, Math.Min(j, n) });
+        last = c.ToString();
+        i = j + 1;
+        continue;
+      }
+      if (c == '\`') { inTemplate = true; start = i + 1; i += 1; continue; }
+      if (c == '/' && (last.Length == 0 || (last.Length == 1 && "(,=:[!&|?{};+-*%<>~^".IndexOf(last[0]) >= 0) || Array.IndexOf(RegexAfterWords, last) >= 0)) {
+        int j = i + 1;
+        bool inClass = false;
+        while (j < n && text[j] != '\\n') {
+          if (text[j] == '\\\\') { j += 2; continue; }
+          if (text[j] == '[') inClass = true;
+          else if (text[j] == ']') inClass = false;
+          else if (text[j] == '/' && !inClass) break;
+          j += 1;
+        }
+        last = "/";
+        i = j + 1;
+        continue;
+      }
+      if (IsWordChar(c)) {
+        int j = i + 1;
+        while (j < n && IsWordChar(text[j])) j += 1;
+        last = text.Substring(i, j - i);
+        i = j;
+        continue;
+      }
+      if (templates.Count > 0 && c == '{') templates[templates.Count - 1] += 1;
+      if (templates.Count > 0 && c == '}') {
+        if (templates[templates.Count - 1] == 0) {
+          templates.RemoveAt(templates.Count - 1);
+          inTemplate = true;
+          start = i + 1;
+          i += 1;
+          continue;
+        }
+        templates[templates.Count - 1] -= 1;
+      }
+      if (!char.IsWhiteSpace(c)) last = c.ToString();
+      i += 1;
+    }
+    if (inTemplate) literals.Add(new int[] { start, n });
+    return literals;
+  }
+  // rewritePacScript() in pac.js: only inside string literals.
+  static string Rewrite(string source, string socks5, string https, string httpsOpen, string proxy, List<string> lines) {
+    StringBuilder script = new StringBuilder();
+    int at = 0;
+    foreach (int[] range in Literals(source)) {
+      string literal = source.Substring(range[0], range[1] - range[0]);
+      foreach (Match match in Regex.Matches(literal, proxy, RegexOptions.IgnoreCase)) lines.Add("MARK PLAIN " + match.Groups[1].Value);
+      string rewritten = Regex.Replace(literal, socks5, "SOCKS", RegexOptions.IgnoreCase);
+      rewritten = Regex.Replace(rewritten, https, delegate(Match match) {
+        lines.Add("MARK TLS " + match.Groups[2].Value);
+        return "PROXY" + match.Groups[1].Value + match.Groups[2].Value;
+      }, RegexOptions.IgnoreCase);
+      rewritten = new Regex(httpsOpen, RegexOptions.IgnoreCase).Replace(rewritten, delegate(Match match) {
+        lines.Add("MARK TLSUNKNOWN");
+        return "PROXY" + match.Groups[1].Value;
+      }, 1);
+      script.Append(source, at, range[0] - at).Append(rewritten);
+      at = range[1];
+    }
+    script.Append(source, at, source.Length - at);
+    return script.ToString();
+  }
+  public static string[] Resolve(string pac, string[] urls, string socks5, string https, string httpsOpen, string proxy) {
     List<string> lines = new List<string>();
     string script = ReadScript(pac);
     if (script == null) {
@@ -206,12 +395,7 @@ public static class VibeUsagePac {
       for (int i = 0; i < urls.Length; i++) lines.Add("ANSWER " + i + " ERROR script");
       return lines.ToArray();
     }
-    foreach (Match match in Regex.Matches(script, proxy, RegexOptions.IgnoreCase)) lines.Add("MARK PLAIN " + match.Groups[1].Value);
-    string rewritten = Regex.Replace(script, socks5, "SOCKS", RegexOptions.IgnoreCase);
-    rewritten = Regex.Replace(rewritten, https, delegate(Match match) {
-      lines.Add("MARK TLS " + match.Groups[2].Value);
-      return "PROXY" + match.Groups[1].Value + match.Groups[2].Value;
-    }, RegexOptions.IgnoreCase);
+    string rewritten = Rewrite(script, socks5, https, httpsOpen, proxy, lines);
     byte[] body = new UTF8Encoding(false).GetBytes(rewritten);
     TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
     listener.Start();
@@ -280,7 +464,7 @@ ${CSHARP}
 '@
   $request = ConvertFrom-Json $env:VIBE_USAGE_PAC_REQUEST
   $lines = [VibeUsagePac]::Resolve([string]$request.pac, [string[]]@($request.urls),
-    [string]$request.socks5, [string]$request.https, [string]$request.proxy)
+    [string]$request.socks5, [string]$request.https, [string]$request.httpsOpen, [string]$request.proxy)
   [Console]::Out.Write(($lines -join "\`n"))
   exit 0
 } catch {
@@ -316,7 +500,9 @@ function namesAddress(token, host, port) {
 /**
  * The route of the first answer (`{ kind: 'direct' | 'http' | 'socks' |
  * 'other', host, port }`). An HTTP proxy the script named with `HTTPS`
- * (`marks.tls`) is a TLS proxy, unless it also names it with `PROXY`.
+ * (`marks.tls`) is a TLS proxy, unless it also names it with `PROXY`; where
+ * the script builds an `HTTPS` address at run time (`marks.tlsUnknown`), no
+ * HTTP proxy it answers can be told from a TLS one, and the request stops.
  */
 function firstRoute(entries, marks) {
   const first = Array.isArray(entries) ? entries[0] : null;
@@ -325,6 +511,7 @@ function firstRoute(entries, marks) {
   const server = address(first.host, first.port);
   if (!server) return STOP;
   if (first.kind === 'http') {
+    if (marks?.tlsUnknown) return STOP;
     const named = list => (marks?.[list] ?? []).some(token => namesAddress(token, first.host, first.port));
     if (named('tls')) return named('plain') ? STOP : { route: 'proxy', proxy: `https://${server}` };
     return { route: 'proxy', proxy: `http://${server}` };
@@ -378,17 +565,18 @@ export function lastPacServedPortForTests() {
 
 /** `{ answers, marks }`, as `evaluateMac()`, from the Windows helper's lines. */
 function evaluateWindows(config, urls, run, env) {
-  const request = { pac: config.url, urls, socks5: PAC_PATTERNS.socks5, https: PAC_PATTERNS.https, proxy: PAC_PATTERNS.proxy };
+  const request = { pac: config.url, urls, ...PAC_PATTERNS };
   const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-EncodedCommand', Buffer.from(POWERSHELL, 'utf16le').toString('base64')], {
     encoding: 'utf8', timeout: EVALUATE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024,
     stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, VIBE_USAGE_PAC_REQUEST: JSON.stringify(request) },
   });
-  const marks = { tls: [], plain: [] };
+  const marks = { tls: [], plain: [], tlsUnknown: false };
   const answers = urls.map(() => null);
   for (const line of String(out).split(/\r?\n/)) {
     const words = line.trim().split(/\s+/);
     if (words[0] === 'SERVED') lastServedPort = Number(words[1]) || 0;
+    if (words[0] === 'MARK' && words[1] === 'TLSUNKNOWN') marks.tlsUnknown = true;
     if (words[0] === 'MARK' && (words[1] === 'TLS' || words[1] === 'PLAIN') && words[2]) {
       marks[words[1] === 'TLS' ? 'tls' : 'plain'].push(words[2]);
     }
@@ -402,7 +590,7 @@ function evaluateWindows(config, urls, run, env) {
   return { answers, marks };
 }
 
-// This round's scripts (by address) and answers (by script address and URL).
+// This round's answers (by script address and URL) and, on macOS, its scripts (by address).
 let shared = { scripts: new Map(), answers: new Map() };
 
 /** Forget this round's scripts and answers. */

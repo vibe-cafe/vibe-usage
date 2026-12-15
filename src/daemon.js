@@ -11,7 +11,8 @@ const INTERVAL = 30 * 60_000; // 30 minutes
 // the proxy software does. Only for that -- the route to our server could not
 // be worked out, or a tunnel through the system proxy failed during the sync
 // (`systemProxyRoundTrouble()`), whatever the sync finally reported (a held
-// Codex, a settings outage) -- not for a server error. Reset by a sync that
+// Codex, a settings outage) -- not for a server error, and not when the server
+// rejected the key. Reset by a sync that
 // succeeds; after the three, every 30 minutes until one does.
 export const PROXY_RETRY_DELAYS_MS = Object.freeze([1, 2, 5].map(minutes => minutes * 60_000));
 
@@ -76,7 +77,9 @@ export async function daemonLoop({
       } else {
         write(`sync error: ${err.message}`);
       }
-      const retry = proxyRetryDelay({ quickRetries, trouble: trouble() });
+      // A rejected key is the server's answer, not the proxy's: 30 minutes,
+      // as the line above says, even when a tunnel also failed this round.
+      const retry = err.message === 'UNAUTHORIZED' ? null : proxyRetryDelay({ quickRetries, trouble: trouble() });
       if (retry !== null) {
         quickRetries += 1;
         delay = retry;

@@ -317,30 +317,55 @@ test('PAC on macOS: the system\'s own answers, read from a file the CLI reads di
     { route: 'stop', reason: 'pac' });
 });
 
-test('PAC: a terminal quota read (ZCode) follows the system\'s answer instead of pausing, `SOCKS5 a; DIRECT` included', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
+test('PAC: a terminal quota read (ZCode) carries its key only through the proxy the script names, `SOCKS5 a; DIRECT` and `proxies.https ||` included', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
   const h = await harness(t);
-  // genpac's template: the system alone answers DIRECT here (it skips SOCKS5),
-  // which sent the key direct before the rewrite (cross-review, #261).
-  const pac = await pacServer(t, proxyPac(`SOCKS5 ${h.socks}; DIRECT`));
-  const system = process.platform === 'win32' ? h.hook('reg', regQuery({ enable: false, pac: pac.url })) : h.hook('scutil', scutilTop({ pac: pac.url }));
-  const script = `
-    const { setupEnvProxy } = await import('./src/env-proxy.js');
-    setupEnvProxy();
-    const { fetchQuotaProducts } = await import('./src/quotas/registry.js');
-    const { products: [product] } = await fetchQuotaProducts(['zcode'], { usageURL: '${h.secureBase}/api/monitor/usage/quota/limit' });
-    console.log(JSON.stringify(product));
-  `;
-  const result = await new Promise(resolve => execFile(process.execPath, ['--input-type=module', '-e', script], {
-    cwd: ROOT, timeout: 60_000, env: { ...process.env, HOME: h.root, USERPROFILE: h.root, VIBE_USAGE_QUOTA_CACHE_DIR: h.root,
-      VIBE_USAGE_SYSTEM_PROXY: system, BIGMODEL_API_KEY: 'synthetic-key', NODE_EXTRA_CA_CERTS: TEST_CA_FILE,
-      HTTPS_PROXY: '', https_proxy: '', HTTP_PROXY: '', http_proxy: '', ALL_PROXY: '', all_proxy: '' },
-  }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
-  assert.equal(result.error, null, result.stderr);
-  const product = JSON.parse(result.stdout.trim().split('\n').pop());
-  // The stand-in answers `{}` here: what matters is that the read went through the proxy.
-  assert.notEqual(product.status, 'unsupported', product.message);
-  assert.deepEqual(h.seen.secure.map(({ path }) => path), ['/api/monitor/usage/quota/limit']);
-  assert.deepEqual(h.seen.proxy, [`socks5 ${SECURE_HOST}:443`]);
+  const pac = await pacServer(t, '');
+  let scripts = 0;
+  const read = async body => {
+    pac.script = body;
+    // A new address per script (WinHTTP keeps a script per address).
+    const url = `${pac.url}?script=${scripts += 1}`;
+    const system = process.platform === 'win32' ? h.hook('reg', regQuery({ enable: false, pac: url })) : h.hook('scutil', scutilTop({ pac: url }));
+    const script = `
+      const { setupEnvProxy } = await import('./src/env-proxy.js');
+      setupEnvProxy();
+      const { fetchQuotaProducts } = await import('./src/quotas/registry.js');
+      const { products: [product] } = await fetchQuotaProducts(['zcode'], { usageURL: '${h.secureBase}/api/monitor/usage/quota/limit' });
+      console.log(JSON.stringify(product));
+    `;
+    h.clear();
+    const result = await new Promise(resolve => execFile(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: ROOT, timeout: 60_000, env: { ...process.env, HOME: h.root, USERPROFILE: h.root, VIBE_USAGE_QUOTA_CACHE_DIR: join(h.root, `quota-${scripts}`),
+        VIBE_USAGE_SYSTEM_PROXY: system, BIGMODEL_API_KEY: 'synthetic-key', NODE_EXTRA_CA_CERTS: TEST_CA_FILE,
+        HTTPS_PROXY: '', https_proxy: '', HTTP_PROXY: '', http_proxy: '', ALL_PROXY: '', all_proxy: '' },
+    }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
+    assert.equal(result.error, null, result.stderr);
+    return JSON.parse(result.stdout.trim().split('\n').pop());
+  };
+  for (const [body, expected] of [
+    // genpac's template: the system alone answers DIRECT (it skips SOCKS5),
+    // which sent the key direct before the rewrite (cross-review, #261).
+    [proxyPac(`SOCKS5 ${h.socks}; DIRECT`), `socks5 ${SECURE_HOST}:443`],
+    // Keywords in property names are code, not entries (GPT-6.3 Astra's review):
+    // rewriting them made the script answer DIRECT.
+    [`var proxies = { https: "PROXY ${h.httpProxy}", socks5: "SOCKS5 ${h.socks}" };\n`
+      + `function FindProxyForURL(url, host) { return host == "${SECURE_HOST}" ? proxies.https || "DIRECT" : "DIRECT"; }`, `http CONNECT ${SECURE_HOST}:443`],
+    [`var proxies = { https: "PROXY ${h.httpProxy}", socks5: "SOCKS5 ${h.socks}; DIRECT" };\n`
+      + `function FindProxyForURL(url, host) { return host == "${SECURE_HOST}" ? proxies.socks5 || "DIRECT" : "DIRECT"; }`, `socks5 ${SECURE_HOST}:443`],
+  ]) {
+    const product = await read(body);
+    // The stand-in answers `{}` here: what matters is the route the key took.
+    assert.notEqual(product.status, 'unsupported', product.message);
+    assert.deepEqual(h.seen.secure.map(({ path, authorization }) => [path, authorization]),
+      [['/api/monitor/usage/quota/limit', 'Bearer synthetic-key']], body);
+    assert.deepEqual(h.seen.proxy, [expected], body);
+    assert.deepEqual(h.seen.plain, []);
+  }
+  // An `HTTPS` address built at run time: the read pauses, nothing is sent.
+  const paused = await read(`function FindProxyForURL(url, host) { var a = "${h.httpProxy}"; return "HTTPS " + a + "; DIRECT"; }`);
+  assert.equal(paused.status, 'unsupported');
+  assert.equal(paused.pauseReason, 'proxyUnsupported');
+  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] });
 });
 
 test('the system evaluator: first answer, SOCKS, DIRECT, and anything else not worked out', () => {
@@ -427,7 +452,7 @@ test('the background service retries after 1, 2 and 5 minutes when the system pr
   const HALF_HOUR = 30 * 60_000;
   const rounds = [
     { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' }, { fails: 'proxy' },
-    { fails: null }, { fails: 'server' }, { fails: 'unauthorized' }, { fails: 'proxy' },
+    { fails: null }, { fails: 'server' }, { fails: 'unauthorized' }, { fails: 'unauthorized', trouble: true }, { fails: 'proxy' },
   ];
   let current;
   const delays = [];
@@ -440,12 +465,13 @@ test('the background service retries after 1, 2 and 5 minutes when the system pr
       if (current.fails === 'server') throw Object.assign(new Error('HTTP 500'), { statusCode: 500 });
       if (current.fails === 'unauthorized') throw new Error('UNAUTHORIZED');
     },
-    trouble: () => current?.fails === 'proxy',
+    // The fifth-to-last: a tunnel failed in the round, then the server rejected the key.
+    trouble: () => current?.fails === 'proxy' || current?.trouble === true,
     sleep: async ms => { delays.push(ms); if (!rounds.length) throw done; },
     log: () => {},
     exit: () => assert.fail('no exit'),
   }), done);
-  assert.deepEqual(delays, [60_000, 120_000, 300_000, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, 60_000]);
+  assert.deepEqual(delays, [60_000, 120_000, 300_000, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, HALF_HOUR, 60_000]);
 });
 
 test('a plain-http request whose route cannot be worked out fails as a request error, not a throw', async () => {
@@ -551,7 +577,29 @@ test('the keyword rewrite: SOCKS5 and HTTPS entries, `https:` left alone, addres
   assert.match(script, /'PROXY p\.example:443; PROXY q:3128'/);
   assert.match(script, /"PROXY \[::1\]:8443"/);
   assert.doesNotMatch(script, /SOCKS5|HTTPS /i);
-  assert.deepEqual(marks, { tls: ['p.example:443', '[::1]:8443'], plain: ['q:3128'] });
+  assert.deepEqual(marks, { tls: ['p.example:443', '[::1]:8443'], plain: ['q:3128'], tlsUnknown: false });
+  // Only string literals: identifiers, property names, comments and regular
+  // expressions are left as they are; template text is rewritten around `${…}`.
+  const code = [
+    'var proxies = { https: "PROXY 127.0.0.1:7890", socks5: \'SOCKS5 a:1\' };',
+    '/* HTTPS b:1 */ // SOCKS5 c:1',
+    'function FindProxyForURL(url, host) {',
+    '  if (/HTTPS d:1"/.test(url)) return proxies.https || proxies.socks5 || "DIRECT";',
+    '  if (typeof /SOCKS5 e:1/ == "object") return `HTTPS ${host}:443`;',
+    '  return "say \\"SOCKS5 f:1\\"" && "HTTPS " + host;',
+    '}',
+  ].join('\n');
+  const kept = rewritePacScript(code);
+  assert.equal(kept.script, code
+    .replace("'SOCKS5 a:1'", "'SOCKS a:1'")
+    .replace('`HTTPS ${host}', '`PROXY ${host}')
+    .replace('\\"SOCKS5 f:1', '\\"SOCKS f:1')
+    .replace('"HTTPS " + host', '"PROXY " + host'));
+  assert.deepEqual(kept.marks, { tls: [], plain: ['127.0.0.1:7890'], tlsUnknown: true });
+  // An address the script builds after `HTTPS`: no HTTP proxy answer can be trusted.
+  assert.deepEqual(pacEvaluator({ evaluate: (_, urls) => ({ answers: urls.map(() => [{ kind: 'http', host: 'q', port: 3128 }]),
+    marks: { tls: [], plain: ['q:3128'], tlsUnknown: true } }) }).route({ kind: 'pac', url: 'x' }, 'https://a.example/'),
+  { route: 'stop', reason: 'pac' });
   // The first answer, with what the script said about its address.
   const marked = (entry, marksOf) => pacEvaluator({ evaluate: (_, urls) => ({ answers: urls.map(() => [entry]), marks: marksOf }) })
     .route({ kind: 'pac', url: 'x' }, 'https://a.example/');
@@ -564,6 +612,21 @@ test('the keyword rewrite: SOCKS5 and HTTPS entries, `https:` left alone, addres
   assert.deepEqual(marked({ kind: 'http', host: 'p.example', port: 443 }, { tls: ['p.example'], plain: [] }),
     { route: 'proxy', proxy: 'https://p.example:443' }, 'no port in the script: any port of that host');
 });
+
+// Whole scripts: keywords live in string literals only; identifiers such as
+// `proxies.https` are code (GPT-6.3 Astra's review), and an `HTTPS` address
+// built at run time cannot be told from a plain one.
+const SCRIPT_CASES = [
+  ['var proxies = { https: "PROXY 127.0.0.1:7890", socks5: "SOCKS5 127.0.0.1:1080; DIRECT" };\n'
+    + 'function FindProxyForURL(url, host) { return proxies.https || "DIRECT"; }', { route: 'proxy', proxy: 'http://127.0.0.1:7890' }],
+  ['var proxies = { https: "PROXY 127.0.0.1:7890", socks5: "SOCKS5 127.0.0.1:1080; DIRECT" };\n'
+    + 'function FindProxyForURL(url, host) { return proxies.socks5 || "DIRECT"; }', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['function FindProxyForURL(url, host) { var a = "127.0.0.1:1080"; return "SOCKS5 " + a + "; DIRECT"; }',
+    { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['function FindProxyForURL(url, host) { var a = "127.0.0.1:8443"; return "HTTPS " + a + "; DIRECT"; }', { route: 'stop', reason: 'pac' }],
+  ['function FindProxyForURL(url, host) {\n  // HTTPS 10.0.0.1:443 in a comment is not an entry\n'
+    + '  if (/^https? "x/.test(url)) return "DIRECT";\n  return `SOCKS5 127.0.0.1:${1000 + 80}; DIRECT`;\n}', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+];
 
 test('PAC keywords the system skips: both systems follow the rewritten script', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vbu-pac-keywords-'));
@@ -581,6 +644,7 @@ test('PAC keywords the system skips: both systems follow the rewritten script', 
   for (const [answer, expected] of KEYWORD_CASES) {
     assert.deepEqual(route(pacFile(`function FindProxyForURL(url, host) { return "${answer}"; }`)), expected, answer);
   }
+  for (const [script, expected] of SCRIPT_CASES) assert.deepEqual(route(pacFile(script)), expected, script);
   // The same address named with HTTPS and with PROXY: not worked out.
   const both = pacFile('function FindProxyForURL(url, host) {\n  if (host == "a.example") return "HTTPS 127.0.0.1:8443; DIRECT";\n'
     + '  return "PROXY 127.0.0.1:8443";\n}\n');
