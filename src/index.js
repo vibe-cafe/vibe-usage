@@ -17,6 +17,7 @@ import { kikiStartTime } from './kiki-migration.js';
 import { magpieStartTime } from './magpie-migration.js';
 import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
 import { setupEnvProxy } from './env-proxy.js';
+import { setupSystemProxy } from './system-route.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
 import { readSyncHistory } from './sync-history.js';
 
@@ -420,6 +421,9 @@ export async function run(rawArgs) {
   // Before anything can reach the network: follow the environment's proxy,
   // or remember why requests carrying a vendor account must not be sent.
   setupEnvProxy();
+  // Without proxy variables, a terminal or the background service follows the
+  // system proxy for every other request, our server's first (#261).
+  setupSystemProxy();
   // --key and --manual-key both mean "skip device flow, take this vbu_ key".
   // --manual-key is the documented name; --key is kept as a legacy alias so
   // existing scripts/docs don't break when device flow becomes the default.

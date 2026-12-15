@@ -100,8 +100,8 @@ const systemProxyBlock = (reason, message, cause) => Object.freeze({
 });
 const SYSTEM_PROXY_BLOCKS = Object.freeze({
   pac: systemProxyBlock('systemProxyPac',
-    'The system proxy uses a PAC script, which only the system can evaluate',
-    '系统代理用的是 PAC 脚本，命令行算不出 Cursor 该走哪条线'),
+    'The system proxy uses a PAC script the system could not evaluate (unreachable or broken)',
+    '系统代理用的是 PAC 脚本，系统这次没算出 Cursor 该走哪条线（PAC 读不到或写坏）'),
   autoDiscovery: systemProxyBlock('systemProxyAutoDiscovery',
     'The system proxy is set to automatic discovery, which only the system can evaluate',
     '系统代理开了自动发现，命令行算不出 Cursor 该走哪条线'),

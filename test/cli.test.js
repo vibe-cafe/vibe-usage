@@ -21,7 +21,8 @@ function run(...args) {
 function runWithEnv(args, env) {
   return spawnSync(process.execPath, [bin, ...args], {
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    // `status` asks the configured server for the account: never by this machine's own system proxy (#261).
+    env: { ...process.env, VIBE_USAGE_SYSTEM_PROXY: '0', ...env },
   });
 }
 

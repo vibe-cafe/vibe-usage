@@ -160,6 +160,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `server_error` | 服务器错误（带 `status`） |
 | `invalid_response` | 服务器返回无法解析 |
 | `codex_held` | Codex 本次未上传（服务端没有答复 Ultrafast 档位起点）。其他工具已同步；`result` 是 `partial`（有别的数据上传了）或 `failed`（没有）。下次同步拿到答复后自动补传，不需要用户操作 |
+| `proxy_unresolved` | 按系统代理算不出发往服务器的线路，本次未上传（终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现、读不懂的设置，或在 Bun 下需要走代理）。没有发送任何请求，本机进度不变，下次同步自动补传；`result` 是 `failed` |
 | `unexpected_error` | 意外错误 |
 
 ### Probe errors

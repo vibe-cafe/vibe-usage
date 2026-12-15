@@ -1,0 +1,362 @@
+// Requests to our own server from a terminal or the background service follow
+// the system proxy, and a PAC script is evaluated by the system (#261,
+// approved by the maintainer 2026-12-16). Synthetic keys, a temporary HOME and
+// local stand-ins only: the server is a local HTTPS server under a made-up
+// name that only the stand-in proxies can reach. The machine's own proxy
+// settings are never read: every case hands the CLI a recorded `scutil` /
+// `reg` answer; a PAC case serves its own script on loopback. The system's
+// PAC evaluation itself runs only where the system has one (macOS
+// `osascript`, Windows PowerShell + WinHTTP).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import http from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+import { proxyRetryDelay, PROXY_RETRY_DELAYS_MS } from '../src/daemon.js';
+import { pacEvaluator } from '../src/pac.js';
+import { systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
+import { resetSystemProxyForTests, setupSystemProxy, systemProxyServerBlock } from '../src/system-route.js';
+import { syncFailureFromError } from '../src/sync-history.js';
+import { deadPort, proxyStandIns, regQuery, scutilTop, SECURE_HOST, systemProxyHook, TEST_CA_FILE } from '../test-support/proxy-stand-ins.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const CLI = join(ROOT, 'bin', 'vibe-usage.js');
+const SYSTEM_PAC = process.platform === 'darwin' || process.platform === 'win32';
+
+/** Our server: settings, ingest, the account and `summary`'s usage read. */
+function server(received) {
+  return (req, res, body) => {
+    const path = new URL(req.url, 'http://stand-in').pathname;
+    const send = value => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (path === '/api/usage/settings') return send({ uploadProject: true, codexUltrafast: { startAt: null } });
+    if (path === '/api/usage/ingest') {
+      received.push(...JSON.parse(String(req.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body)).buckets);
+      return send({ ingested: 1, sessions: 0 });
+    }
+    if (path === '/api/usage') return send({ totals: {}, byTool: [], byModel: [], byProject: [] });
+    if (path === '/api/auth/me' || path === '/api/account') return send({ handle: 'fixture' });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  };
+}
+
+// The sync in its own process, set up the way `vibe-usage` sets itself up
+// (`setupEnvProxy()`, then `setupSystemProxy()`), with one stand-in parser.
+const SYNC = `
+  const { setupEnvProxy } = await import('./src/env-proxy.js');
+  const { setupSystemProxy } = await import('./src/system-route.js');
+  setupEnvProxy();
+  setupSystemProxy();
+  const { parsers } = await import('./src/parsers/index.js');
+  for (const source of Object.keys(parsers)) delete parsers[source];
+  parsers['system-proxy-test'] = async () => ({
+    buckets: Number(process.env.TEST_BUCKETS) > 0 ? Array.from({ length: Number(process.env.TEST_BUCKETS) }, (_, index) => ({
+      source: 'system-proxy-test', model: 'model-' + index, project: 'project', bucketStart: '2026-12-15T00:00:00.000Z',
+      inputTokens: 1, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 1,
+    })) : [],
+    sessions: [],
+  });
+  const { runSync } = await import('./src/sync.js');
+  await runSync({ throws: true, quiet: true, surface: 'daemon' });
+`;
+
+async function harness(t) {
+  const root = mkdtempSync(join(tmpdir(), 'vbu-server-system-proxy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const received = [];
+  const stand = await proxyStandIns(t, server(received));
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy_test', apiUrl: stand.secureBase, hostname: 'proxy-test' }));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(https?|all|no)_proxy$/i.test(key)
+      && !['NODE_USE_ENV_PROXY', 'NODE_OPTIONS', 'VIBE_USAGE_SURFACE', 'VIBE_USAGE_SURFACE_VERSION'].includes(key))),
+    HOME: root, USERPROFILE: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: root, VIBE_USAGE_STATE_DIR: root,
+    VIBE_USAGE_CACHE_DIR: join(root, 'cache'), NODE_EXTRA_CA_CERTS: TEST_CA_FILE,
+    npm_config_registry: `${stand.secureBase}/registry/`,
+  };
+  const settle = (args, extra) => new Promise(resolve => {
+    execFile(process.execPath, args, { cwd: ROOT, env: { ...env, ...extra }, timeout: 60_000 },
+      (error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr }));
+  });
+  const sync = (extra, buckets = 3) => settle(['--input-type=module', '-e', SYNC], { TEST_BUCKETS: String(buckets), ...extra });
+  const cli = (args, extra) => settle([CLI, ...args], extra);
+  const stateKeys = () => {
+    const path = join(root, 'state.json');
+    return existsSync(path) ? Object.keys(JSON.parse(readFileSync(path, 'utf8')).buckets || {}).length : 0;
+  };
+  const lastFailure = () => JSON.parse(readFileSync(join(root, 'sync-history.json'), 'utf8')).entries.at(-1)?.failure?.code ?? null;
+  const hook = (kind, text) => systemProxyHook(root, kind, text);
+  return { ...stand, root, received, sync, cli, stateKeys, lastFailure, hook };
+}
+
+/** A PAC script served on loopback, as proxy tools serve theirs; `script` may be changed later. */
+async function pacServer(t, script) {
+  const served = { script, requests: 0 };
+  const pac = http.createServer((req, res) => {
+    served.requests += 1;
+    res.writeHead(200, { 'content-type': 'application/x-ns-proxy-autoconfig' });
+    res.end(served.script);
+  });
+  await new Promise(resolve => pac.listen(0, '127.0.0.1', resolve));
+  t.after(() => { pac.closeAllConnections?.(); pac.close(); });
+  served.url = `http://127.0.0.1:${pac.address().port}/proxy.pac`;
+  return served;
+}
+
+const proxyPac = answer => `function FindProxyForURL(url, host) {\n  if (host == "${SECURE_HOST}") return "${answer}";\n  return "DIRECT";\n}\n`;
+
+test('settings, upload, summary and doctor follow a fixed system proxy (macOS HTTPS / SOCKS, Windows one address)', async t => {
+  const h = await harness(t);
+  for (const [system, expected] of [
+    [h.hook('scutil', scutilTop({ http: h.httpProxy, https: h.httpProxy, exceptions: ['127.0.0.1', '*.local'] })), `http CONNECT ${SECURE_HOST}:443`],
+    [h.hook('scutil', scutilTop({ socks: h.socks })), `socks5 ${SECURE_HOST}:443`],
+    [h.hook('reg', regQuery({ server: h.httpProxy, override: 'localhost;127.*;<local>' })), `http CONNECT ${SECURE_HOST}:443`],
+  ]) {
+    h.clear();
+    rmSync(join(h.root, 'state.json'), { force: true });
+    const synced = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: system });
+    assert.equal(synced.code, 0, synced.stderr);
+    // Settings, the Codex Ultrafast registration (no cut yet) and the upload.
+    assert.deepEqual(h.seen.secure.map(({ path }) => path).sort(),
+      ['/api/usage/codex-ultrafast-start', '/api/usage/ingest', '/api/usage/settings']);
+    assert.equal(h.stateKeys(), 3);
+    // The server has no other way in than the proxy.
+    assert.equal(h.seen.proxy.length, h.seen.secure.length);
+    assert.ok(h.seen.proxy.every(line => line === expected), h.seen.proxy.join('\n'));
+
+    h.clear();
+    const summary = await h.cli(['summary', '--days', '1'], { VIBE_USAGE_SYSTEM_PROXY: system });
+    assert.equal(summary.code, 0, summary.stderr);
+    assert.deepEqual(h.seen.secure.map(({ path }) => path), ['/api/usage']);
+    assert.ok(h.seen.proxy.length === 1 && h.seen.proxy[0] === expected, h.seen.proxy.join('\n'));
+
+    h.clear();
+    const doctor = await h.cli(['doctor', '--json'], { VIBE_USAGE_SYSTEM_PROXY: system });
+    const report = JSON.parse(doctor.stdout);
+    assert.equal(report.network.server.reachable, true, doctor.stdout);
+    assert.equal(report.network.npmRegistry.reachable, true, doctor.stdout);
+    assert.equal(h.seen.proxy.length, h.seen.secure.length);
+    assert.ok(h.seen.proxy.length >= 2 && h.seen.proxy.every(line => line === expected), h.seen.proxy.join('\n'));
+  }
+});
+
+test('where the route cannot be worked out nothing is sent, and the next sync uploads it once', async t => {
+  const h = await harness(t);
+  for (const [system, label] of [
+    [h.hook('scutil', scutilTop({ discovery: true })), '自动发现'],
+    ['1', '设置读不懂'],
+    [h.hook('scutil', '<dictionary> {\n}\n'), '设置读不懂'],
+    // A PAC script nothing serves: the system cannot evaluate it (no system evaluator on Linux either).
+    [h.hook('scutil', scutilTop({ pac: `http://127.0.0.1:${await deadPort()}/proxy.pac` })), 'PAC'],
+  ]) {
+    h.clear();
+    const paused = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: system });
+    assert.equal(paused.code, 1);
+    assert.match(paused.stderr, new RegExp(`读不到系统代理（${label}）的线路，本次未上传，下次自动重试；可在终端设置 HTTPS_PROXY`));
+    assert.equal(h.lastFailure(), 'proxy_unresolved');
+    assert.equal(h.stateKeys(), 0, 'nothing committed');
+    assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, 'not a single request');
+  }
+  // `summary` says why too, without a request.
+  const summary = await h.cli(['summary'], { VIBE_USAGE_SYSTEM_PROXY: '1' });
+  assert.notEqual(summary.code, 0);
+  assert.match(`${summary.stdout}${summary.stderr}`, /读不到系统代理（设置读不懂）的线路，没有连接服务器；可在终端设置 HTTPS_PROXY/);
+  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] });
+  // The proxy back: everything not sent goes up, once.
+  const resumed = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('scutil', scutilTop({ https: h.httpProxy })) });
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(h.received.length, 3);
+  assert.equal(h.stateKeys(), 3);
+  const quiet = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('scutil', scutilTop({ https: h.httpProxy })) });
+  assert.equal(quiet.code, 0, quiet.stderr);
+  assert.equal(h.received.length, 3, 'nothing sent twice');
+});
+
+test('a system proxy that is not running fails the sync, never direct; proxy variables win', async t => {
+  const h = await harness(t);
+  const down = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('reg', regQuery({ server: `127.0.0.1:${await deadPort()}` })) });
+  assert.equal(down.code, 1);
+  assert.ok(['network_failed', 'settings_unavailable'].includes(h.lastFailure()), h.lastFailure());
+  assert.equal(h.stateKeys(), 0);
+  assert.deepEqual(h.seen.secure, []);
+
+  // HTTPS_PROXY over settings the CLI could not follow.
+  h.clear();
+  const viaVariable = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: '1', HTTPS_PROXY: `http://${h.httpProxy}` });
+  assert.equal(viaVariable.code, 0, viaVariable.stderr);
+  assert.equal(h.stateKeys(), 3);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.length === h.seen.secure.length, h.seen.proxy.join('\n'));
+});
+
+test('PAC: the system evaluates the script; its first answer is the route', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
+  const h = await harness(t);
+  const pac = await pacServer(t, proxyPac(`PROXY ${h.httpProxy}; DIRECT`));
+  const pacHook = () => (process.platform === 'win32'
+    ? h.hook('reg', regQuery({ enable: false, pac: pac.url }))
+    : h.hook('scutil', scutilTop({ pac: pac.url })));
+  for (const [answer, expected] of [
+    [`PROXY ${h.httpProxy}; DIRECT`, `http CONNECT ${SECURE_HOST}:443`],
+    // SOCKS only: the answer the older Windows interface reads as "direct".
+    [`SOCKS5 ${h.socks}; SOCKS ${h.socks}`, `socks5 ${SECURE_HOST}:443`],
+  ]) {
+    h.clear();
+    pac.script = proxyPac(answer);
+    rmSync(join(h.root, 'state.json'), { force: true });
+    const synced = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: pacHook() });
+    assert.equal(synced.code, 0, `${answer}: ${synced.stderr}`);
+    assert.equal(h.stateKeys(), 3);
+    assert.equal(h.seen.proxy.length, h.seen.secure.length);
+    assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line === expected), h.seen.proxy.join('\n'));
+  }
+  // A broken script: not worked out, nothing sent.
+  h.clear();
+  pac.script = 'function FindProxyForURL(url, host) { return "PROXY';
+  const broken = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: pacHook() });
+  assert.equal(broken.code, 1);
+  assert.match(broken.stderr, /读不到系统代理（PAC）的线路，本次未上传/);
+  assert.equal(h.lastFailure(), 'proxy_unresolved');
+  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] });
+});
+
+test('PAC on macOS: the system\'s own answers, read from a file the CLI reads directly', { skip: process.platform !== 'darwin' && 'macOS only' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vbu-pac-file-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'proxy.pac');
+  const config = { kind: 'pac', url: `file://${file}` };
+  writeFileSync(file, `function FindProxyForURL(url, host) {
+    if (host == "proxied.example") return "PROXY 127.0.0.1:7890; DIRECT";
+    if (host == "socks.example") return "SOCKS5 127.0.0.1:7891; SOCKS 127.0.0.1:7891";
+    if (isPlainHostName(host)) return "PROXY 127.0.0.1:1";
+    return "DIRECT";
+  }`);
+  const pac = pacEvaluator({ platform: 'darwin' });
+  pac.prepare(config, ['https://proxied.example/', 'https://socks.example/', 'https://direct.example/', 'http://intranet/']);
+  assert.deepEqual(pac.route(config, 'https://proxied.example/'), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(pac.route(config, 'https://socks.example/'), { route: 'proxy', proxy: 'socks5://127.0.0.1:7891' });
+  assert.deepEqual(pac.route(config, 'https://direct.example/'), { route: 'direct' });
+  assert.deepEqual(pac.route(config, 'http://intranet/'), { route: 'proxy', proxy: 'http://127.0.0.1:1' });
+  // A broken script, an empty one, a file that is not there: not worked out.
+  for (const [name, text] of [['broken.pac', 'function FindProxyForURL(url, host) { return "PROXY'], ['empty.pac', '']]) {
+    writeFileSync(join(dir, name), text);
+    assert.deepEqual(pacEvaluator({ platform: 'darwin' }).route({ kind: 'pac', url: `file://${join(dir, name)}` }, 'https://a.example/'),
+      { route: 'stop', reason: 'pac' }, name);
+  }
+  assert.deepEqual(pacEvaluator({ platform: 'darwin' }).route({ kind: 'pac', url: `file://${join(dir, 'missing.pac')}` }, 'https://a.example/'),
+    { route: 'stop', reason: 'pac' });
+});
+
+test('PAC: a terminal quota read (ZCode) follows the system\'s answer instead of pausing', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
+  const h = await harness(t);
+  const pac = await pacServer(t, proxyPac(`PROXY ${h.httpProxy}; DIRECT`));
+  const system = process.platform === 'win32' ? h.hook('reg', regQuery({ enable: false, pac: pac.url })) : h.hook('scutil', scutilTop({ pac: pac.url }));
+  const script = `
+    const { setupEnvProxy } = await import('./src/env-proxy.js');
+    setupEnvProxy();
+    const { fetchQuotaProducts } = await import('./src/quotas/registry.js');
+    const { products: [product] } = await fetchQuotaProducts(['zcode'], { usageURL: '${h.secureBase}/api/monitor/usage/quota/limit' });
+    console.log(JSON.stringify(product));
+  `;
+  const result = await new Promise(resolve => execFile(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: ROOT, timeout: 60_000, env: { ...process.env, HOME: h.root, USERPROFILE: h.root, VIBE_USAGE_QUOTA_CACHE_DIR: h.root,
+      VIBE_USAGE_SYSTEM_PROXY: system, BIGMODEL_API_KEY: 'synthetic-key', NODE_EXTRA_CA_CERTS: TEST_CA_FILE,
+      HTTPS_PROXY: '', https_proxy: '', HTTP_PROXY: '', http_proxy: '', ALL_PROXY: '', all_proxy: '' },
+  }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
+  assert.equal(result.error, null, result.stderr);
+  const product = JSON.parse(result.stdout.trim().split('\n').pop());
+  // The stand-in answers `{}` here: what matters is that the read went through the proxy.
+  assert.notEqual(product.status, 'unsupported', product.message);
+  assert.deepEqual(h.seen.secure.map(({ path }) => path), ['/api/monitor/usage/quota/limit']);
+  assert.deepEqual(h.seen.proxy, [`http CONNECT ${SECURE_HOST}:443`]);
+});
+
+test('the system evaluator: first answer, SOCKS, DIRECT, and anything else not worked out', () => {
+  const evaluated = answers => pacEvaluator({ evaluate: (config, urls) => urls.map(url => answers[url]) });
+  const config = { kind: 'pac', url: 'http://127.0.0.1:1/proxy.pac' };
+  const pac = evaluated({
+    'https://a.example/': [{ kind: 'http', host: '127.0.0.1', port: 7890 }, { kind: 'direct' }],
+    'https://b.example/': [{ kind: 'socks', host: '127.0.0.1', port: 7891 }],
+    'https://c.example/': [{ kind: 'direct' }, { kind: 'http', host: '127.0.0.1', port: 7890 }],
+    'https://d.example/': [],
+    'https://e.example/': [{ kind: 'other', host: 'x', port: 1 }],
+    'https://f.example/': [{ kind: 'http', host: '[', port: 0 }],
+    'https://g.example/': null,
+    'https://h.example/': [{ kind: 'http', host: '::1', port: 8080 }],
+  });
+  assert.deepEqual(pac.route(config, 'https://a.example/'), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(pac.route(config, 'https://b.example/'), { route: 'proxy', proxy: 'socks5://127.0.0.1:7891' });
+  assert.deepEqual(pac.route(config, 'https://c.example/'), { route: 'direct' });
+  for (const url of ['https://d.example/', 'https://e.example/', 'https://f.example/', 'https://g.example/']) {
+    assert.deepEqual(pac.route(config, url), { route: 'stop', reason: 'pac' }, url);
+  }
+  assert.deepEqual(pac.route(config, 'https://h.example/'), { route: 'proxy', proxy: 'http://[::1]:8080' });
+  // One call for every URL of a decision; answers are kept for these settings only.
+  const calls = [];
+  const batch = pacEvaluator({ evaluate: (_, urls) => { calls.push(urls); return urls.map(() => [{ kind: 'direct' }]); } });
+  const settings = { kind: 'pac', url: config.url, pac: batch };
+  batch.prepare(settings, ['https://a.example/', 'https://b.example/']);
+  assert.deepEqual(systemProxyRoute('https://a.example/x', settings), { route: 'direct' });
+  assert.deepEqual(systemProxyRoute('https://b.example/y', settings), { route: 'direct' });
+  assert.deepEqual(calls, [['https://a.example/', 'https://b.example/']]);
+  // A thrown evaluation, no address, no evaluator: not worked out.
+  assert.deepEqual(pacEvaluator({ evaluate: () => { throw new Error('x'); } }).route(config, 'https://a.example/'), { route: 'stop', reason: 'pac' });
+  assert.deepEqual(systemProxyRoute('https://a.example/', { kind: 'pac', pac: batch }), { route: 'stop', reason: 'pac' });
+  assert.deepEqual(systemProxyRoute('https://a.example/', { kind: 'pac', url: config.url }), { route: 'stop', reason: 'pac' });
+  assert.deepEqual(pacEvaluator({ platform: 'linux' }).route(config, 'https://a.example/'), { route: 'stop', reason: 'pac' });
+  // The PAC address comes with the settings, macOS and Windows.
+  const hooked = (kind, text) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vbu-pac-hook-'));
+    try {
+      return systemProxySettings({ platform: 'linux', env: { VIBE_USAGE_SYSTEM_PROXY: systemProxyHook(dir, kind, text) } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  assert.equal(hooked('reg', regQuery({ enable: false, pac: 'http://127.0.0.1:7890/pac' })).url, 'http://127.0.0.1:7890/pac');
+  assert.equal(typeof hooked('reg', regQuery({ enable: false, pac: 'http://127.0.0.1:7890/pac' })).pac.route, 'function');
+});
+
+test('the global route: off for proxy variables, desktop apps and Linux; Bun keeps our server from going direct', () => {
+  try {
+    const none = () => ({ kind: 'none' });
+    const install = () => () => {};
+    const notInstalled = () => assert.fail('not installed');
+    assert.equal(setupSystemProxy({ env: { HTTPS_PROXY: 'http://127.0.0.1:1' }, platform: 'darwin', install: notInstalled }).mode, 'off');
+    assert.equal(setupSystemProxy({ env: { VIBE_USAGE_SURFACE: 'mac-app' }, platform: 'darwin', install: notInstalled }).mode, 'off');
+    assert.equal(setupSystemProxy({ env: {}, platform: 'linux', install: notInstalled }).mode, 'off');
+    assert.equal(systemProxyServerBlock('https://vibefriends.com/api/usage/ingest'), null);
+    assert.equal(setupSystemProxy({ env: {}, platform: 'darwin', systemProxy: none, install }).mode, 'routed');
+    assert.equal(setupSystemProxy({ env: { VIBE_USAGE_SYSTEM_PROXY: '0' }, platform: 'linux', install }).mode, 'routed');
+    // Unreadable settings: our server's requests fail with the reason, loopback is never routed.
+    setupSystemProxy({ env: {}, platform: 'win32', systemProxy: () => ({ kind: 'unreadable' }), install });
+    const blocked = systemProxyServerBlock('https://vibefriends.com/api/usage/ingest');
+    assert.equal(blocked.code, 'EPROXYUNRESOLVED');
+    assert.match(blocked.message, /读不到系统代理（设置读不懂）的线路，没有连接服务器；可在终端设置 HTTPS_PROXY/);
+    assert.deepEqual(syncFailureFromError(blocked), { code: 'proxy_unresolved' });
+    assert.equal(systemProxyServerBlock('http://127.0.0.1:3000/api/usage/ingest'), null);
+    // Bun: a proxied route is not sent; a direct one is.
+    const fixed = () => ({ kind: 'fixed', proxies: { https: 'http://127.0.0.1:7890', http: null }, bypass: { entries: [], simpleHosts: false, globs: 'mac' } });
+    assert.equal(setupSystemProxy({ env: {}, platform: 'darwin', versions: { bun: '1.3.14' }, systemProxy: fixed, install: notInstalled }).mode, 'bun');
+    assert.match(systemProxyServerBlock('https://vibefriends.com/').message, /Bun 下跟不了/);
+    setupSystemProxy({ env: {}, platform: 'darwin', versions: { bun: '1.3.14' }, systemProxy: none, install: notInstalled });
+    assert.equal(systemProxyServerBlock('https://vibefriends.com/'), null);
+  } finally {
+    resetSystemProxyForTests();
+  }
+});
+
+test('the background service retries after 1, 2 and 5 minutes when the system proxy failed it, then every 30', () => {
+  const unresolved = Object.assign(new Error('x'), { code: 'EPROXYUNRESOLVED' });
+  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+  assert.deepEqual(PROXY_RETRY_DELAYS_MS, [60_000, 120_000, 300_000]);
+  assert.deepEqual([0, 1, 2, 3].map(quickRetries => proxyRetryDelay(unresolved, { quickRetries, proxied: false })),
+    [60_000, 120_000, 300_000, null]);
+  // A network failure counts only when the server was reached through the system proxy.
+  assert.equal(proxyRetryDelay(refused, { quickRetries: 0, proxied: true }), 60_000);
+  assert.equal(proxyRetryDelay(refused, { quickRetries: 0, proxied: false }), null);
+  assert.equal(proxyRetryDelay(new Error('SETTINGS_UNAVAILABLE'), { quickRetries: 1, proxied: true }), 120_000);
+  assert.equal(proxyRetryDelay(new Error('UNAUTHORIZED'), { quickRetries: 0, proxied: true }), null);
+  assert.equal(proxyRetryDelay(Object.assign(new Error('HTTP 500'), { statusCode: 500 }), { quickRetries: 0, proxied: true }), null);
+});

@@ -20,7 +20,10 @@
  * `proxyFetch` returns the same `fetch` without installing it anywhere, for
  * callers that route only their own requests through the system proxy:
  * Cursor (`cursorRoute()` in cursor-login.js) and the Kimi, ZCode and
- * OpenCode Go quota reads (`vendorRoute()` in system-route.js).
+ * OpenCode Go quota reads (`vendorRoute()` in system-route.js);
+ * `installRoutedTunnel` installs such a per-request route as the default
+ * `https` / `http` agents for the rest of the process (a terminal or
+ * background run following the system proxy, #261).
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -402,6 +405,11 @@ function tunnelFetch(agents) {
  * cannot speak fails the hop too.
  */
 export function proxyFetch({ route, httpModule = http, httpsModule = https, handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
+  return tunnelFetch(routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs));
+}
+
+/** The two agents of `proxyFetch()` / `installRoutedTunnel()`. */
+function routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs) {
   const parsed = new Map();
   const proxyFor = scheme => (host, port) => {
     const value = route(scheme, host, port);
@@ -411,10 +419,32 @@ export function proxyFetch({ route, httpModule = http, httpsModule = https, hand
     if (!proxy) throw new Error('not a proxy this tunnel can use');
     return proxy;
   };
-  return tunnelFetch({
+  return {
     https: tunnelAgent(httpsModule.Agent, true, proxyFor('https'), handshakeTimeoutMs),
     http: tunnelAgent(httpModule.Agent, false, proxyFor('http'), handshakeTimeoutMs),
-  });
+  };
+}
+
+/**
+ * `proxyFetch()`'s routing for the rest of the process's `https` / `http`
+ * requests that use the default agents (`https.globalAgent`,
+ * `http.globalAgent`): each goes where `route(scheme, host, port)` says when
+ * it connects -- the system proxy of a terminal or background run,
+ * `setupSystemProxy()` in system-route.js. `globalThis.fetch` is left alone:
+ * every `fetch` to a host other than loopback routes itself (Cursor and the
+ * other vendors, system-route.js). Requests that pass their own agent are
+ * unaffected. Returns a function that undoes it.
+ */
+export function installRoutedTunnel({ route, httpModule = http, httpsModule = https,
+  handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
+  const agents = routedAgents(route, httpModule, httpsModule, handshakeTimeoutMs);
+  const previous = { https: httpsModule.globalAgent, http: httpModule.globalAgent };
+  httpsModule.globalAgent = agents.https;
+  httpModule.globalAgent = agents.http;
+  return function uninstall() {
+    httpsModule.globalAgent = previous.https;
+    httpModule.globalAgent = previous.http;
+  };
 }
 
 /**

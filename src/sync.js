@@ -23,6 +23,7 @@ import {
 import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError } from './sync-history.js';
+import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
 import { classifyParserError, countWarningCodes } from './warning-codes.js';
 
 const BATCH_SIZE = 100;
@@ -358,6 +359,19 @@ async function runSyncPasses({
   // Built from the same `apiUrl` the ingest calls below use, so the recorded
   // target and the actual target can never drift apart.
   const identity = stateIdentity({ apiUrl, apiKey: config.apiKey });
+  // A terminal or background run follows the system proxy, read again for
+  // every sync (#261). Where its route to the server cannot be worked out
+  // (PAC the system could not evaluate, automatic discovery, unreadable
+  // settings, Bun), nothing is sent: no parsing, no state change, the next
+  // sync uploads what this one did not.
+  beginSystemProxyRound();
+  const proxyBlocked = systemProxyServerBlock(apiUrl);
+  if (proxyBlocked) {
+    console.error(failure(`${proxyBlocked.cause}，本次未上传，下次自动重试；可在终端设置 HTTPS_PROXY`));
+    record.finish({ failure: { code: 'proxy_unresolved' } });
+    if (throws) throw proxyBlocked;
+    process.exit(1);
+  }
   // Both the settings round-trip and the log scan below can run for minutes on
   // a cold or proxied machine (a timing-out endpoint retrying, a cold Codex
   // index, a 120s Cursor export). A live status line keeps that work

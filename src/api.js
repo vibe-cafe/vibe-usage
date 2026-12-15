@@ -2,6 +2,7 @@ import https from 'node:https';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { systemProxyServerBlock } from './system-route.js';
 
 const MAX_RETRIES = 3;
 const INITIAL_DELAY = 1000;
@@ -28,8 +29,8 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
       return await _send(apiUrl, apiKey, buckets, opts, sessions, activity);
     } catch (err) {
       lastError = err;
-      // Don't retry auth errors or client errors
-      if (err.message === 'UNAUTHORIZED' || err.statusCode >= 400 && err.statusCode < 500) {
+      // Don't retry auth errors, client errors, or a route that cannot be worked out this round
+      if (err.message === 'UNAUTHORIZED' || err.statusCode >= 400 && err.statusCode < 500 || err.code === 'EPROXYUNRESOLVED') {
         throw err;
       }
       if (attempt < MAX_RETRIES - 1) {
@@ -79,6 +80,13 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
  */
 function sendRequest(url, options, { timeoutMessage, write }) {
   return new Promise((resolve, reject) => {
+    // The system proxy's route for our server cannot be worked out this
+    // round (#261): not sent, never direct.
+    const blocked = systemProxyServerBlock(url);
+    if (blocked) {
+      reject(blocked);
+      return;
+    }
     const mod = url.protocol === 'https:' ? https : http;
     let settled = false;
     const settle = (fn, value) => {
@@ -365,7 +373,7 @@ export async function fetchSettings(apiUrl, apiKey, retry = {}) {
     try {
       return await fetchSettingsOnce(apiUrl, apiKey, retry.hostname);
     } catch (err) {
-      if (err.message === 'UNAUTHORIZED') throw err;
+      if (err.message === 'UNAUTHORIZED' || err.code === 'EPROXYUNRESOLVED') throw err;
       // Retrying a permanent client response cannot make it valid. 429 is the
       // exception: it is transient load shedding and benefits from backoff.
       if (err.statusCode >= 400 && err.statusCode < 500 && err.statusCode !== 429) {

@@ -43,7 +43,7 @@ export async function deadPort() {
 }
 
 /**
- * `handler(req, res, body)` answers on both servers: `secure` at
+ * `handler(req, res, body)` (the request body as bytes) answers on both servers: `secure` at
  * `https://SECURE_HOST` (proxies only) and `plain` at `http://127.0.0.1:<port>`.
  * `seen.secure` / `seen.plain` hold `{ method, path, authorization }` per
  * request, `seen.proxy` one line per proxied connection or request
@@ -57,7 +57,7 @@ export async function proxyStandIns(t, handler) {
     req.on('end', () => {
       const url = new URL(req.url, 'http://stand-in');
       list.push({ method: req.method, path: url.pathname, authorization: req.headers.authorization ?? null });
-      handler(req, res, Buffer.concat(chunks).toString('utf8'));
+      handler(req, res, Buffer.concat(chunks));
     });
   };
   const securePort = await listen(t, https.createServer({
