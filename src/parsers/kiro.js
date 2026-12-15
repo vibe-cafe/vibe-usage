@@ -589,8 +589,9 @@ function numberFrom(...values) {
 
 function maxNumberFrom(...values) {
   const nums = values
-    .map(value => Number(value))
-    .filter(Number.isFinite);
+    .filter(value => typeof value === 'number' || (typeof value === 'string' && value.trim()))
+    .map(Number)
+    .filter(n => Number.isFinite(n) && n >= 0);
   if (nums.length === 0) return null;
   return Math.max(...nums);
 }
@@ -738,9 +739,16 @@ function readFailure(store) {
   return { buckets: [], sessions: [], skipped: true, warnings: [`kiro: failed to read the ${store}.`] };
 }
 
+function withholdUpload(reason) {
+  return { buckets: [], sessions: [], skipped: true, warnings: [`kiro: upload withheld: ${reason}.`] };
+}
+
 async function readCredits() {
   const userPath = getKiroUserPath();
-  return userPath ? snapshotsToCreditEntries(await readUsageSnapshots(userPath)) : [];
+  const snapshots = userPath ? await readUsageSnapshots(userPath) : [];
+  // null: no IDE readings. []: valid readings, but no whole credit yet.
+  // Uploading v3 estimates in the latter case would lock out future credits.
+  return snapshots.length ? snapshotsToCreditEntries(snapshots) : null;
 }
 
 export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
@@ -748,7 +756,7 @@ export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
   // unit for this upload target, even through rotation of the active log.
   if (previousBucketKeys.some(key => key.startsWith(`kiro|${CREDIT_MODEL}|`))) {
     const credits = await readCredits();
-    if (!credits.length) return { buckets: [], sessions: [], skipped: true };
+    if (!credits?.length) return withholdUpload('no whole-credit delta available');
     return { buckets: aggregateToBuckets(credits), sessions: [] };
   }
 
@@ -790,7 +798,7 @@ export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
   const archiveFallback = !native.length && entries.length > 0;
   if (!entries.length && !previousBucketKeys.length) {
     const credits = await readCredits();
-    if (credits.length) return { buckets: aggregateToBuckets(credits), sessions: [] };
+    if (credits !== null) return { buckets: aggregateToBuckets(credits), sessions: [] };
   }
   const legacyIds = new Set(conversations.filter(c => c.value?.history?.length).map(c => c.conversation_id));
   for (const [id, calls] of v3) {
@@ -804,7 +812,9 @@ export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
     // A new empty placeholder alone must not stop independent v3 uploads.
     if (archiveFallback && sessions.size && previousBucketKeys.length) {
       const keys = new Set(uploadKey ? buckets.map(uploadKey) : []);
-      if (previousBucketKeys.some(key => !keys.has(key))) return readFailure('v2 session store');
+      if (previousBucketKeys.some(key => !keys.has(key))) {
+        return withholdUpload('prior token keys cannot be reproduced');
+      }
     }
     return { buckets, sessions: [] };
   }
@@ -817,7 +827,7 @@ export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
     if (legacyEntries.length) return { buckets: aggregateToBuckets(legacyEntries), sessions: [] };
   }
 
-  if (previousBucketKeys.length) return { buckets: [], sessions: [], skipped: true };
+  if (previousBucketKeys.length) return withholdUpload('no token history available');
 
   // state.vscdb contains only the latest cumulative credit snapshot. The parser
   // stays stateless, so a single cumulative point cannot be uploaded as a bucket
