@@ -156,7 +156,9 @@ test('no system proxy goes direct; proxy variables win; a desktop app\'s run is 
     h.clear();
     const viaVariable = await h.read(id, h.secureBase, { VIBE_USAGE_SYSTEM_PROXY: pac, HTTPS_PROXY: `http://${h.httpProxy}` });
     assert.equal(viaVariable.status, 'ok', `${id}: ${viaVariable.message}`);
-    assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.length === h.seen.secure.length, h.seen.proxy.join('\n'));
+    // Node 24's own proxy support may carry several requests over one tunnel; the vendor has no other way in.
+    assert.ok(h.seen.secure.length > 0 && h.seen.proxy.length > 0, h.seen.proxy.join('\n'));
+    assert.ok(h.seen.proxy.every(line => line === 'http CONNECT tunnel-target.vibe-usage-proxy-test.invalid:443'), h.seen.proxy.join('\n'));
 
     h.clear();
     const app = await h.read(id, h.plainBase, { VIBE_USAGE_SYSTEM_PROXY: pac, VIBE_USAGE_SURFACE: 'mac-app' });
