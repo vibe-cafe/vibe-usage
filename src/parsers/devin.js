@@ -1,4 +1,7 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { devinDbPaths, normalizeExtraRoot } from '../extra-roots.js';
+import { orcaDevinDbPaths } from '../orca-roots.js';
 import { projectFromPath, toCount } from './fs-utils.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
@@ -6,7 +9,7 @@ import {
   isSqliteUnavailableError,
   sqliteUnavailableError,
 } from './sqlite.js';
-import { getDevinDbPath } from '../tools.js';
+import { getDevinDbPaths } from '../tools.js';
 
 const SOURCE = 'devin';
 
@@ -51,7 +54,33 @@ const USAGE_SQL = `
 `;
 
 export function resolveDevinDbPath(env = process.env, home, platform) {
-  return getDevinDbPath(env, home, platform);
+  return getDevinDbPaths(env, home, platform)[0];
+}
+
+/**
+ * Default store, fixture overrides, Orca managed accounts, configured roots.
+ * Stores we own (default or explicitly configured) are marked so a read failure
+ * can protect their prior upload state; auto-discovered Orca stores only warn.
+ */
+function devinStores(
+  { env = process.env, home = homedir(), platform = process.platform, extraRoots = [] } = {},
+) {
+  const defaultPaths = getDevinDbPaths(env, home, platform);
+  const rootPaths = extraRoots.flatMap(devinDbPaths);
+  const orcaPaths = orcaDevinDbPaths(home, env, platform);
+  const owned = new Set([...defaultPaths, ...rootPaths]);
+  const seen = new Set();
+  const stores = [];
+  for (const path of [...defaultPaths, ...orcaPaths, ...rootPaths]) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    stores.push({ path, owned: owned.has(path) });
+  }
+  return stores.filter(({ path }) => existsSync(path));
+}
+
+export function resolveDevinDbPaths(options) {
+  return devinStores(options).map(({ path }) => path);
 }
 
 /**
@@ -95,34 +124,63 @@ function dbHasColumns(dbPath, table, columns) {
   return columns.every(col => present.has(col));
 }
 
-export async function parse() {
-  const dbPath = resolveDevinDbPath();
-  if (!existsSync(dbPath)) return { buckets: [], sessions: [] };
-
-  // Schema guard: if a future Devin build renames or drops a relied-upon
-  // column, fail soft (skipped) so incremental sync keeps this source's last
-  // good upload state.
-  let schemaOk;
-  try {
-    schemaOk =
-      dbHasColumns(dbPath, 'message_nodes', NODE_COLUMNS) &&
-      dbHasColumns(dbPath, 'sessions', SESSION_COLUMNS);
-  } catch (err) {
-    if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-    return { buckets: [], sessions: [], skipped: true };
-  }
-  if (!schemaOk) {
-    return { buckets: [], sessions: [], skipped: true };
+export async function parse(options = {}) {
+  // A configured root that resolves to no database must skip the source, not
+  // look like an empty success: an empty success would prune this source's
+  // prior upload state (see "Additional Runtime Roots" in AGENTS.md).
+  for (const root of options.extraRoots || []) {
+    if (devinDbPaths(root).length === 0) {
+      return {
+        buckets: [], sessions: [], skipped: true,
+        warnings: [`devin: 额外根目录不可用，已跳过本次 Devin 同步: ${normalizeExtraRoot(root)}`],
+      };
+    }
   }
 
-  let rows;
-  try {
-    rows = queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
-      tempPrefix: 'vibe-usage-devin',
-    });
-  } catch (err) {
-    if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-    return { buckets: [], sessions: [], skipped: true };
+  const stores = devinStores(options);
+  if (stores.length === 0) return { buckets: [], sessions: [] };
+
+  // Errors are isolated per database: a half-written store never discards
+  // the rows read from healthy ones. A failure in a store we own (the default
+  // database or a configured root) additionally returns `skipped` so sync.js
+  // keeps that store's prior upload state instead of pruning it. An
+  // auto-discovered Orca store only warns: one stray empty account database
+  // must not leave Devin skipped forever. If no store could be read at all,
+  // the source skips rather than reporting a falsely empty success.
+  const warnings = [];
+  const rows = [];
+  let readOk = 0;
+  let ownedFailed = false;
+  for (const { path: dbPath, owned } of stores) {
+    let schemaOk;
+    try {
+      schemaOk =
+        dbHasColumns(dbPath, 'message_nodes', NODE_COLUMNS) &&
+        dbHasColumns(dbPath, 'sessions', SESSION_COLUMNS);
+    } catch (err) {
+      if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
+      warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+      if (owned) ownedFailed = true;
+      continue;
+    }
+    if (!schemaOk) {
+      warnings.push(`devin: 不认识的表结构 ${dbPath}`);
+      if (owned) ownedFailed = true;
+      continue;
+    }
+    try {
+      // Push row by row, never spread: a managed store can hold far more rows
+      // than the engine accepts as function arguments (issue #254's reporter
+      // already has ~80k, past which the spread throws RangeError).
+      for (const row of queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
+        tempPrefix: 'vibe-usage-devin',
+      })) rows.push(row);
+      readOk += 1;
+    } catch (err) {
+      if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
+      warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+      if (owned) ownedFailed = true;
+    }
   }
 
   const entries = [];
@@ -181,5 +239,11 @@ export async function parse() {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
+    // Keep whatever the healthy stores contributed, but protect the failed
+    // store's prior upload state when it was the default or a configured root:
+    // sync.js still uploads a skipped result, it only leaves this source's old
+    // state keys untouched. A failed Orca-only store warns without skipping.
+    ...((readOk === 0 || ownedFailed) ? { skipped: true } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
