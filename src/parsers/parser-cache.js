@@ -326,6 +326,11 @@ export function commitFileEntries(source, algoVersion, updates = [], deleteKeys 
  * directories: about 10-13 s per Antigravity parse).
  */
 export function rootMatcher(roots) {
+  // Two sets on purpose, mirroring the former `key === root` and
+  // `key.startsWith(`${root}/`)`: `exact` keeps each root as given, so a
+  // string key never equals a non-string root; `prefixes` holds the text the
+  // template literal made of it. Every caller passes strings, for which the
+  // two sets are equal; merging them would change only that non-string case.
   const exact = new Set(roots);
   const prefixes = new Set(roots.map(root => `${root}`));
   return (key) => {
