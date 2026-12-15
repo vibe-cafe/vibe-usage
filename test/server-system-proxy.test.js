@@ -196,9 +196,13 @@ test('a system proxy that is not running fails the sync, never direct; proxy var
 test('PAC: the system evaluates the script; its first answer is the route', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
   const h = await harness(t);
   const pac = await pacServer(t, proxyPac(`PROXY ${h.httpProxy}; DIRECT`));
-  const pacHook = () => (process.platform === 'win32'
-    ? h.hook('reg', regQuery({ enable: false, pac: pac.url }))
-    : h.hook('scutil', scutilTop({ pac: pac.url })));
+  // A new address for every script: WinHTTP keeps a script it read for a
+  // while per address, as the system's own requests do.
+  let scripts = 0;
+  const pacHook = () => {
+    const url = `${pac.url}?script=${scripts += 1}`;
+    return process.platform === 'win32' ? h.hook('reg', regQuery({ enable: false, pac: url })) : h.hook('scutil', scutilTop({ pac: url }));
+  };
   for (const [answer, expected] of [
     [`PROXY ${h.httpProxy}; DIRECT`, `http CONNECT ${SECURE_HOST}:443`],
     // SOCKS only: the answer the older Windows interface reads as "direct".
