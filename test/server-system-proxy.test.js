@@ -188,7 +188,9 @@ test('a system proxy that is not running fails the sync, never direct; proxy var
   const viaVariable = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: '1', HTTPS_PROXY: `http://${h.httpProxy}` });
   assert.equal(viaVariable.code, 0, viaVariable.stderr);
   assert.equal(h.stateKeys(), 3);
-  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.length === h.seen.secure.length, h.seen.proxy.join('\n'));
+  // Node 24's own proxy support may carry several requests over one tunnel; the server has no other way in.
+  assert.ok(h.seen.secure.length > 0 && h.seen.proxy.length > 0, h.seen.proxy.join('\n'));
+  assert.ok(h.seen.proxy.every(line => line === `http CONNECT ${SECURE_HOST}:443`), h.seen.proxy.join('\n'));
 });
 
 test('PAC: the system evaluates the script; its first answer is the route', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
@@ -359,4 +361,19 @@ test('the background service retries after 1, 2 and 5 minutes when the system pr
   assert.equal(proxyRetryDelay(new Error('SETTINGS_UNAVAILABLE'), { quickRetries: 1, proxied: true }), 120_000);
   assert.equal(proxyRetryDelay(new Error('UNAUTHORIZED'), { quickRetries: 0, proxied: true }), null);
   assert.equal(proxyRetryDelay(Object.assign(new Error('HTTP 500'), { statusCode: 500 }), { quickRetries: 0, proxied: true }), null);
+});
+
+test('a plain-http request whose route cannot be worked out fails as a request error, not a throw', async () => {
+  const { installRoutedTunnel } = await import('../src/proxy-tunnel.js');
+  const uninstall = installRoutedTunnel({ route: () => { throw Object.assign(new Error('unresolved'), { code: 'EPROXYUNRESOLVED' }); } });
+  try {
+    const error = await new Promise(resolve => {
+      const request = http.request('http://unresolved.example/', () => resolve(null));
+      request.on('error', resolve);
+      request.end();
+    });
+    assert.equal(error?.code, 'EPROXYUNRESOLVED');
+  } finally {
+    uninstall();
+  }
 });

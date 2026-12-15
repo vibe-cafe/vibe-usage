@@ -263,7 +263,14 @@ function tunnelAgent(Base, secure, proxyFor, timeoutMs) {
   return new (class extends Base {
     addRequest(request, options) {
       const { host, port } = target(options);
-      const proxy = secure ? null : proxyFor(host, port);
+      let proxy = null;
+      try {
+        proxy = secure ? null : proxyFor(host, port);
+      } catch {
+        // A route that cannot be worked out: `createConnection` asks again
+        // and fails the request with the error, instead of throwing here,
+        // inside the caller's `request()`.
+      }
       if (proxy?.kind === 'http') {
         // Plain HTTP through an HTTP proxy: the standard absolute-form
         // request to the proxy (many proxies allow CONNECT to 443 only).
