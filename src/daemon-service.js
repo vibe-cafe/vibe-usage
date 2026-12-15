@@ -222,9 +222,14 @@ const PRESERVED_SERVICE_ENV = [
   'PI_CODING_AGENT_SESSION_DIR',
   'TRAE_HOME',
   'TRAECLI_HOME',
-  'XDG_CONFIG_HOME',
   'XDG_DATA_HOME',
 ];
+
+// XDG_CONFIG_HOME is deliberately not preserved: it relocates config for many
+// unrelated tools (e.g. Cursor), so inheriting it would change which stores the
+// background service sees and could start new network requests. Orca's own
+// config root is carried by ORCA_CONFIG_DIR; a custom XDG_CONFIG_HOME without
+// ORCA_CONFIG_DIR is a documented limitation for background sync.
 
 function serviceEnvironment(claudeConfigDir, env) {
   const values = {

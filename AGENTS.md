@@ -468,6 +468,11 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `d
   that session may be uploaded again later; the server keeps the larger value.
   Explicitly configured directories keep strict reads.
   The quota activity fingerprint also covers the automatically discovered T3 stores (#231); its `cli` part and the default legacy `.pb` discovery stay on the official stores, and configured extra roots feed only the offline usage reader.
+  Release check (2026-11-30, `0c73082` → `b818f44`): both parsers read the same 96 idle
+  Antigravity CLI files from memory and returned byte-identical results: 71 buckets,
+  27,725,394 tokens and 92 sessions. With projects hidden, all 67 upload bucket keys
+  and all 92 session keys were unique and matched their hashes in the copied upload
+  state. The machine had no `~/.t3` or configured Antigravity root.
  - **Orca harness stores (issues #252, #254):** `src/orca-roots.js` discovers the
    read-only data roots Orca gives its agents, grouped by source id:
    `<orca>/agy-sessions/<id>/conversations/*.db` for Antigravity and
@@ -491,19 +496,22 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `d
    accounts counts once), pushing rows one by one rather than spreading them
    into call arguments. `VIBE_USAGE_DEVIN_DB` accepts multiple path-delimited
    paths, `config add-root devin <path>` accepts a DB file or a
-   data/managed-accounts container, a configured root that resolves to nothing
-   skips the source, and read errors are isolated per database: healthy
-   stores still sync, and only when no store could be read does the source
-   skip. `CHISEL_SESSION_DB`, `ORCA_CONFIG_DIR` and `XDG_CONFIG_HOME` are in
-   `PRESERVED_SERVICE_ENV` so the daemon sees the same stores as the CLI.
+   data/managed-accounts container (including `<account>/cli/sessions.db`),
+   a configured root that resolves to nothing skips the source, and read
+   errors are isolated per store: healthy stores still sync, but a failure
+   in the default store or a configured root returns `skipped: true` with
+   the warning so sync.js keeps that store's prior upload state (a copied
+   session keeps the larger copy until recovery). A broken auto-discovered
+   Orca store only warns, so one stray empty account DB cannot keep Devin
+   skipped forever; if no store can be read at all the source skips.
+   `CHISEL_SESSION_DB` and `ORCA_CONFIG_DIR` are in `PRESERVED_SERVICE_ENV`;
+   `XDG_CONFIG_HOME` is deliberately not, because it relocates unrelated
+   tools' config (e.g. Cursor) and would change the daemon's network
+   behaviour. A custom `XDG_CONFIG_HOME` without `ORCA_CONFIG_DIR` is a
+   documented limitation for background sync.
    Codex homes under Orca are not discovered here; that discovery needs the
    Codex first-sync measurement below and `config add-root codex` remains the
    manual path.
-  Release check (2026-11-30, `0c73082` → `b818f44`): both parsers read the same 96 idle
-  Antigravity CLI files from memory and returned byte-identical results: 71 buckets,
-  27,725,394 tokens and 92 sessions. With projects hidden, all 67 upload bucket keys
-  and all 92 session keys were unique and matched their hashes in the copied upload
-  state. The machine had no `~/.t3` or configured Antigravity root.
 - **Fixture isolation:** overrides should isolate normal machine discovery.
   Grok ignores configured roots when `VIBE_USAGE_GROK_SESSIONS` is set. Pi
   currently still validates and appends explicit `extraRoots` when

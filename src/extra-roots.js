@@ -383,6 +383,7 @@ export function devinDbPaths(value) {
   const consider = path => { if (isReadableFile(path)) found.push(path); };
   for (const relative of [
     'sessions.db',
+    join('cli', 'sessions.db'),
     join('devin', 'cli', 'sessions.db'),
     join('data', 'devin', 'cli', 'sessions.db'),
   ]) consider(join(root, relative));
@@ -396,6 +397,7 @@ export function devinDbPaths(value) {
   for (const child of children) {
     for (const relative of [
       'sessions.db',
+      join('cli', 'sessions.db'),
       join('devin', 'cli', 'sessions.db'),
       join('data', 'devin', 'cli', 'sessions.db'),
     ]) consider(join(child, relative));

@@ -171,6 +171,28 @@ test('services preserve Pi store relocation variables', () => {
   assert.match(plist, /<string>\/tmp\/pi&amp;a&lt;b&gt;\/sessions<\/string>/);
 });
 
+test('services preserve Orca roots but not the global XDG_CONFIG_HOME', () => {
+  const env = {
+    ORCA_CONFIG_DIR: '/tmp/orca config',
+    CHISEL_SESSION_DB: '/tmp/orca/devin/sessions.db',
+    XDG_CONFIG_HOME: '/tmp/xdg config',
+    XDG_DATA_HOME: '/tmp/xdg data',
+  };
+  const unit = generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const plist = generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const cmd = generateWindowsTaskCmd('C:\\node\\node.exe', 'C:\\vibe\\bin.js', undefined, env);
+  for (const key of ['ORCA_CONFIG_DIR', 'CHISEL_SESSION_DB', 'XDG_DATA_HOME']) {
+    assert.ok(unit.includes(`Environment="${key}=${env[key]}"`), key);
+    assert.ok(plist.includes(`<key>${key}</key>`), key);
+    assert.ok(cmd.includes(`set "${key}=${env[key]}"`), key);
+  }
+  // Preserving this globally would also move other tools' config (Cursor) and
+  // change which stores the daemon sees; ORCA_CONFIG_DIR is enough for Orca.
+  assert.doesNotMatch(unit, /XDG_CONFIG_HOME/);
+  assert.doesNotMatch(plist, /XDG_CONFIG_HOME/);
+  assert.doesNotMatch(cmd, /XDG_CONFIG_HOME/);
+});
+
 test('services preserve Cline home, data and session directory overrides', () => {
   for (const key of ['CLINE_DIR', 'CLINE_DATA_DIR', 'CLINE_SESSION_DATA_DIR']) {
     const env = { [key]: '/tmp/cline custom' };

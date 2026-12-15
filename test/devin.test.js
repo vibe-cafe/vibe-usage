@@ -1,14 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
+
+async function withServer(handler, run) {
+  const server = createServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  try {
+    return await run(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
 import { parse, resolveDevinDbPath, resolveDevinDbPaths } from '../src/parsers/devin.js';
 import { validateExtraRoot } from '../src/extra-roots.js';
 import { roundToHalfHour } from '../src/parsers/aggregate.js';
 import { parsers } from '../src/parsers/index.js';
-import { TOOLS } from '../src/tools.js';
+import { detectInstalledTools, TOOLS } from '../src/tools.js';
 
 function sql(value) {
   return `'${String(value).replaceAll("'", "''")}'`;
@@ -403,6 +425,179 @@ test('devin merges Orca managed databases and dedupes shared message nodes', asy
   assert.ok(skipped.warnings?.length >= 1);
 });
 
+test('devin skips on a failed owned store but keeps healthy Orca rows', async t => {
+  const managed = await fixtureDb(schema, `
+    ${insertSession('s-managed', '/p/managed')}
+    ${msg('s-managed', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg('s-managed', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(100, 20, 0, 0),
+    })}
+  `);
+  const orca = mkdtempSync(join(tmpdir(), 'vibe-devin-owned-fail-'));
+  const brokenData = mkdtempSync(join(tmpdir(), 'vibe-devin-broken-data-'));
+  const emptyData = mkdtempSync(join(tmpdir(), 'vibe-devin-empty-data-'));
+  t.after(() => {
+    rmSync(managed.root, { recursive: true, force: true });
+    for (const root of [orca, brokenData, emptyData]) {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const account = join(orca, 'managed-data-accounts', 'devin', 'acct-1', 'data', 'devin', 'cli');
+  mkdirSync(account, { recursive: true });
+  copyFileSync(managed.path, join(account, 'sessions.db'));
+
+  const defaultDir = process.platform === 'win32'
+    ? join(brokenData, 'Devin', 'cli') : join(brokenData, 'devin', 'cli');
+  mkdirSync(defaultDir, { recursive: true });
+  writeFileSync(join(defaultDir, 'sessions.db'), 'not sqlite');
+  const env = { XDG_DATA_HOME: brokenData, APPDATA: brokenData, ORCA_CONFIG_DIR: orca };
+
+  // The default store is owned: a failed read must skip the source (protecting
+  // its prior upload state) while the healthy Orca rows still sync.
+  const result = await parse({ env, home: tmpdir() });
+  assert.equal(result.skipped, true);
+  assert.equal(result.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 100);
+  assert.ok(result.warnings?.some(w => /sessions\.db/.test(w)));
+
+  // A configured root has the same ownership rule as the default store.
+  const withRoot = await parse({
+    env: { XDG_DATA_HOME: emptyData, APPDATA: emptyData, ORCA_CONFIG_DIR: orca },
+    home: tmpdir(),
+    extraRoots: [defaultDir],
+  });
+  assert.equal(withRoot.skipped, true);
+  assert.equal(withRoot.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 100);
+});
+
+test('devin partial read protects upload state until the failed store recovers', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-devin-sync-recovery-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const configDir = join(root, 'config');
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  const dataHome = join(root, 'xdg');
+  const appData = join(root, 'roaming');
+  const orca = join(root, 'orca');
+  const defaultDir = process.platform === 'win32'
+    ? join(appData, 'Devin', 'cli') : join(dataHome, 'devin', 'cli');
+  const defaultDb = join(defaultDir, 'sessions.db');
+  const managedDir = join(orca, 'managed-data-accounts', 'devin', 'acct-1', 'data', 'devin', 'cli');
+  const managedDb = join(managedDir, 'sessions.db');
+  for (const dir of [configDir, stateDir, homeDir, defaultDir, managedDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const sessionSql = (id, project, token, assistantAt = 1789525640, iso = '2026-09-16T02:27:00.000Z') => `
+    ${insertSession(id, project)}
+    ${msg(id, 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    ${msg(id, 2, 'assistant', assistantAt, {
+      iso, metrics: metrics(token, 1, 0, 0),
+    })}
+  `;
+  const primary = await fixtureDb(schema,
+    `${sessionSql('s-default', '/p/default', 10)}${sessionSql('s-shared', '/p/shared', 5)}`);
+  // The managed copy of s-shared carries a different (shorter) message set:
+  // without `skipped` the default store's keys would be pruned, and this
+  // shorter copy would stand in for the longer one until recovery.
+  const managed = await fixtureDb(schema, `
+    ${sessionSql('s-orca', '/p/orca', 20)}
+    ${insertSession('s-shared', '/p/shared')}
+    ${msg('s-shared', 1, 'user', 1789525600, {
+      isUserInput: 1, iso: '2026-09-16T02:26:00.000Z', messageId: 'm-orca-user',
+    })}
+    ${msg('s-shared', 2, 'assistant', 1789525640, {
+      iso: '2026-09-16T02:27:00.000Z', metrics: metrics(1, 1, 0, 0), messageId: 'm-orca-assistant',
+    })}
+  `);
+  t.after(() => {
+    rmSync(primary.root, { recursive: true, force: true });
+    rmSync(managed.root, { recursive: true, force: true });
+  });
+  copyFileSync(primary.path, defaultDb);
+  copyFileSync(managed.path, managedDb);
+
+  const sessionKey = id => `devin|${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
+  const sharedKey = sessionKey('s-shared');
+  const received = [];
+  let phase = 'healthy';
+  await withServer((req, res) => {
+    if (req.method === 'GET' && req.url.split('?')[0] === '/api/usage/settings') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ uploadProject: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/usage/ingest') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const payload = JSON.parse((req.headers['content-encoding'] === 'gzip'
+          ? gunzipSync(raw) : raw).toString('utf8'));
+        received.push({ phase, sessions: payload.sessions?.length || 0 });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ingested: payload.buckets.length, sessions: payload.sessions?.length || 0 }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  }, async apiUrl => {
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+      apiKey: 'vbu_devin_recovery_test', apiUrl, hostname: 'devin-recovery-test',
+    }));
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      VIBE_USAGE_DEV: '0',
+      VIBE_USAGE_CONFIG_DIR: configDir,
+      VIBE_USAGE_STATE_DIR: stateDir,
+      XDG_DATA_HOME: dataHome,
+      APPDATA: appData,
+      ORCA_CONFIG_DIR: orca,
+    };
+    delete env.VIBE_USAGE_DEVIN_DB;
+    const command = `
+      import { parsers } from './src/parsers/index.js';
+      for (const source of Object.keys(parsers)) if (source !== 'devin') delete parsers[source];
+      const { runSync } = await import('./src/sync.js');
+      await runSync({ throws: true, quiet: true });
+    `;
+    const sync = () => execFileAsync(process.execPath, ['--input-type=module', '-e', command], {
+      cwd: process.cwd(), env,
+    });
+    const readState = () => JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'));
+
+    await sync();
+    const healthy = readState();
+    assert.deepEqual(Object.keys(healthy.sessions).sort(), [
+      sessionKey('s-default'), sessionKey('s-orca'), sharedKey,
+    ].sort());
+
+    // Break the owned default store. The partial read keeps uploading the
+    // healthy Orca copy but must not prune the default store's prior keys.
+    phase = 'partial';
+    writeFileSync(defaultDb, 'not sqlite');
+    await sync();
+    const partial = readState();
+    for (const key of Object.keys(healthy.sessions)) {
+      assert.ok(Object.hasOwn(partial.sessions, key), `lost state key ${key}`);
+    }
+    // Repair the store: the longer copy is uploaded again and state ends up
+    // exactly where it was before the failure, with no key ever lost.
+    phase = 'recovered';
+    copyFileSync(primary.path, defaultDb);
+    await sync();
+    const recovered = readState();
+    for (const key of Object.keys(healthy.sessions)) {
+      assert.ok(Object.hasOwn(recovered.sessions, key), `lost state key ${key}`);
+    }
+    assert.equal(recovered.sessions[sharedKey], healthy.sessions[sharedKey],
+      'the longer shared copy must be restored after recovery');
+  });
+
+  assert.deepEqual([...new Set(received.map(entry => entry.phase))], [
+    'healthy', 'partial', 'recovered',
+  ]);
+});
+
 test('devin reads a large database without spreading its rows into call arguments', async () => {
   // Past ~110k rows rows.push(...rows) throws RangeError; generate 200k
   // assistant rows inside sqlite so the fixture itself stays a single statement.
@@ -487,6 +682,53 @@ test('devin accepts path-delimited overrides and configured roots', async () => 
     rmSync(first.root, { recursive: true, force: true });
     rmSync(second.root, { recursive: true, force: true });
   }
+});
+
+test('devin accepts an Orca managed container with <account>/cli/sessions.db', async t => {
+  const db = await fixtureDb(schema, '');
+  const container = mkdtempSync(join(tmpdir(), 'vibe-devin-manual-container-'));
+  const emptyData = mkdtempSync(join(tmpdir(), 'vibe-devin-manual-empty-'));
+  t.after(() => {
+    rmSync(db.root, { recursive: true, force: true });
+    rmSync(container, { recursive: true, force: true });
+    rmSync(emptyData, { recursive: true, force: true });
+  });
+  const account = join(container, 'acct-7', 'cli');
+  mkdirSync(account, { recursive: true });
+  copyFileSync(db.path, join(account, 'sessions.db'));
+  assert.equal(validateExtraRoot('devin', container).ok, true);
+  const parsed = await parse({
+    env: { XDG_DATA_HOME: emptyData, APPDATA: emptyData, ORCA_CONFIG_DIR: emptyData },
+    home: tmpdir(),
+    extraRoots: [container],
+  });
+  assert.equal(parsed.skipped, undefined);
+  assert.deepEqual(parsed.buckets, []);
+});
+
+test('devin status detection includes configured extra roots', async t => {
+  const db = await fixtureDb(schema, '');
+  const emptyData = mkdtempSync(join(tmpdir(), 'vibe-devin-detect-empty-'));
+  t.after(() => {
+    rmSync(db.root, { recursive: true, force: true });
+    rmSync(emptyData, { recursive: true, force: true });
+  });
+  const keys = ['XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'APPDATA', 'ORCA_CONFIG_DIR', 'CHISEL_SESSION_DB'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  process.env.XDG_DATA_HOME = emptyData;
+  process.env.APPDATA = emptyData;
+  process.env.ORCA_CONFIG_DIR = emptyData;
+  delete process.env.XDG_CONFIG_HOME;
+  delete process.env.CHISEL_SESSION_DB;
+  t.after(() => {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  });
+  const detected = extraRoots => detectInstalledTools({ extraRoots }).some(tool => tool.id === 'devin');
+  assert.equal(detected({}), false);
+  assert.equal(detected({ devin: [db.root] }), true);
 });
 
 test('devin query selects only allow-listed fields', async () => {

@@ -8,6 +8,7 @@ import { codexSessionDirs, resolveCodexHomes } from './codex-roots.js';
 import {
   additionalAntigravityDbDirs,
   antigravityConversationDirs,
+  devinDbPaths,
   discoverCodexHomes,
   extraRootList,
   grokSessionsDir,
@@ -641,9 +642,10 @@ export const TOOLS = [
     name: 'Devin',
     id: 'devin',
     dataDir: getDevinDbPath(),
-    detectDataDirs: () => [
+    detectDataDirs: ({ extraRoots } = {}) => [
       ...getDevinDbPaths(),
       ...orcaDevinDbPaths(),
+      ...extraRootList(extraRoots?.devin).flatMap(devinDbPaths),
     ].filter(existsSync),
   },
 ];

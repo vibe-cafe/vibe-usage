@@ -57,15 +57,30 @@ export function resolveDevinDbPath(env = process.env, home, platform) {
   return getDevinDbPaths(env, home, platform)[0];
 }
 
-/** Default store, fixture overrides, Orca managed accounts, configured roots. */
-export function resolveDevinDbPaths(
+/**
+ * Default store, fixture overrides, Orca managed accounts, configured roots.
+ * Stores we own (default or explicitly configured) are marked so a read failure
+ * can protect their prior upload state; auto-discovered Orca stores only warn.
+ */
+function devinStores(
   { env = process.env, home = homedir(), platform = process.platform, extraRoots = [] } = {},
 ) {
-  return [...new Set([
-    ...getDevinDbPaths(env, home, platform),
-    ...orcaDevinDbPaths(home, env, platform),
-    ...extraRoots.flatMap(devinDbPaths),
-  ])].filter(path => existsSync(path));
+  const defaultPaths = getDevinDbPaths(env, home, platform);
+  const rootPaths = extraRoots.flatMap(devinDbPaths);
+  const orcaPaths = orcaDevinDbPaths(home, env, platform);
+  const owned = new Set([...defaultPaths, ...rootPaths]);
+  const seen = new Set();
+  const stores = [];
+  for (const path of [...defaultPaths, ...orcaPaths, ...rootPaths]) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    stores.push({ path, owned: owned.has(path) });
+  }
+  return stores.filter(({ path }) => existsSync(path));
+}
+
+export function resolveDevinDbPaths(options) {
+  return devinStores(options).map(({ path }) => path);
 }
 
 /**
@@ -122,18 +137,21 @@ export async function parse(options = {}) {
     }
   }
 
-  const dbPaths = resolveDevinDbPaths(options);
-  if (dbPaths.length === 0) return { buckets: [], sessions: [] };
+  const stores = devinStores(options);
+  if (stores.length === 0) return { buckets: [], sessions: [] };
 
-  // Errors are isolated per database. Orca keeps one store per managed
-  // account, so for an Orca-only user the first database on disk is arbitrary:
-  // a half-written one must not discard healthy account stores. Only when no
-  // store could be read at all does the source skip, protecting upload state
-  // from a falsely empty result.
+  // Errors are isolated per database: a half-written store never discards
+  // the rows read from healthy ones. A failure in a store we own (the default
+  // database or a configured root) additionally returns `skipped` so sync.js
+  // keeps that store's prior upload state instead of pruning it. An
+  // auto-discovered Orca store only warns: one stray empty account database
+  // must not leave Devin skipped forever. If no store could be read at all,
+  // the source skips rather than reporting a falsely empty success.
   const warnings = [];
   const rows = [];
   let readOk = 0;
-  for (const dbPath of dbPaths) {
+  let ownedFailed = false;
+  for (const { path: dbPath, owned } of stores) {
     let schemaOk;
     try {
       schemaOk =
@@ -142,10 +160,12 @@ export async function parse(options = {}) {
     } catch (err) {
       if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
       warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+      if (owned) ownedFailed = true;
       continue;
     }
     if (!schemaOk) {
       warnings.push(`devin: 不认识的表结构 ${dbPath}`);
+      if (owned) ownedFailed = true;
       continue;
     }
     try {
@@ -159,10 +179,8 @@ export async function parse(options = {}) {
     } catch (err) {
       if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
       warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
+      if (owned) ownedFailed = true;
     }
-  }
-  if (readOk === 0) {
-    return { buckets: [], sessions: [], skipped: true, warnings };
   }
 
   const entries = [];
@@ -221,6 +239,11 @@ export async function parse(options = {}) {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
+    // Keep whatever the healthy stores contributed, but protect the failed
+    // store's prior upload state when it was the default or a configured root:
+    // sync.js still uploads a skipped result, it only leaves this source's old
+    // state keys untouched. A failed Orca-only store warns without skipping.
+    ...((readOk === 0 || ownedFailed) ? { skipped: true } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
 }

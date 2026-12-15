@@ -30,6 +30,19 @@ test.after(() => {
   rmSync(parserCacheDir, { recursive: true, force: true });
 });
 
+// Discovery reads the machine's Orca root even when a test passes only `home`
+// as a fixture. Clear the relocating variables for the whole file so tests
+// never pick up a developer's real Orca stores (PR #255 review).
+const orcaEnvKeys = ['ORCA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA'];
+const previousOrcaEnv = Object.fromEntries(orcaEnvKeys.map(key => [key, process.env[key]]));
+for (const key of orcaEnvKeys) delete process.env[key];
+test.after(() => {
+  for (const key of orcaEnvKeys) {
+    if (previousOrcaEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousOrcaEnv[key];
+  }
+});
+
 // ── Minimal protobuf encoder (mirrors the wire format the decoder reads) ──
 function varint(n) {
   const bytes = [];
