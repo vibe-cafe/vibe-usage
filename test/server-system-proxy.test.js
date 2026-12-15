@@ -561,6 +561,9 @@ const KEYWORD_CASES = [
   ['SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
   ['HTTPS 127.0.0.1:8443; DIRECT', { route: 'proxy', proxy: 'https://127.0.0.1:8443' }],
   ['PROXY 127.0.0.1:7890; DIRECT', { route: 'proxy', proxy: 'http://127.0.0.1:7890' }],
+  ['PROXY 127.0.0.1:7890; SOCKS5 127.0.0.1:1080; DIRECT', { route: 'proxy', proxy: 'http://127.0.0.1:7890' }],
+  ['SOCKS5 127.0.0.1:1080', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['https 127.0.0.1:8443; DIRECT', { route: 'proxy', proxy: 'https://127.0.0.1:8443' }],
   ['DIRECT', { route: 'direct' }],
 ];
 
@@ -682,4 +685,19 @@ test('Windows: the rewritten copy is served on loopback only while the call runs
     socket.on('error', resolve);
   });
   assert.equal(error?.code, 'ECONNREFUSED', 'the listener is closed once PowerShell is done');
+});
+
+test('Windows: the PowerShell command line and each variable stay far below the 32,767-character limit', () => {
+  // A fake system call on every platform: what would be handed to powershell.exe.
+  let call;
+  pacEvaluator({ platform: 'win32', env: {}, run: (file, args, options) => { call = { file, args, options }; return ''; } })
+    .route({ kind: 'pac', url: 'http://127.0.0.1:1/proxy.pac' }, 'https://a.example/');
+  assert.equal(call.file, 'powershell.exe');
+  const commandLine = [call.file, ...call.args].join(' ');
+  assert.ok(commandLine.length < 16_000, `command line ${commandLine.length} characters`);
+  for (const [name, value] of Object.entries(call.options.env)) {
+    assert.ok(String(value).length < 16_000, `${name} ${String(value).length} characters`);
+  }
+  assert.ok(call.options.env.VIBE_USAGE_PAC_CS.includes('public static class VibeUsagePac'));
+  assert.ok(!commandLine.includes('VibeUsagePac') && !Buffer.from(call.args.at(-1), 'base64').toString('utf16le').includes('class VibeUsagePac'));
 });

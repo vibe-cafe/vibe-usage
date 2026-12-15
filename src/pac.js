@@ -456,12 +456,13 @@ public static class VibeUsagePac {
 }
 `;
 
+// Only this short shell travels on the command line (-EncodedCommand); the C#
+// source and the request come in environment variables, so the command line
+// stays far below Windows' 32,767-character limit however the helper grows.
 const POWERSHELL = `
 $ErrorActionPreference = 'Stop'
 try {
-  Add-Type -TypeDefinition @'
-${CSHARP}
-'@
+  Add-Type -TypeDefinition $env:VIBE_USAGE_PAC_CS
   $request = ConvertFrom-Json $env:VIBE_USAGE_PAC_REQUEST
   $lines = [VibeUsagePac]::Resolve([string]$request.pac, [string[]]@($request.urls),
     [string]$request.socks5, [string]$request.https, [string]$request.httpsOpen, [string]$request.proxy)
@@ -569,7 +570,8 @@ function evaluateWindows(config, urls, run, env) {
   const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-EncodedCommand', Buffer.from(POWERSHELL, 'utf16le').toString('base64')], {
     encoding: 'utf8', timeout: EVALUATE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, VIBE_USAGE_PAC_REQUEST: JSON.stringify(request) },
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...env, VIBE_USAGE_PAC_CS: CSHARP, VIBE_USAGE_PAC_REQUEST: JSON.stringify(request) },
   });
   const marks = { tls: [], plain: [], tlsUnknown: false };
   const answers = urls.map(() => null);
