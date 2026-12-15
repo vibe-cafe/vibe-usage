@@ -62,6 +62,7 @@ const RULES = [
   // Trae CLI 2.0 copied usage whose original bucket cannot be recovered is
   // kept out of the upload (parsers/trae-cli.js).
   ['upload_withheld', /Ultrafast 档位起点|保留已上传窗口的明细来源|original time bucket unavailable|暂缓上传无法核对桥接的会话/],
+  ['upload_withheld', /^kiro: upload withheld:/],
   // Cursor 3.27+ token encryption (issue #144). Its notice also says
   // "暂不支持读取", so it must precede the format rule.
   ['cursor_token_encrypted', /已加密保存登录凭证|issues\/144/],
