@@ -1,17 +1,18 @@
 import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, posix, win32 } from 'node:path';
-import { codexSessionDirs } from './codex-roots.js';
 
 /**
  * Orca is a desktop harness that launches coding agents with isolated data
- * roots: agy gets `--app-data-dir <orca>/agy-sessions/<id>`, Devin gets
- * `CHISEL_SESSION_DB=<orca>/managed-data-accounts/devin/<id>/.../sessions.db`,
- * and Codex accounts live under `<orca>/codex-accounts/<id>/home`.
+ * roots: agy gets `--app-data-dir <orca>/agy-sessions/<id>` and Devin gets
+ * `CHISEL_SESSION_DB=<orca>/managed-data-accounts/devin/<id>/.../sessions.db`.
  *
  * Everything here is read-only discovery: no network calls, no writes, and no
  * new source ids. A store is returned only after its expected files are seen,
  * so an empty Orca install never masks the ordinary store (issues #252, #254).
+ * Codex homes are not discovered here: Codex directory discovery carries its
+ * own first-sync measurement requirement (see AGENTS.md) and is left to a
+ * separate change with `config add-root codex`.
  */
 
 function pathImpl(platform) {
@@ -98,6 +99,11 @@ export function orcaAntigravityConversationDirs(
  * CHISEL_SESSION_DB pointer (which may name several path-delimited stores).
  */
 export function orcaDevinDbPaths(home = homedir(), env = process.env, platform = process.platform) {
+  // A fixture override replaces machine discovery, the same isolation the
+  // Antigravity override gives above: otherwise parser tests that point
+  // VIBE_USAGE_DEVIN_DB at a synthetic database would also read whatever
+  // Orca stores happened to be on the developer machine running them.
+  if (env.VIBE_USAGE_DEVIN_DB?.trim()) return [];
   const impl = pathImpl(platform);
   const found = [];
   for (const raw of splitPaths(env.CHISEL_SESSION_DB, platform)) {
@@ -120,20 +126,6 @@ export function orcaDevinDbPaths(home = homedir(), env = process.env, platform =
   return [...new Set(found)].sort();
 }
 
-/** Codex homes Orca keeps one per managed account (see AGENTS.md). */
-export function orcaCodexHomes(home = homedir(), env = process.env, platform = process.platform) {
-  const impl = pathImpl(platform);
-  const root = orcaConfigDir(home, env, platform);
-  const found = [];
-  for (const account of childDirs(impl.join(root, 'codex-accounts'), impl)) {
-    const codexHome = impl.join(account, 'home');
-    if (isDirectory(codexHome) && codexSessionDirs(codexHome).some(isDirectory)) found.push(codexHome);
-  }
-  const runtime = impl.join(root, 'codex-runtime-home', 'home');
-  if (isDirectory(runtime) && codexSessionDirs(runtime).some(isDirectory)) found.push(runtime);
-  return [...new Set(found)].sort();
-}
-
 /** All Orca stores discovered on this machine, grouped by vibe-usage source id. */
 export function discoverOrcaStores(
   home = homedir(), env = process.env, platform = process.platform,
@@ -141,6 +133,5 @@ export function discoverOrcaStores(
   return {
     antigravity: orcaAntigravityConversationDirs(home, env, platform),
     devin: orcaDevinDbPaths(home, env, platform),
-    codex: orcaCodexHomes(home, env, platform),
   };
 }

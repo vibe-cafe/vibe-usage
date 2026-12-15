@@ -6,7 +6,6 @@ import { dirname, join } from 'node:path';
 import {
   discoverOrcaStores,
   orcaAntigravityConversationDirs,
-  orcaCodexHomes,
   orcaConfigDir,
   orcaDevinDbPaths,
 } from '../src/orca-roots.js';
@@ -94,14 +93,16 @@ test('orcaDevinDbPaths finds managed accounts and CHISEL_SESSION_DB pointers', t
   ].sort());
 });
 
-test('orcaCodexHomes keeps only homes that contain sessions', t => {
+test('orcaDevinDbPaths yields to the fixture override', t => {
   const home = makeHome(t);
-  const accounts = join(orcaConfigDir(home, {}, process.platform), 'codex-accounts');
-  const good = join(accounts, 'one', 'home');
-  touch(good, join('sessions', '2026', 'rollout.jsonl'));
-  mkdirSync(join(accounts, 'two', 'home'), { recursive: true });
-
-  assert.deepEqual(orcaCodexHomes(home, {}, process.platform), [good]);
+  const managed = join(orcaConfigDir(home, {}, process.platform), 'managed-data-accounts', 'devin');
+  touch(join(managed, 'account-1', 'data', 'devin', 'cli'), 'sessions.db');
+  // A synthetic VIBE_USAGE_DEVIN_DB must never also read the developer
+  // machine's real Orca accounts (the Antigravity fixture rule, for Devin).
+  assert.deepEqual(orcaDevinDbPaths(home, {
+    VIBE_USAGE_DEVIN_DB: '/tmp/fixture.db',
+    CHISEL_SESSION_DB: '/tmp/pointer.db',
+  }, process.platform), []);
 });
 
 test('discoverOrcaStores groups every store by source id', t => {
@@ -109,10 +110,9 @@ test('discoverOrcaStores groups every store by source id', t => {
   const orca = orcaConfigDir(home, {}, process.platform);
   touch(join(orca, 'agy-sessions', 'one', 'conversations'), 'c.db');
   touch(join(orca, 'managed-data-accounts', 'devin', 'one', 'data', 'devin', 'cli'), 'sessions.db');
-  touch(join(orca, 'codex-accounts', 'one', 'home', 'sessions'), '2026/r.jsonl');
 
   const found = discoverOrcaStores(home, {}, process.platform);
   assert.equal(found.antigravity.length, 1);
   assert.equal(found.devin.length, 1);
-  assert.equal(found.codex.length, 1);
+  assert.equal(found.codex, undefined);
 });

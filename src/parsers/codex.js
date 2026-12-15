@@ -32,7 +32,6 @@ import {
   validateExtraCodexHome,
 } from '../codex-roots.js';
 import { discoverCodexHomes } from '../extra-roots.js';
-import { orcaCodexHomes } from '../orca-roots.js';
 import {
   CODEX_PARSER_ALGORITHM_VERSION,
   codexCacheEnabled,
@@ -1650,14 +1649,9 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
 
   const strictHomes = new Set(configuredHomes);
   if (extraCodexHomePath) strictHomes.add(extraCodexHomePath);
-  // Orca keeps one Codex home per managed account. Auto-discovered homes are
-  // non-strict: a partially written one cannot blank the primary store, and
-  // the parser already dedupes accounts by record identity (issue #118).
-  const orcaHomes = orcaCodexHomes();
   const codexHomes = [...new Set([
     ...resolveCodexHomes(codexExtraHome),
     ...configuredHomes,
-    ...orcaHomes,
   ])];
   const dirs = codexHomes.flatMap(codexHome => (
     codexSessionDirs(codexHome).map(dir => ({ codexHome, dir, strict: strictHomes.has(codexHome) }))

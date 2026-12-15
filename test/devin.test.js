@@ -335,7 +335,16 @@ test('devin merges Orca managed databases and dedupes shared message nodes', asy
   copyInto(primary.path, 'acct-1', join('data', 'devin', 'cli'));
   copyInto(orphan.path, 'acct-2', join('devin', 'cli'));
 
-  const env = { ...process.env, ORCA_CONFIG_DIR: orca, VIBE_USAGE_DEVIN_DB: primary.path };
+  // The primary store is the ordinary default location, not the fixture
+  // override: setting VIBE_USAGE_DEVIN_DB now disables Orca discovery, so a
+  // test that merged through it would never see the managed accounts.
+  const dataHome = mkdtempSync(join(tmpdir(), 'vibe-devin-default-'));
+  t.after(() => rmSync(dataHome, { recursive: true, force: true }));
+  const defaultDir = process.platform === 'win32'
+    ? join(dataHome, 'Devin', 'cli') : join(dataHome, 'devin', 'cli');
+  mkdirSync(defaultDir, { recursive: true });
+  copyFileSync(primary.path, join(defaultDir, 'sessions.db'));
+  const env = { XDG_DATA_HOME: dataHome, APPDATA: dataHome, ORCA_CONFIG_DIR: orca };
   const result = await parse({ env, home: tmpdir() });
   assert.equal(result.skipped, undefined);
   const totals = result.buckets.reduce((sum, b) => ({
@@ -359,6 +368,74 @@ test('devin merges Orca managed databases and dedupes shared message nodes', asy
     totals.input,
   );
   assert.ok(still.warnings?.some(w => /sessions\.db/.test(w)));
+
+  // Orca-only user: no default database exists, and a broken managed account
+  // that sorts first must not discard the healthy accounts behind it.
+  const brokenFirst = join(orca, 'managed-data-accounts', 'devin', 'acct-0', 'data', 'devin', 'cli');
+  mkdirSync(brokenFirst, { recursive: true });
+  writeFileSync(join(brokenFirst, 'sessions.db'), 'not sqlite');
+  const emptyData = mkdtempSync(join(tmpdir(), 'vibe-devin-empty-'));
+  t.after(() => rmSync(emptyData, { recursive: true, force: true }));
+  const orcaOnly = await parse({
+    env: { XDG_DATA_HOME: emptyData, APPDATA: emptyData, ORCA_CONFIG_DIR: orca },
+    home: tmpdir(),
+  });
+  assert.equal(orcaOnly.skipped, undefined);
+  assert.equal(
+    orcaOnly.buckets.reduce((sum, b) => sum + b.inputTokens, 0),
+    totals.input,
+  );
+  assert.ok(orcaOnly.warnings?.some(w => /acct-0/.test(w)));
+
+  // When every store is unreadable the source skips instead of reporting an
+  // empty success that would prune prior upload state.
+  const brokenRoot = mkdtempSync(join(tmpdir(), 'vibe-devin-broken-'));
+  t.after(() => rmSync(brokenRoot, { recursive: true, force: true }));
+  const onlyBrokenDir = join(brokenRoot, 'managed-data-accounts', 'devin', 'acct-0', 'data', 'devin', 'cli');
+  mkdirSync(onlyBrokenDir, { recursive: true });
+  writeFileSync(join(onlyBrokenDir, 'sessions.db'), 'not sqlite');
+  const skipped = await parse({
+    env: { XDG_DATA_HOME: emptyData, APPDATA: emptyData, ORCA_CONFIG_DIR: brokenRoot },
+    home: tmpdir(),
+  });
+  assert.equal(skipped.skipped, true);
+  assert.deepEqual(skipped.buckets, []);
+  assert.ok(skipped.warnings?.length >= 1);
+});
+
+test('devin reads a large database without spreading its rows into call arguments', async () => {
+  // Past ~110k rows rows.push(...rows) throws RangeError; generate 200k
+  // assistant rows inside sqlite so the fixture itself stays a single statement.
+  const db = await fixtureDb(schema, `
+    ${insertSession('s1', '/p/large')}
+    ${msg('s1', 1, 'user', 1789525600, { isUserInput: 1, iso: '2026-09-16T02:26:00.000Z' })}
+    INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at)
+    WITH RECURSIVE seq(n) AS (
+      SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 200001
+    )
+    SELECT 's1', n, NULL,
+      json_object(
+        'message_id', 'm-' || n,
+        'role', 'assistant',
+        'metadata', json_object(
+          'created_at', '2026-09-16T02:27:00.000Z',
+          'generation_model', 'large-model',
+          'metrics', json_object(
+            'input_tokens', 1, 'output_tokens', 1,
+            'cache_read_tokens', 0, 'cache_creation_tokens', 0
+          )
+        )
+      ),
+      1789525640
+    FROM seq;
+  `);
+  try {
+    const result = await withDb(db.path, parse);
+    assert.equal(result.skipped, undefined);
+    assert.equal(result.buckets.length, 1);
+    assert.equal(result.buckets[0].inputTokens, 200000);
+    assert.equal(result.buckets[0].outputTokens, 200000);
+  } finally { rmSync(db.root, { recursive: true, force: true }); }
 });
 
 test('devin accepts path-delimited overrides and configured roots', async () => {
@@ -395,6 +472,17 @@ test('devin accepts path-delimited overrides and configured roots', async () => 
       extraRoots: [second.root],
     });
     assert.equal(withRoot.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 4);
+
+    // A configured root that resolves to no database skips the source instead
+    // of an empty success that would prune prior upload state.
+    const missingRoot = await parse({
+      env: { ORCA_CONFIG_DIR: env.ORCA_CONFIG_DIR },
+      home: tmpdir(),
+      extraRoots: [join(tmpdir(), 'vibe-devin-missing-root')],
+    });
+    assert.equal(missingRoot.skipped, true);
+    assert.deepEqual(missingRoot.buckets, []);
+    assert.match(missingRoot.warnings[0], /额外根目录不可用/);
   } finally {
     rmSync(first.root, { recursive: true, force: true });
     rmSync(second.root, { recursive: true, force: true });

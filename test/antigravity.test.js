@@ -916,7 +916,7 @@ test('database failure inside a configured Antigravity home skips the source', a
   }
 });
 
-test('Orca isolated agy sessions are discovered for usage, detection and quota activity', async t => {
+test('Orca isolated agy sessions are discovered for usage and detection', async t => {
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); }
   catch { return t.skip('node:sqlite unavailable'); }
@@ -952,9 +952,10 @@ test('Orca isolated agy sessions are discovered for usage, detection and quota a
     'Orca (Neon)': 777,
   });
   assert.ok(findAntigravityDataDirs([], home).includes(dirname(conversations)));
-  // The quota gate must see a new Orca cascade as activity too (issue #252).
-  const withOrca = antigravityActivity(home);
-  assert.equal(withOrca.files, 1);
+  // Quota activity deliberately does not include Orca stores yet: that changes
+  // when account-bearing requests are sent to Google, so it is reviewed
+  // separately from usage discovery (issue #252, PR #255 review).
+  assert.equal(antigravityActivity(home).files, 0);
 
   // A half-written Orca store is warning-only: it cannot blank the good one.
   mkdirSync(join(sessions, 'broken-hash', 'conversations'), { recursive: true });

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { devinDbPaths } from '../extra-roots.js';
+import { devinDbPaths, normalizeExtraRoot } from '../extra-roots.js';
 import { orcaDevinDbPaths } from '../orca-roots.js';
 import { projectFromPath, toCount } from './fs-utils.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
@@ -110,17 +110,30 @@ function dbHasColumns(dbPath, table, columns) {
 }
 
 export async function parse(options = {}) {
+  // A configured root that resolves to no database must skip the source, not
+  // look like an empty success: an empty success would prune this source's
+  // prior upload state (see "Additional Runtime Roots" in AGENTS.md).
+  for (const root of options.extraRoots || []) {
+    if (devinDbPaths(root).length === 0) {
+      return {
+        buckets: [], sessions: [], skipped: true,
+        warnings: [`devin: 额外根目录不可用，已跳过本次 Devin 同步: ${normalizeExtraRoot(root)}`],
+      };
+    }
+  }
+
   const dbPaths = resolveDevinDbPaths(options);
   if (dbPaths.length === 0) return { buckets: [], sessions: [] };
 
+  // Errors are isolated per database. Orca keeps one store per managed
+  // account, so for an Orca-only user the first database on disk is arbitrary:
+  // a half-written one must not discard healthy account stores. Only when no
+  // store could be read at all does the source skip, protecting upload state
+  // from a falsely empty result.
   const warnings = [];
   const rows = [];
-  for (const [index, dbPath] of dbPaths.entries()) {
-    // The first store is the machine's own (default or fixture override): a
-    // broken one must still fail soft as a whole. Extra stores — Orca's
-    // managed accounts and configured roots — only warn and are skipped so a
-    // half-written Orca database cannot erase the primary store's usage.
-    const primary = index === 0;
+  let readOk = 0;
+  for (const dbPath of dbPaths) {
     let schemaOk;
     try {
       schemaOk =
@@ -128,24 +141,28 @@ export async function parse(options = {}) {
         dbHasColumns(dbPath, 'sessions', SESSION_COLUMNS);
     } catch (err) {
       if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-      if (primary) return { buckets: [], sessions: [], skipped: true };
       warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
       continue;
     }
     if (!schemaOk) {
-      if (primary) return { buckets: [], sessions: [], skipped: true };
       warnings.push(`devin: 不认识的表结构 ${dbPath}`);
       continue;
     }
     try {
-      rows.push(...queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
+      // Push row by row, never spread: a managed store can hold far more rows
+      // than the engine accepts as function arguments (issue #254's reporter
+      // already has ~80k, past which the spread throws RangeError).
+      for (const row of queryDbJsonSnapshotOnLock(dbPath, USAGE_SQL, {
         tempPrefix: 'vibe-usage-devin',
-      }));
+      })) rows.push(row);
+      readOk += 1;
     } catch (err) {
       if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Devin');
-      if (primary) return { buckets: [], sessions: [], skipped: true };
       warnings.push(`devin: 无法读取 ${dbPath}: ${err.message}`);
     }
+  }
+  if (readOk === 0) {
+    return { buckets: [], sessions: [], skipped: true, warnings };
   }
 
   const entries = [];
