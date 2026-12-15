@@ -217,9 +217,8 @@ test('VIBE_USAGE_PARSER_CACHE=0 disables reads and writes cleanly', (t) => {
 const underRootBefore = roots => key =>
   roots.some(root => key === root || key.startsWith(`${root}/`) || key.startsWith(`${root}\\`));
 
-// Hand-picked boundaries: both separators, a root ending in a separator, the
-// empty root, a name that only shares a prefix with a root, nested roots,
-// Windows drive paths, and keys equal to a root.
+// Hand-picked boundaries. No empty root here: '' covers every key that starts
+// with a separator and would hide the boundaries below, so it has its own case.
 const PRUNE_ROOTS = [
   '/u/orca/agy-sessions/s1/conversations',
   '/u/orca/agy-sessions/s2/conversations',
@@ -227,38 +226,62 @@ const PRUNE_ROOTS = [
   '/u/dsh/sessions/',
   'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations',
   'C:\\Users\\u\\.qoder\\projects',
+  '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations',
   '/mixed\\root',
-  '',
   'rel/dir',
+  '/u/caf\u00e9/sessions', // NFC
+  '/u/re\u0301sume\u0301/sessions', // NFD
 ];
-const PRUNE_KEYS = [
-  '/u/orca/agy-sessions/s1/conversations/a.db',
-  '/u/orca/agy-sessions/s1/conversations',
-  '/u/orca/agy-sessions/s1/conversations-old/a.db',
-  '/u/orca/agy-sessions/s1/conversationsX',
-  '/u/orca/agy-sessions/s1/conversations\\b.db',
-  '/u/orca/agy-sessions/s2/conversations/deep/c.db',
-  '/u/orca/agy-sessions/s2/other/d.db',
-  '/u/orca/agy-sessions/s2',
-  '/u/orca/agy-sessions/s20/conversations/e.db',
-  '/u/dsh/sessions/p/1/session.jsonl',
-  '/u/dsh/sessions//p/1/session.jsonl',
-  '/u/dsh/sessions/\\x',
-  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\f.db',
-  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations/g.db',
-  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversationsZ\\h.db',
-  'C:\\Users\\u\\.qoder\\projects\\p\\t.jsonl',
-  'c:\\users\\u\\.qoder\\projects\\p\\t.jsonl',
-  '/mixed\\root/i.db',
-  '/mixed\\root\\j.db',
-  '/mixed/root/k.db',
-  '/top-level.db',
-  '\\top-level.db',
-  'rel/dir/l.db',
-  'rel/dirt/l.db',
-  '/elsewhere/m.db',
-  'plain-name',
+
+// [key, under one of PRUNE_ROOTS], each answer the former rule's.
+const PRUNE_CASES = [
+  ['/u/orca/agy-sessions/s1/conversations/a.db', true],
+  ['/u/orca/agy-sessions/s1/conversations', true], // the root itself
+  ['/u/orca/agy-sessions/s1/conversations-old/a.db', false], // shares a prefix only
+  ['/u/orca/agy-sessions/s1/conversationsX', false],
+  ['/u/orca/agy-sessions/s1/conversations\\b.db', true], // `\` after a `/` root
+  ['/u/orca/agy-sessions/s2/conversations/deep/c.db', true],
+  ['/u/orca/agy-sessions/s2/other/d.db', true], // under the outer of two nested roots
+  ['/u/orca/agy-sessions/s2', true],
+  ['/u/orca/agy-sessions/s20/conversations/e.db', false],
+  ['/u/orca/agy-sessions', false], // a root's parent
+  // A root ending in a separator covers only keys with a second one after it.
+  ['/u/dsh/sessions/p/1/session.jsonl', false],
+  ['/u/dsh/sessions//p/1/session.jsonl', true],
+  ['/u/dsh/sessions/\\x', true],
+  ['/u/dsh/sessions', false],
+  ['C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\f.db', true],
+  ['C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\live.db', true],
+  ['C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations/g.db', true],
+  ['C:\\Users\\u\\orca\\agy-sessions\\s3\\conversationsZ\\h.db', false],
+  ['C:\\Users\\u\\.qoder\\projects\\p\\t.jsonl', true],
+  ['c:\\users\\u\\.qoder\\projects\\p\\t.jsonl', false], // case is not folded
+  // UNC paths: compared as written, separators not translated or collapsed.
+  ['\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations\\i.db', true],
+  ['\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations', true],
+  ['\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations/j.db', true],
+  ['\\\\fileserver\\share\\orca\\agy-sessions\\s40\\conversations\\j.db', false],
+  ['\\\\otherserver\\share\\orca\\agy-sessions\\s4\\conversations\\k.db', false],
+  ['//fileserver/share/orca/agy-sessions/s4/conversations/l.db', false],
+  ['\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations\\m.db', false],
+  ['\\\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations\\m.db', false],
+  ['/mixed\\root/n.db', true],
+  ['/mixed\\root\\o.db', true],
+  ['/mixed/root/p.db', false],
+  ['rel/dir/q.db', true],
+  ['rel/dirt/q.db', false],
+  // Unicode: compared as written, never normalized (NFC vs NFD).
+  ['/u/caf\u00e9/sessions/r.jsonl', true],
+  ['/u/cafe\u0301/sessions/r.jsonl', false],
+  ['/u/re\u0301sume\u0301/sessions/s.jsonl', true],
+  ['/u/r\u00e9sum\u00e9/sessions/s.jsonl', false],
+  ['/top-level.db', false],
+  ['\\top-level.db', false],
+  ['/elsewhere/t.db', false],
+  ['plain-name', false],
+  ['', false],
 ];
+const PRUNE_KEYS = PRUNE_CASES.map(([key]) => key);
 
 // Deterministic pseudo-random paths over a small alphabet, so separators,
 // repeated separators and shared prefixes all occur often.
@@ -271,7 +294,7 @@ function randomPaths(seed, count) {
     x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   };
-  const alphabet = ['a', 'b', 'ab', '/', '\\', '.', 'C:', ' '];
+  const alphabet = ['a', 'b', 'ab', '/', '\\', '.', 'C:', ' ', '\u00e9', 'e\u0301'];
   return Array.from({ length: count }, () => {
     const length = Math.floor(next() * 8);
     let path = '';
@@ -280,16 +303,39 @@ function randomPaths(seed, count) {
   });
 }
 
-test('rootMatcher selects exactly the keys the former roots.some() rule did', () => {
+test('rootMatcher gives the hand-picked boundaries the former rule\'s answers', () => {
+  const before = underRootBefore(PRUNE_ROOTS);
+  const after = rootMatcher(PRUNE_ROOTS);
+  for (const [key, expected] of PRUNE_CASES) {
+    assert.equal(before(key), expected, `the table is the former rule: ${JSON.stringify(key)}`);
+    assert.equal(after(key), expected, JSON.stringify(key));
+  }
+  for (const root of PRUNE_ROOTS) assert.equal(after(root), true, JSON.stringify(root));
+
+  // The empty root: every key that starts with a separator, and '' itself.
+  const empty = rootMatcher(['']);
+  for (const [key, expected] of [
+    ['/top-level.db', true], ['\\top-level.db', true],
+    ['\\\\fileserver\\share\\x.db', true], ['', true],
+    ['rel/dir/q.db', false], ['C:\\Users\\u\\x.db', false], ['plain-name', false],
+  ]) {
+    assert.equal(underRootBefore([''])(key), expected, `the former rule: ${JSON.stringify(key)}`);
+    assert.equal(empty(key), expected, JSON.stringify(key));
+  }
+  assert.equal(rootMatcher([])('/a'), false);
+});
+
+test('rootMatcher selects exactly the keys the former rule did, over generated paths', () => {
   const cases = [
-    [PRUNE_ROOTS, PRUNE_KEYS],
     [PRUNE_ROOTS, [...PRUNE_ROOTS, ...PRUNE_KEYS]],
+    [[''], [...PRUNE_ROOTS, ...PRUNE_KEYS]],
+    [['', 'rel/dir'], [...PRUNE_ROOTS, ...PRUNE_KEYS]],
   ];
   for (let seed = 1; seed <= 40; seed += 1) {
     const paths = randomPaths(seed, 120);
-    cases.push([paths.slice(0, 20), paths]);
+    cases.push([paths.slice(0, 20).filter(Boolean), paths]);
     // Keys built from roots, so most of them sit on or just past a boundary.
-    const roots = paths.slice(20, 40);
+    const roots = paths.slice(20, 40).filter(Boolean);
     cases.push([roots, roots.flatMap(root => paths.slice(40, 46).map(tail => root + tail))]);
   }
   let matched = 0;
@@ -306,20 +352,52 @@ test('rootMatcher selects exactly the keys the former roots.some() rule did', ()
   }
   // The cases must exercise both outcomes, not only one.
   assert.ok(matched > 1000 && compared - matched > 1000, `${matched} of ${compared} matched`);
-  assert.equal(rootMatcher([])('/a'), false);
 });
 
 test('pruneFileEntries removes the same entries as the former rule', { skip: !hasNodeSqlite }, (t) => {
   withTempCache(t);
-  const keys = [...new Set([...PRUNE_ROOTS.filter(Boolean), ...PRUNE_KEYS])];
-  const live = new Set(keys.filter((_, index) => index % 3 === 0));
+  const keys = [...new Set([...PRUNE_ROOTS, ...PRUNE_KEYS])];
+  const live = new Set([
+    '/u/orca/agy-sessions/s1/conversations/a.db',
+    '/u/orca/agy-sessions/s2/other/d.db',
+    'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\live.db',
+    '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations',
+    '/u/caf\u00e9/sessions/r.jsonl',
+  ]);
+  // Every entry under a root that is not live goes; written out, so the ones
+  // that only a `\` after the root covers are named, not left to chance.
+  const gone = [
+    '/u/orca/agy-sessions/s1/conversations',
+    '/u/orca/agy-sessions/s1/conversations\\b.db', // `\`
+    '/u/orca/agy-sessions/s2/conversations',
+    '/u/orca/agy-sessions/s2/conversations/deep/c.db',
+    '/u/orca/agy-sessions/s2',
+    '/u/dsh/sessions/',
+    '/u/dsh/sessions//p/1/session.jsonl',
+    '/u/dsh/sessions/\\x', // `\`
+    'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations',
+    'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\f.db', // `\`
+    'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations/g.db',
+    'C:\\Users\\u\\.qoder\\projects',
+    'C:\\Users\\u\\.qoder\\projects\\p\\t.jsonl', // `\`
+    '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations\\i.db', // `\`, UNC
+    '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations/j.db',
+    '/mixed\\root',
+    '/mixed\\root/n.db',
+    '/mixed\\root\\o.db', // `\`
+    'rel/dir',
+    'rel/dir/q.db',
+    '/u/caf\u00e9/sessions',
+    '/u/re\u0301sume\u0301/sessions',
+    '/u/re\u0301sume\u0301/sessions/s.jsonl',
+  ];
   const before = underRootBefore(PRUNE_ROOTS);
-  const expected = keys.filter(key => !(before(key) && !live.has(key))).sort();
-  // A sanity check on the fixture: some entries go, some stay under a root
-  // because they are live, and some stay because no root covers them.
-  assert.ok(expected.length < keys.length);
-  assert.ok(keys.some(key => before(key) && live.has(key)));
-  assert.ok(keys.some(key => !before(key)));
+  assert.deepStrictEqual(keys.filter(key => before(key) && !live.has(key)).sort(), [...gone].sort(),
+    'the list above is what the former rule removes');
+  const kept = keys.filter(key => !gone.includes(key)).sort();
+  // Kept under a root because live, and kept because no root covers them.
+  assert.ok([...live].every(key => before(key)));
+  assert.ok(kept.some(key => !before(key)));
 
   assert.equal(commitFileEntries('antigravity', 1, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
   // Entries of another source or algorithm version are never touched.
@@ -327,9 +405,24 @@ test('pruneFileEntries removes the same entries as the former rule', { skip: !ha
   assert.equal(commitFileEntries('antigravity', 2, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
 
   assert.equal(pruneFileEntries('antigravity', 1, PRUNE_ROOTS, [...live]), true);
-  assert.deepStrictEqual([...loadFileEntries('antigravity', 1).keys()].sort(), expected);
+  assert.deepStrictEqual([...loadFileEntries('antigravity', 1).keys()].sort(), kept);
   assert.equal(loadFileEntries('dsh', 1).size, keys.length);
   assert.equal(loadFileEntries('antigravity', 2).size, keys.length);
+
+  // The empty root on its own: every entry starting with a separator goes
+  // unless it is live; relative and drive-letter keys stay.
+  assert.equal(commitFileEntries('qoder', 1, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
+  assert.equal(pruneFileEntries('qoder', 1, [''], [...live]), true);
+  const keptEmpty = [...loadFileEntries('qoder', 1).keys()].sort();
+  assert.deepStrictEqual(keptEmpty, keys.filter(key => !(underRootBefore([''])(key) && !live.has(key))).sort());
+  for (const key of ['/top-level.db', '\\top-level.db', '/u/dsh/sessions/\\x',
+    '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations\\i.db']) {
+    assert.ok(!keptEmpty.includes(key), `${JSON.stringify(key)} goes under the empty root`);
+  }
+  for (const key of ['rel/dir/q.db', 'C:\\Users\\u\\.qoder\\projects\\p\\t.jsonl', 'plain-name',
+    '\\\\fileserver\\share\\orca\\agy-sessions\\s4\\conversations']) {
+    assert.ok(keptEmpty.includes(key), `${JSON.stringify(key)} stays under the empty root`);
+  }
 });
 
 test('pruneFileEntries stays fast with thousands of enumerated directories', { skip: !hasNodeSqlite }, (t) => {
