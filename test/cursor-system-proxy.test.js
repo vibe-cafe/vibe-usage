@@ -114,6 +114,10 @@ const answer = (host, ...dicts) => `server = ${host}\n${dicts.map((dict, i) => `
 // `scutil --proxy cursor.com` as recorded on macOS 27.0.1 without a proxy.
 const RECORDED_NONE = 'server = cursor.com\n\nproxy #1\n<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n'
   + '  ProxyAutoConfigEnable : 0\n  SOCKSEnable : 0\n}\n';
+// `scutil --proxy cursor.com` and `scutil --proxy` as recorded on macOS 27.0.1
+// where the system cannot read its proxy settings (#265).
+const RECORDED_SANDBOXED = 'server = cursor.com\n\nproxy #1\n<dictionary> {\n}\n';
+const RECORDED_SANDBOXED_TOP = '<dictionary> {\n}\n';
 
 /** macOS settings with `answers` (host → text, or a function of the host) as the system's; every call recorded. */
 function macSystem(answers) {
@@ -160,7 +164,9 @@ test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read'
   assert.equal(mac(answer('cursor.com', dictionary({ https: '127.0.0.1:7890', pac: true }))).kind, 'pac');
   assert.equal(mac(answer('cursor.com', dictionary({ discovery: true }))).kind, 'autoDiscovery');
   assert.deepEqual(mac(RECORDED_NONE), { kind: 'none' });
-  assert.deepEqual(mac(answer('cursor.com', '<dictionary> {\n}\n')), { kind: 'none' });
+  // Only some of the switches: the missing ones are off.
+  assert.deepEqual(mac(answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 0\n}\n')), { kind: 'none' });
+  assert.equal(mac(answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}\n')).kind, 'fixed');
   // On, but without a usable address: unreadable, never "none".
   for (const text of [
     answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n}\n'),
@@ -178,6 +184,31 @@ test('macOS: PAC, automatic discovery, nothing, and answers that cannot be read'
   assert.equal(mac(answer('cursor.com', '<dictionary> {\n  HTTPSEnable : 1 \n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}\n')).kind, 'fixed');
   assert.equal(systemProxyConfigFor('https://cursor.com/', macSystem({}).settings).kind, 'unreadable', 'scutil failed');
   assert.deepEqual(systemProxySettings({ platform: 'linux', env: {}, run: () => assert.fail('not asked') }), { kind: 'none' });
+});
+
+test('macOS: an answer without a single proxy switch cannot be read (#265)', () => {
+  // Recorded on macOS 27.0.1 in a sandbox denied the network configuration
+  // service (com.apple.SystemConfiguration.configd), exit code 0, nothing on
+  // stderr -- as `scutil` answers inside Codex's default sandboxes.
+  for (const text of [RECORDED_SANDBOXED, RECORDED_SANDBOXED_TOP,
+    // Each matching dictionary counts: one empty among several is enough.
+    answer('cursor.com', dictionary({}), '<dictionary> {\n}\n'),
+    answer('cursor.com', '<dictionary> {\n}\n', dictionary({ https: '127.0.0.1:7890' })),
+    // Keys, but none of the switches.
+    answer('cursor.com', '<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  FTPPassive : 1\n}\n'),
+    // Top level: only per-interface settings, no switch of its own.
+    '<dictionary> {\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 0\n    }\n  }\n}\n',
+  ]) assert.deepEqual(mac(text), { kind: 'unreadable' }, text);
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', macSystem(() => RECORDED_SANDBOXED).settings),
+    { route: 'stop', reason: 'unreadable' });
+  assert.equal(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => macSystem(() => RECORDED_SANDBOXED).settings }).block.reason,
+    'systemProxyUnreadable');
+  // The apps' check (`scutil --proxy` alone): no switch at all counts as a proxy, so a stored sign-in is not sent.
+  const configured = text => systemProxyConfigured({ platform: 'darwin', env: {}, run: () => text });
+  assert.equal(configured(RECORDED_SANDBOXED_TOP), true);
+  assert.equal(configured('<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 0\n  SOCKSEnable : 0\n}\n'), false);
+  assert.equal(configured('<dictionary> {\n  HTTPSEnable : 0\n}\n'), false, 'some of the switches');
+  assert.equal(configured(scutil({ https: '127.0.0.1:7890' })), true);
 });
 
 test('macOS: per-domain settings come with the system\'s own answer for the host', () => {
@@ -681,6 +712,9 @@ test('sync: PAC, automatic discovery, unreadable settings or an unsure bypass se
     [macAnswer(`<dictionary> {\n  HTTPEnable : 2\n  HTTPPort : ${h.httpProxyPort}\n  HTTPProxy : 127.0.0.1\n}\n`), /读不懂系统代理设置/],
     [h.system('reg', reg({ server: 'https=https://127.0.0.1:1' })), /读不懂系统代理设置/],
     ['1', /读不懂系统代理设置/],
+    // The system could not read its own settings: an empty answer (#265).
+    [macAnswer('<dictionary> {\n}\n'), /读不懂系统代理设置/],
+    [h.system('scutil', RECORDED_SANDBOXED_TOP), /读不懂系统代理设置/],
     // `host:port` may or may not mean this host.
     [macAnswer(dictionary({ http: proxy, https: proxy, exceptions: [`127.0.0.1:${h.plainPort}`] })), /例外列表/],
     // Plain `scutil --proxy` (no host line) with PAC.

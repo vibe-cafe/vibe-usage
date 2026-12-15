@@ -135,15 +135,19 @@ export function systemProxySettings({ platform = process.platform, env = process
 /**
  * Whether the operating system has a proxy or PAC configured at all
  * (2026-11-25). The desktop apps' paths still use it; terminal and background
- * runs use `systemProxySettings()`.
+ * runs use `systemProxySettings()`. When unsure it answers yes: a failed query,
+ * and on macOS an answer without a single proxy switch (#265, see
+ * `hasMacSwitch()`).
  */
 export function systemProxyConfigured({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
   if (forced) return systemProxyConfigFor('https://cursor.com/', forced.settings).kind !== 'none';
   try {
     if (platform === 'darwin') {
-      return /\b(?:HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)\s*:\s*1\b/
-        .test(scutilProxy(run));
+      const text = scutilProxy(run);
+      const switches = MAC_SWITCHES.join('|');
+      if (!new RegExp(`\\b(?:${switches})Enable\\s*:`).test(text)) return true;
+      return new RegExp(`\\b(?:${switches})Enable\\s*:\\s*1\\b`).test(text);
     }
     if (platform === 'win32') {
       const out = windowsInternetSettings(run);
@@ -205,6 +209,20 @@ function stringList(value) {
   return Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
 }
 
+// The switches read from a macOS proxy dictionary (`<name>Enable`).
+const MAC_SWITCHES = ['ProxyAutoConfig', 'ProxyAutoDiscovery', 'HTTP', 'HTTPS', 'SOCKS'];
+
+/**
+ * Whether a dictionary has any of those switches. Where the system cannot
+ * read its own proxy settings -- a sandbox that may not reach the network
+ * configuration service (configd), as Codex's default sandboxes run commands
+ * -- `scutil --proxy` prints an empty dictionary and exits 0; an ordinary
+ * answer always carries the switches, `0` when off (#265, approved by the
+ * maintainer 2026-12-16). So a dictionary with none of them cannot be read,
+ * never "no proxy". One with only some of them reads the missing ones as off.
+ */
+const hasMacSwitch = dict => MAC_SWITCHES.some(name => dict[`${name}Enable`] !== undefined);
+
 /**
  * One macOS proxy dictionary. For an https URL macOS uses the secure web
  * proxy (HTTPS), else SOCKS, else none -- a web proxy (HTTP) alone leaves
@@ -212,7 +230,7 @@ function stringList(value) {
  * else SOCKS. PAC wins over a fixed proxy.
  */
 function macConfig(dict, bypass) {
-  const flags = ['ProxyAutoConfig', 'ProxyAutoDiscovery', 'HTTP', 'HTTPS', 'SOCKS'].map(name => switchValue(dict[`${name}Enable`]));
+  const flags = MAC_SWITCHES.map(name => switchValue(dict[`${name}Enable`]));
   if (flags.includes(null)) return UNREADABLE;
   const [pac, discovery, ...fixedOn] = flags;
   if (pac) return PAC;
@@ -255,8 +273,9 @@ const anyEnabled = node => isDictionary(node)
  * host in its domain, else the primary network service's settings) and
  * prints `server = <host>`, then each matching dictionary as `proxy #n`.
  * Several that differ cannot be told apart; none at all ("No matching proxy
- * configurations") is unreadable. An answer without the `server` line is read
- * as `scutil --proxy` alone (`fromScutilTop()`).
+ * configurations"), or one without a single switch (`hasMacSwitch()`), is
+ * unreadable. An answer without the `server` line is read as `scutil --proxy`
+ * alone (`fromScutilTop()`).
  */
 function fromScutilHost(text, host) {
   const answer = String(text);
@@ -268,7 +287,7 @@ function fromScutilHost(text, host) {
   const configs = [];
   for (const block of blocks) {
     const dict = parseScutil(block);
-    if (!dict) return UNREADABLE;
+    if (!dict || !hasMacSwitch(dict)) return UNREADABLE;
     configs.push(macConfig(dict, ownBypass(dict)));
   }
   return configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))
@@ -279,11 +298,12 @@ function fromScutilHost(text, host) {
  * `scutil --proxy` alone: the primary network service's settings. Where it
  * still shows per-domain (`__SUPPLEMENTAL__`) or other per-interface or
  * per-service settings (`__SCOPED__`, `__SERVICES__`) that would proxy,
- * which of them applies to a host cannot be told from here.
+ * which of them applies to a host cannot be told from here. Top-level settings
+ * without a single switch are unreadable (`hasMacSwitch()`).
  */
 function fromScutilTop(text) {
   const root = parseScutil(text);
-  if (!root) return UNREADABLE;
+  if (!root || !hasMacSwitch(root)) return UNREADABLE;
   const top = macConfig(root, ownBypass(root));
   if (anyEnabled(root.__SUPPLEMENTAL__)) return { kind: 'unsure', reason: 'domainUnsure' };
   const others = [...Object.values(isDictionary(root.__SCOPED__) ? root.__SCOPED__ : {}),
