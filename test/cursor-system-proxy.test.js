@@ -216,7 +216,7 @@ test('macOS: an empty answer is unreadable only where the system cannot read its
   const empty = '<dictionary> {\n}\n';
   // A sandbox denied the network configuration service: the store says so (or
   // cannot be asked at all). One empty dictionary among several is enough.
-  for (const store of [STORE_DENIED, undefined, 'something else\n']) {
+  for (const store of [STORE_DENIED, undefined, 'something else\n', '<dictionary> {\n  HTTPEnable : 0\n']) {
     for (const text of [RECORDED_SANDBOXED, RECORDED_SANDBOXED_TOP, answer('cursor.com', dictionary({}), empty),
       answer('cursor.com', empty, dictionary({ https: '127.0.0.1:7890' }))]) {
       assert.deepEqual(macWith(store, text), { kind: 'unreadable' }, `${store} ${text}`);
@@ -236,10 +236,22 @@ test('macOS: an empty answer is unreadable only where the system cannot read its
   // Readable, one empty among dictionaries that differ: which applies cannot be told.
   assert.deepEqual(macWith(STORE_NO_KEY, answer('cursor.com', empty, dictionary({ https: '127.0.0.1:7890' }))),
     { kind: 'unsure', reason: 'domainUnsure' });
-  // The store is asked once per decision, and only after an empty answer.
-  const asked = macSystem(host => answer(host, empty), { store: STORE_NO_KEY });
-  cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => asked.settings });
-  assert.equal(asked.calls.filter(call => call.length === 1).length, 1);
+  // "No proxy" from an empty answer is never kept: the next request asks the
+  // system again (no network yet at the start of a sync, the proxy back a few
+  // seconds later). An answer with keys is kept for the decision.
+  const answers = { 'cursor.com': answer('cursor.com', empty) };
+  const asked = macSystem(answers, { store: STORE_NO_KEY });
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', asked.settings), { route: 'direct' });
+  answers['cursor.com'] = answer('cursor.com', dictionary({ https: '127.0.0.1:7890' }));
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', asked.settings), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  answers['cursor.com'] = answer('cursor.com', empty);
+  assert.deepEqual(systemProxyRoute('https://cursor.com/', asked.settings), { route: 'proxy', proxy: 'http://127.0.0.1:7890' }, 'kept');
+  assert.deepEqual(asked.calls.map(call => call.length), [3, 1, 3], 'scutil per host, the store only after the empty answer');
+  // The same holds where several matching dictionaries agree on "no proxy".
+  const twice = macSystem(() => answer('cursor.com', empty, dictionary({})), { store: STORE_NO_KEY });
+  systemProxyRoute('https://cursor.com/', twice.settings);
+  systemProxyRoute('https://cursor.com/', twice.settings);
+  assert.equal(twice.calls.filter(call => call.length === 3).length, 2);
   const pristine = macSystem(host => RECORDED_PRISTINE.replace('cursor.com', host));
   assert.deepEqual(cursorRoute(CURSOR_URLS, { env: {}, systemProxy: () => pristine.settings }), {});
   assert.equal(pristine.calls.filter(call => call.length === 1).length, 0, 'settings never touched: an answer, the store not asked');
@@ -305,17 +317,14 @@ test('macOS: an answer without the host line is read as the top level, and any s
     .block.reason, 'systemProxyScopedUnsure');
 });
 
-// Strict on GitHub's runners (or with VIBE_USAGE_STRICT_SCUTIL=1): it warns
-// when a macOS release prints answers this reader cannot read in an ordinary
-// session. On a developer's machine inside a sandbox, it is skipped instead.
-test('macOS: this machine\'s own `scutil --proxy cursor.com` reads (read-only)', { skip: process.platform !== 'darwin' }, t => {
+// Runs only on GitHub's macOS runners (or with VIBE_USAGE_STRICT_SCUTIL=1):
+// it warns when a macOS release prints answers this reader cannot read in an
+// ordinary session. A developer's own machine is never read.
+const READS_OWN_SCUTIL = process.platform === 'darwin' && (Boolean(process.env.GITHUB_ACTIONS) || process.env.VIBE_USAGE_STRICT_SCUTIL === '1');
+test('macOS: this machine\'s own `scutil --proxy cursor.com` reads (read-only)', { skip: !READS_OWN_SCUTIL && 'GitHub macOS runners only' }, () => {
   const text = execFileSync('/usr/sbin/scutil', ['--proxy', 'cursor.com'], { encoding: 'utf8', timeout: 5000 });
   assert.equal(text.split('\n')[0], 'server = cursor.com');
   const config = systemProxyConfigFor('https://cursor.com/', systemProxySettings({ platform: 'darwin', env: {} }));
-  if (config.kind === 'unreadable' && !process.env.GITHUB_ACTIONS && process.env.VIBE_USAGE_STRICT_SCUTIL !== '1') {
-    t.skip('this process cannot read the proxy settings (a sandbox?); strict on GitHub CI');
-    return;
-  }
   assert.notEqual(config.kind, 'unreadable', text);
 });
 

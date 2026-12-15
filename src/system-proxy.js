@@ -61,12 +61,13 @@ function scutilProxy(run, host) {
  * primary service; probably no network yet), where the system sends direct.
  * Reading the global proxy key from the dynamic store tells them apart: the
  * sandbox answers `Permission denied` (exit code 0), any other process a
- * dictionary or `No such key`. Only read.
+ * dictionary (read in full, `parseScutil()`) or `No such key`. Asked again
+ * after every empty answer, never kept. Only read.
  */
 function storeAnswerReadable(text) {
   const answer = String(text).trim();
   if (/Permission denied/i.test(answer)) return false;
-  return answer === 'No such key' || answer.startsWith('<dictionary> {');
+  return answer === 'No such key' || parseScutil(answer) !== null;
 }
 
 function configStoreReadable(run) {
@@ -78,11 +79,6 @@ function configStoreReadable(run) {
   }
 }
 
-/** Asked at most once per set of settings. */
-function once(ask) {
-  let answer;
-  return () => (answer === undefined ? (answer = ask()) : answer);
-}
 
 /**
  * macOS: the settings for each host, asked of the system when first needed
@@ -93,16 +89,18 @@ function byHost(answer, readable) {
   return {
     kind: 'byHost',
     lookup(host) {
-      if (!answers.has(host)) {
-        let config;
-        try {
-          config = fromScutilHost(answer(host), host, readable);
-        } catch {
-          config = UNREADABLE;
-        }
-        answers.set(host, config);
+      if (answers.has(host)) return answers.get(host);
+      let config;
+      try {
+        config = fromScutilHost(answer(host), host, readable);
+      } catch {
+        config = UNREADABLE;
       }
-      return answers.get(host);
+      // "No proxy" read from an empty answer is asked again every time: at
+      // the start of a sync without network (a lid just opened, Wi-Fi not
+      // joined yet) it would otherwise outlive the proxy coming back.
+      if (config !== EMPTY_NONE) answers.set(host, config);
+      return config;
     },
   };
 }
@@ -148,7 +146,7 @@ function testHook(env) {
     return { settings: byHost(host => {
       if (!statSync(path).isDirectory()) return readFileSync(path, 'utf8');
       return readFileSync(existsSync(join(path, host)) ? join(path, host) : join(path, 'default'), 'utf8');
-    }, once(() => hookedStoreReadable(env))) };
+    }, () => hookedStoreReadable(env)) };
   }
   try {
     return { settings: fromRegistry(readFileSync(file[2], 'utf8')) };
@@ -172,7 +170,7 @@ function testHook(env) {
 export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
   if (forced) return forced.settings;
-  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), once(() => configStoreReadable(run)));
+  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), () => configStoreReadable(run));
   try {
     if (platform === 'win32') return fromRegistry(windowsInternetSettings(run, { strict: true }));
   } catch {
@@ -268,7 +266,9 @@ function stringList(value) {
  * switches read as off.
  */
 const isEmptyDictionary = dict => Object.keys(dict).length === 0;
-const emptyAnswer = readable => (readable?.() ? NONE : UNREADABLE);
+// No proxy, read from an empty answer: never kept (`byHost()`).
+const EMPTY_NONE = Object.freeze({ kind: 'none' });
+const emptyAnswer = readable => (readable?.() ? EMPTY_NONE : UNREADABLE);
 
 /**
  * One macOS proxy dictionary. For an https URL macOS uses the secure web
@@ -336,11 +336,16 @@ function fromScutilHost(text, host, readable) {
   for (const block of blocks) {
     const dict = parseScutil(block);
     if (!dict) return UNREADABLE;
-    if (isEmptyDictionary(dict) && emptyAnswer(readable) === UNREADABLE) return UNREADABLE;
-    configs.push(isEmptyDictionary(dict) ? NONE : macConfig(dict, ownBypass(dict)));
+    if (isEmptyDictionary(dict)) {
+      const empty = emptyAnswer(readable);
+      if (empty === UNREADABLE) return UNREADABLE;
+      configs.push(empty);
+    } else {
+      configs.push(macConfig(dict, ownBypass(dict)));
+    }
   }
-  return configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))
-    ? configs[0] : { kind: 'unsure', reason: 'domainUnsure' };
+  if (!configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))) return { kind: 'unsure', reason: 'domainUnsure' };
+  return configs.includes(EMPTY_NONE) ? EMPTY_NONE : configs[0];
 }
 
 /**
