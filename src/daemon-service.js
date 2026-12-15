@@ -189,6 +189,7 @@ function escapeXml(value) {
 // accounting knobs are deliberately absent -- they do not relocate a store.
 const PRESERVED_SERVICE_ENV = [
   'AMP_DATA_DIR',
+  'CHISEL_SESSION_DB',
   'CLINE_DIR',
   'CLINE_DATA_DIR',
   'CLINE_SESSION_DATA_DIR',
@@ -215,11 +216,20 @@ const PRESERVED_SERVICE_ENV = [
   'MIMOCODE_HOME',
   'MIMOCODE_DB',
   'MINIMAX_DATA_DIR',
+  'ORCA_CONFIG_DIR',
   'PI_CONFIG_DIR',
   'PI_CODING_AGENT_DIR',
   'PI_CODING_AGENT_SESSION_DIR',
+  'TRAE_HOME',
+  'TRAECLI_HOME',
   'XDG_DATA_HOME',
 ];
+
+// XDG_CONFIG_HOME is deliberately not preserved: it relocates config for many
+// unrelated tools (e.g. Cursor), so inheriting it would change which stores the
+// background service sees and could start new network requests. Orca's own
+// config root is carried by ORCA_CONFIG_DIR; a custom XDG_CONFIG_HOME without
+// ORCA_CONFIG_DIR is a documented limitation for background sync.
 
 function serviceEnvironment(claudeConfigDir, env) {
   const values = {

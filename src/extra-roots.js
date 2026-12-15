@@ -5,8 +5,9 @@ import { openCodeStore } from './opencode-roots.js';
 import { codexSessionDirs } from './codex-roots.js';
 import { inspectHermesHome } from './hermes-roots.js';
 import { inspectKikiHome } from './kiki-roots.js';
+import { orcaAntigravityConversationDirs } from './orca-roots.js';
 
-export const EXTRA_ROOT_SOURCES = ['antigravity', 'claude-code', 'codex', 'grok', 'opencode', 'pi-coding-agent', 'hermes', 'kiki'];
+export const EXTRA_ROOT_SOURCES = ['antigravity', 'claude-code', 'codex', 'devin', 'grok', 'opencode', 'pi-coding-agent', 'hermes', 'kiki'];
 
 // Probing a candidate Pi store has three outcomes, never two: a confirmed
 // session, a directory proven to hold none, and one that could not be read.
@@ -155,6 +156,15 @@ export function t3AntigravityDbDirs(home, warnings = []) {
   return (antigravityEntries(provider, warnings) || [])
     .filter(profile => profile.isDirectory())
     .flatMap(profile => acpConversationDirs(join(provider, profile.name), warnings));
+}
+
+/**
+ * Orca isolates every agy session below <orca>/agy-sessions/<id>/conversations
+ * (issue #252). Same non-strict, warning-only treatment as the T3 stores: a
+ * damaged or partially written session must never blank the official stores.
+ */
+export function orcaAntigravityDbDirs(home = homedir()) {
+  return orcaAntigravityConversationDirs(home, process.env, process.platform);
 }
 
 // Pi's own discoverable settings (PI_CODING_AGENT_SESSION_DIR, `sessionDir` in
@@ -350,6 +360,51 @@ export function claudeProjectsDir(value) {
   return [join(root, 'projects'), join(root, 'transcripts')].filter(isReadableDirectory);
 }
 
+function isReadableFile(path) {
+  try {
+    accessSync(path, constants.R_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a Devin root to one or more sessions.db files. Accepts the file
+ * itself, a Devin data dir, or an Orca managed-data-accounts container. Bounded
+ * to one child level so a large container is never walked recursively.
+ */
+export function devinDbPaths(value) {
+  const root = normalizeExtraRoot(value);
+  if (isReadableFile(root) && root.endsWith('.db')) return [root];
+  if (!isReadableDirectory(root)) return [];
+
+  const found = [];
+  const consider = path => { if (isReadableFile(path)) found.push(path); };
+  for (const relative of [
+    'sessions.db',
+    join('cli', 'sessions.db'),
+    join('devin', 'cli', 'sessions.db'),
+    join('data', 'devin', 'cli', 'sessions.db'),
+  ]) consider(join(root, relative));
+
+  let children = [];
+  try {
+    children = readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+      .map(entry => join(root, entry.name));
+  } catch { /* Unreadable children are skipped, not fatal. */ }
+  for (const child of children) {
+    for (const relative of [
+      'sessions.db',
+      join('cli', 'sessions.db'),
+      join('devin', 'cli', 'sessions.db'),
+      join('data', 'devin', 'cli', 'sessions.db'),
+    ]) consider(join(child, relative));
+  }
+  return [...new Set(found)].sort();
+}
+
 export function validateExtraRoot(source, value) {
   if (!EXTRA_ROOT_SOURCES.includes(source)) {
     return { ok: false, path: value, reason: `不支持的工具: ${source}` };
@@ -406,6 +461,13 @@ export function validateExtraRoot(source, value) {
       reason: inspected.error
         ? `无法读取 Kiki 目录: ${inspected.error.message}`
         : '需要包含可读的 sessions/ 目录',
+    };
+  }
+  if (source === 'devin') {
+    const paths = devinDbPaths(path);
+    return {
+      ok: paths.length > 0, path,
+      reason: '需要 sessions.db 文件，或包含 devin/cli/sessions.db 的 Devin 数据目录',
     };
   }
   if (source === 'antigravity') {

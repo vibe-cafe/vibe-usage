@@ -33,7 +33,8 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
         throw err;
       }
       if (attempt < MAX_RETRIES - 1) {
-        await sleep(retryDelayMs(attempt));
+        // `opts.sleep` / `opts.random`: test hooks, like fetchSettings' `retry`.
+        await (opts?.sleep ?? sleep)(retryDelayMs(attempt, opts?.random));
       }
     }
   }
@@ -53,73 +54,126 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
   };
 }
 
-function _send(apiUrl, apiKey, buckets, opts, sessions, activity) {
+/**
+ * Send one request and read its whole response body. Every request in this
+ * file goes through here, on the module's default global agent: that is the
+ * route env-proxy.js / proxy-tunnel.js set up for the user's proxy, so never
+ * pass an `agent`.
+ *
+ * Settles exactly once. Besides the request's own error and idle timeout, a
+ * connection that drops after the response headers and before the body is
+ * complete settles too. Node reports that drop on the response, not on the
+ * request, and emits it as 'error' only when the response has an error
+ * listener; without one every request here stayed pending forever (#243).
+ * What the drop means depends on the status the headers carried:
+ *   - 2xx: the body was the answer, so the request failed; it rejects with
+ *     code ECONNRESET (a network failure for the sync history and the
+ *     retries).
+ *   - anything else: the status was the answer already (a 401 means the key
+ *     was refused, whatever followed), so it resolves with the part of the
+ *     body that arrived and the caller maps the status as usual.
+ * The body is kept as bytes and decoded once by the caller, so a multi-byte
+ * character split across two chunks stays intact.
+ *
+ * @returns {Promise<{statusCode: number, headers: object, body: Buffer}>}
+ */
+function sendRequest(url, options, { timeoutMessage, write }) {
   return new Promise((resolve, reject) => {
-    const url = new URL('/api/usage/ingest', apiUrl);
-    const { body, useGzip } = encodeIngestBody(buckets, opts, sessions, activity);
-    const totalBytes = body.length;
     const mod = url.protocol === 'https:' ? https : http;
-
-    const headers = {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Length': totalBytes,
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
     };
-    if (useGzip) headers['Content-Encoding'] = 'gzip';
 
-    const req = mod.request(url, {
-      method: 'POST',
-      timeout: 60_000,
-      headers,
-    }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => { data += chunk; });
-      res.on('end', () => {
-        if (res.statusCode === 401) {
-          reject(new Error('UNAUTHORIZED'));
-          return;
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err = new Error(`HTTP ${res.statusCode}: ${data}`);
-          err.statusCode = res.statusCode;
-          reject(err);
-          return;
-        }
-        try {
-          resolve(JSON.parse(data));
-        } catch {
-          reject(new Error(`Invalid JSON response: ${data}`));
-        }
-      });
+    const req = mod.request(url, options, (res) => {
+      const chunks = [];
+      const response = () => ({ statusCode: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+      const cut = (cause) => {
+        if (res.statusCode >= 200 && res.statusCode < 300) settle(reject, responseInterrupted(cause));
+        else settle(resolve, response());
+      };
+      res.on('data', (chunk) => { chunks.push(chunk); });
+      res.on('end', () => settle(resolve, response()));
+      res.on('error', cut);
+      // 'close' follows 'end' on a complete body; before it, the body was cut.
+      res.on('close', () => cut());
     });
 
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => settle(reject, err));
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('Request timed out (60s)'));
+      settle(reject, new Error(timeoutMessage));
     });
 
-    // Write body in chunks to report upload progress
-    const CHUNK = 16 * 1024;
-    let sent = 0;
-
-    function writeNext() {
-      let ok = true;
-      while (ok && sent < totalBytes) {
-        const slice = body.subarray(sent, sent + CHUNK);
-        sent += slice.length;
-        if (opts?.onProgress) opts.onProgress(sent, totalBytes);
-        ok = req.write(slice);
-      }
-      if (sent < totalBytes) {
-        req.once('drain', writeNext);
-      } else {
-        req.end();
-      }
-    }
-
-    writeNext();
+    write(req);
   });
+}
+
+function responseInterrupted(cause) {
+  const err = new Error('Connection closed before the response was complete');
+  err.code = typeof cause?.code === 'string' ? cause.code : 'ECONNRESET';
+  return err;
+}
+
+// Status and JSON mapping shared by ingest, delete and the device flow.
+// `unauthorized`: a 401 becomes Error('UNAUTHORIZED'), which callers test for.
+function jsonFromResponse({ statusCode, body }, { unauthorized = false } = {}) {
+  const data = body.toString('utf8');
+  if (unauthorized && statusCode === 401) {
+    throw new Error('UNAUTHORIZED');
+  }
+  if (statusCode < 200 || statusCode >= 300) {
+    const err = new Error(`HTTP ${statusCode}: ${data}`);
+    err.statusCode = statusCode;
+    throw err;
+  }
+  try {
+    return JSON.parse(data);
+  } catch {
+    throw new Error(`Invalid JSON response: ${data}`);
+  }
+}
+
+async function _send(apiUrl, apiKey, buckets, opts, sessions, activity) {
+  const url = new URL('/api/usage/ingest', apiUrl);
+  const { body, useGzip } = encodeIngestBody(buckets, opts, sessions, activity);
+  const totalBytes = body.length;
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${apiKey}`,
+    'Content-Length': totalBytes,
+  };
+  if (useGzip) headers['Content-Encoding'] = 'gzip';
+
+  const res = await sendRequest(url, { method: 'POST', timeout: 60_000, headers }, {
+    timeoutMessage: 'Request timed out (60s)',
+    write: (req) => {
+      // Write body in chunks to report upload progress
+      const CHUNK = 16 * 1024;
+      let sent = 0;
+
+      function writeNext() {
+        let ok = true;
+        while (ok && sent < totalBytes) {
+          const slice = body.subarray(sent, sent + CHUNK);
+          sent += slice.length;
+          if (opts?.onProgress) opts.onProgress(sent, totalBytes);
+          ok = req.write(slice);
+        }
+        if (sent < totalBytes) {
+          req.once('drain', writeNext);
+        } else {
+          req.end();
+        }
+      }
+
+      writeNext();
+    },
+  });
+  return jsonFromResponse(res, { unauthorized: true });
 }
 
 /**
@@ -129,48 +183,21 @@ function _send(apiUrl, apiKey, buckets, opts, sessions, activity) {
  * @param {{hostname?: string}} [opts]
  * @returns {Promise<{deleted: number}>}
  */
-export function deleteAllData(apiUrl, apiKey, opts) {
-  return new Promise((resolve, reject) => {
-    const url = new URL('/api/usage/ingest', apiUrl);
-    if (opts?.hostname) url.searchParams.set('hostname', opts.hostname);
-    const mod = url.protocol === 'https:' ? https : http;
+export async function deleteAllData(apiUrl, apiKey, opts) {
+  const url = new URL('/api/usage/ingest', apiUrl);
+  if (opts?.hostname) url.searchParams.set('hostname', opts.hostname);
 
-    const req = mod.request(url, {
-      method: 'DELETE',
-      timeout: 60_000,
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-      },
-    }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => { data += chunk; });
-      res.on('end', () => {
-        if (res.statusCode === 401) {
-          reject(new Error('UNAUTHORIZED'));
-          return;
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err = new Error(`HTTP ${res.statusCode}: ${data}`);
-          err.statusCode = res.statusCode;
-          reject(err);
-          return;
-        }
-        try {
-          resolve(JSON.parse(data));
-        } catch {
-          reject(new Error(`Invalid JSON response: ${data}`));
-        }
-      });
-    });
-
-    req.on('error', (err) => reject(err));
-    req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Request timed out (60s)'));
-    });
-
-    req.end();
+  const res = await sendRequest(url, {
+    method: 'DELETE',
+    timeout: 60_000,
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+    },
+  }, {
+    timeoutMessage: 'Request timed out (60s)',
+    write: (req) => req.end(),
   });
+  return jsonFromResponse(res, { unauthorized: true });
 }
 
 /**
@@ -208,42 +235,26 @@ export function registerCodexUltrafastStart(apiUrl, apiKey, { hostname, proposed
   );
 }
 
-function _jsonRequest(apiUrl, path, method, body, timeoutMs, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(path, apiUrl);
-    const mod = url.protocol === 'https:' ? https : http;
-    const raw = Buffer.from(JSON.stringify(body));
+async function _jsonRequest(apiUrl, path, method, body, timeoutMs, headers = {}) {
+  const url = new URL(path, apiUrl);
+  const raw = Buffer.from(JSON.stringify(body));
 
-    const req = mod.request(url, {
-      method,
-      timeout: timeoutMs,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': raw.length,
-        ...headers,
-      },
-    }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => { data += chunk; });
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err = new Error(`HTTP ${res.statusCode}: ${data}`);
-          err.statusCode = res.statusCode;
-          reject(err);
-          return;
-        }
-        try {
-          resolve(JSON.parse(data));
-        } catch {
-          reject(new Error(`Invalid JSON response: ${data}`));
-        }
-      });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error(`Request timed out (${timeoutMs}ms)`)); });
-    req.write(raw);
-    req.end();
+  const res = await sendRequest(url, {
+    method,
+    timeout: timeoutMs,
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': raw.length,
+      ...headers,
+    },
+  }, {
+    timeoutMessage: `Request timed out (${timeoutMs}ms)`,
+    write: (req) => {
+      req.write(raw);
+      req.end();
+    },
   });
+  return jsonFromResponse(res);
 }
 
 /**
@@ -257,59 +268,52 @@ function _jsonRequest(apiUrl, path, method, body, timeoutMs, headers = {}) {
  * @param {{timeoutMs?: number}} [opts]
  * @returns {Promise<any>}
  */
-export function getJson(apiUrl, apiKey, path, { timeoutMs = 15_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(path, apiUrl);
-    const mod = url.protocol === 'https:' ? https : http;
+export async function getJson(apiUrl, apiKey, path, { timeoutMs = 15_000 } = {}) {
+  const url = new URL(path, apiUrl);
 
-    const req = mod.request(url, {
-      method: 'GET',
-      timeout: timeoutMs,
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Accept-Encoding': 'gzip',
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (chunk) => { chunks.push(chunk); });
-      res.on('end', () => {
-        const raw = Buffer.concat(chunks);
-        const encodings = String(res.headers['content-encoding'] ?? '')
-          .toLowerCase()
-          .split(',')
-          .map(s => s.trim())
-          .filter(Boolean);
-        let data;
-        try {
-          data = (encodings.includes('gzip') && raw.length > 0 ? gunzipSync(raw) : raw).toString('utf8');
-        } catch {
-          reject(new Error('Invalid gzip response'));
-          return;
-        }
-        if (res.statusCode === 401) {
-          const err = new Error('UNAUTHORIZED');
-          err.statusCode = 401;
-          reject(err);
-          return;
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err = new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`);
-          err.statusCode = res.statusCode;
-          reject(err);
-          return;
-        }
-        try {
-          resolve(JSON.parse(data));
-        } catch {
-          reject(new Error('Invalid JSON response'));
-        }
-      });
-    });
-
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error(`Request timed out (${timeoutMs}ms)`)); });
-    req.end();
+  const res = await sendRequest(url, {
+    method: 'GET',
+    timeout: timeoutMs,
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Accept-Encoding': 'gzip',
+    },
+  }, {
+    timeoutMessage: `Request timed out (${timeoutMs}ms)`,
+    write: (req) => req.end(),
   });
+
+  // The status decides before the body is decoded: an error body may have
+  // been cut off mid-stream (see sendRequest), and a gzip stream cut short
+  // does not decode, but the status is still the server's answer.
+  if (res.statusCode === 401) {
+    const err = new Error('UNAUTHORIZED');
+    err.statusCode = 401;
+    throw err;
+  }
+  const ok = res.statusCode >= 200 && res.statusCode < 300;
+  const encodings = String(res.headers['content-encoding'] ?? '')
+    .toLowerCase()
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  let data;
+  try {
+    data = (encodings.includes('gzip') && res.body.length > 0 ? gunzipSync(res.body) : res.body).toString('utf8');
+  } catch {
+    if (ok) throw new Error('Invalid gzip response');
+    data = '';
+  }
+  if (!ok) {
+    const err = new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`);
+    err.statusCode = res.statusCode;
+    throw err;
+  }
+  try {
+    return JSON.parse(data);
+  } catch {
+    throw new Error('Invalid JSON response');
+  }
 }
 
 /**

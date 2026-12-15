@@ -27,13 +27,18 @@ async function withCursorDb(t, { value = TOKEN } = {}) {
   const dbPath = join(root, 'state.vscdb');
   const previous = process.env.CURSOR_STATE_DB_PATH;
   const previousConfigDir = process.env.VIBE_USAGE_CONFIG_DIR;
-  // No Vibe Usage Cursor sign-in (cursor-login.js) from the real home.
+  const previousSystemProxy = process.env.VIBE_USAGE_SYSTEM_PROXY;
+  // No Vibe Usage Cursor sign-in (cursor-login.js) from the real home, and no
+  // system proxy (system-proxy.js would ask the OS).
   process.env.VIBE_USAGE_CONFIG_DIR = root;
+  process.env.VIBE_USAGE_SYSTEM_PROXY = '0';
   t.after(() => {
     if (previous === undefined) delete process.env.CURSOR_STATE_DB_PATH;
     else process.env.CURSOR_STATE_DB_PATH = previous;
     if (previousConfigDir === undefined) delete process.env.VIBE_USAGE_CONFIG_DIR;
     else process.env.VIBE_USAGE_CONFIG_DIR = previousConfigDir;
+    if (previousSystemProxy === undefined) delete process.env.VIBE_USAGE_SYSTEM_PROXY;
+    else process.env.VIBE_USAGE_SYSTEM_PROXY = previousSystemProxy;
     rmSync(root, { recursive: true, force: true });
   });
 

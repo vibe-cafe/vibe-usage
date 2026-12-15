@@ -8,10 +8,12 @@ import { codexSessionDirs, resolveCodexHomes } from './codex-roots.js';
 import {
   additionalAntigravityDbDirs,
   antigravityConversationDirs,
+  devinDbPaths,
   discoverCodexHomes,
   extraRootList,
   grokSessionsDir,
   normalizeExtraRoot,
+  orcaAntigravityDbDirs,
   t3AntigravityDbDirs,
 } from './extra-roots.js';
 import { findClineDataDirs } from './cline-roots.js';
@@ -21,6 +23,7 @@ import { findCraftDataDirs } from './craft-roots.js';
 import { findHermesDataDirs, getHermesHome } from './hermes-roots.js';
 import { findKimiCodeDataDirs } from './kimi-roots.js';
 import { findKikiDataDirs, KIKI_SOURCE_ID, resolveKikiRoots } from './kiki-roots.js';
+import { orcaDevinDbPaths } from './orca-roots.js';
 import { findKiloDbs, resolveKiloDataRoot } from './kilo-roots.js';
 import { findOmpDataDirs, findPiDataDirs } from './pi-roots.js';
 import { findQoderDataDirs, getQoderProjectsDir } from './qoder-roots.js';
@@ -258,18 +261,32 @@ export function getMcodeDbPaths(env = process.env, home = homedir()) {
 // %APPDATA%\Devin\cli\sessions.db (issues #104, #244). Fixture override:
 // VIBE_USAGE_DEVIN_DB, on every platform.
 export function getDevinDbPath(env = process.env, home = homedir(), platform = process.platform) {
+  return getDevinDbPaths(env, home, platform)[0];
+}
+
+/**
+ * Every Devin store on this machine. The fixture override may list several
+ * path-delimited databases, and Orca's managed accounts add their own; the
+ * parser merges the rows and dedupes by (session_id, message_id).
+ */
+export function getDevinDbPaths(env = process.env, home = homedir(), platform = process.platform) {
   const pathImpl = platform === 'win32' ? win32 : posix;
-  const override = env.VIBE_USAGE_DEVIN_DB?.trim();
-  if (override) {
-    if (platform !== process.platform) return pathImpl.resolve(override);
-    return isAbsolute(override) ? override : resolve(override);
+  const separator = platform === 'win32' ? ';' : delimiter;
+  const overrides = String(env.VIBE_USAGE_DEVIN_DB || '')
+    .split(separator).map(value => value.trim()).filter(Boolean);
+  if (overrides.length > 0) {
+    return overrides.map(value => {
+      const path = value.replace(/^~(?=$|[\\/])/, home);
+      return platform !== process.platform ? pathImpl.resolve(path)
+        : isAbsolute(path) ? path : resolve(path);
+    });
   }
   if (platform === 'win32') {
     const appData = env.APPDATA?.trim() || pathImpl.join(home, 'AppData', 'Roaming');
-    return pathImpl.join(appData, 'Devin', 'cli', 'sessions.db');
+    return [pathImpl.join(appData, 'Devin', 'cli', 'sessions.db')];
   }
   const dataHome = env.XDG_DATA_HOME?.trim() || pathImpl.join(home, '.local', 'share');
-  return pathImpl.join(dataHome, 'devin', 'cli', 'sessions.db');
+  return [pathImpl.join(dataHome, 'devin', 'cli', 'sessions.db')];
 }
 
 export function getMimocodeDbPath(env = process.env) {
@@ -301,23 +318,31 @@ export function findAntigravityDataDirs(extraRoots = [], home = homedir()) {
     ...antigravityConversationDirs(home).map(dirname),
     ...dirs.map(dirname),
     ...t3AntigravityDbDirs(home).map(dirname),
+    ...orcaAntigravityDbDirs(home).map(dirname),
   ])].filter(existsSync);
 }
 
-export function findTraeCliDataDirs() {
+export function findTraeCliDataDirs({ includeMissing = false } = {}) {
   const envDir = process.env.VIBE_USAGE_TRAE_CLI_SESSIONS?.trim();
   if (envDir) {
-    return [envDir].filter(existsSync);
+    return includeMissing ? [envDir] : [envDir].filter(existsSync);
   }
+  const home = homedir();
+  const sharedHome = process.env.TRAE_HOME?.trim() || join(home, '.trae');
+  const cliHome = process.env.TRAECLI_HOME?.trim() || join(sharedHome, 'cli');
+  const rolloutDirs = [join(cliHome, 'sessions'), join(cliHome, 'archived_sessions')];
+  let legacyDir;
   if (process.platform === 'darwin') {
-    return [join(homedir(), 'Library', 'Caches', 'trae-cli', 'sessions')].filter(existsSync);
+    legacyDir = join(home, 'Library', 'Caches', 'trae-cli', 'sessions');
+  } else if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+    legacyDir = join(localAppData, 'trae-cli', 'cache', 'sessions');
+  } else {
+    const xdgCacheHome = process.env.XDG_CACHE_HOME?.trim() || join(home, '.cache');
+    legacyDir = join(xdgCacheHome, 'trae-cli', 'sessions');
   }
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local');
-    return [join(localAppData, 'trae-cli', 'cache', 'sessions')].filter(existsSync);
-  }
-  const xdgCacheHome = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
-  return [join(xdgCacheHome, 'trae-cli', 'sessions')].filter(existsSync);
+  const dirs = [...new Set([legacyDir, ...rolloutDirs])];
+  return includeMissing ? dirs : dirs.filter(existsSync);
 }
 
 /** Grok home: GROK_HOME env (same as the Grok CLI) or ~/.grok. */
@@ -617,7 +642,11 @@ export const TOOLS = [
     name: 'Devin',
     id: 'devin',
     dataDir: getDevinDbPath(),
-    detectDataDirs: () => [getDevinDbPath()].filter(existsSync),
+    detectDataDirs: ({ extraRoots } = {}) => [
+      ...getDevinDbPaths(),
+      ...orcaDevinDbPaths(),
+      ...extraRootList(extraRoots?.devin).flatMap(devinDbPaths),
+    ].filter(existsSync),
   },
 ];
 
