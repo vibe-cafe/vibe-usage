@@ -316,17 +316,40 @@ export function commitFileEntries(source, algoVersion, updates = [], deleteKeys 
   }));
 }
 
+/**
+ * Matcher for "the key is one of the roots, or starts with a root followed by
+ * `/` or `\`". Instead of comparing each key with every root, it looks up the
+ * part of the key before each of its separators: a key starts with `${root}/`
+ * exactly when the key has a `/` at index root.length and the part before it
+ * equals the root. Comparing every entry with every root grew with their
+ * product, and Orca gives agy one directory per session (6,000 synthetic
+ * directories: about 10-13 s per Antigravity parse).
+ */
+export function rootMatcher(roots) {
+  const exact = new Set(roots);
+  const prefixes = new Set(roots.map(root => `${root}`));
+  return (key) => {
+    if (exact.has(key)) return true;
+    for (let i = 0; i < key.length; i += 1) {
+      const code = key.charCodeAt(i);
+      if ((code === 47 || code === 92) && prefixes.has(key.slice(0, i))) return true; // '/' or '\'
+    }
+    return false;
+  };
+}
+
 /** Remove entries below directories that were completely enumerated this run. */
 export function pruneFileEntries(source, algoVersion, roots = [], liveKeys = []) {
   if (roots.length === 0) return true;
   return Boolean(withCacheDb((db) => {
     const live = new Set(liveKeys);
+    const underRoot = rootMatcher(roots);
     const rows = db.prepare(
       'SELECT entry_key FROM file_entries WHERE source = ? AND algo_version = ?',
     ).all(source, algoVersion);
     const stale = rows
       .map(row => row.entry_key)
-      .filter(key => roots.some(root => key === root || key.startsWith(`${root}/`) || key.startsWith(`${root}\\`)))
+      .filter(underRoot)
       .filter(key => !live.has(key));
     if (stale.length === 0) return true;
     db.exec('BEGIN IMMEDIATE');

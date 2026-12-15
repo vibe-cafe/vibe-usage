@@ -13,6 +13,8 @@ import {
   loadSourceSnapshot,
   magpieManifestToken,
   parserCachePath,
+  pruneFileEntries,
+  rootMatcher,
   saveSourceSnapshot,
   sqliteStatToken,
 } from '../src/parsers/parser-cache.js';
@@ -208,4 +210,148 @@ test('VIBE_USAGE_PARSER_CACHE=0 disables reads and writes cleanly', (t) => {
   assert.equal(loadSourceSnapshot('opencode', 1, m), null);
   assert.equal(loadFileEntries('opencode', 1).size, 0);
   assert.equal(fileStatToken(join(tmpdir(), 'non-existent-file-xyz-12345')), null);
+});
+
+// The rule pruneFileEntries() used before rootMatcher(), kept verbatim as the
+// reference: the rewrite must select exactly the same entries.
+const underRootBefore = roots => key =>
+  roots.some(root => key === root || key.startsWith(`${root}/`) || key.startsWith(`${root}\\`));
+
+// Hand-picked boundaries: both separators, a root ending in a separator, the
+// empty root, a name that only shares a prefix with a root, nested roots,
+// Windows drive paths, and keys equal to a root.
+const PRUNE_ROOTS = [
+  '/u/orca/agy-sessions/s1/conversations',
+  '/u/orca/agy-sessions/s2/conversations',
+  '/u/orca/agy-sessions/s2',
+  '/u/dsh/sessions/',
+  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations',
+  'C:\\Users\\u\\.qoder\\projects',
+  '/mixed\\root',
+  '',
+  'rel/dir',
+];
+const PRUNE_KEYS = [
+  '/u/orca/agy-sessions/s1/conversations/a.db',
+  '/u/orca/agy-sessions/s1/conversations',
+  '/u/orca/agy-sessions/s1/conversations-old/a.db',
+  '/u/orca/agy-sessions/s1/conversationsX',
+  '/u/orca/agy-sessions/s1/conversations\\b.db',
+  '/u/orca/agy-sessions/s2/conversations/deep/c.db',
+  '/u/orca/agy-sessions/s2/other/d.db',
+  '/u/orca/agy-sessions/s2',
+  '/u/orca/agy-sessions/s20/conversations/e.db',
+  '/u/dsh/sessions/p/1/session.jsonl',
+  '/u/dsh/sessions//p/1/session.jsonl',
+  '/u/dsh/sessions/\\x',
+  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations\\f.db',
+  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversations/g.db',
+  'C:\\Users\\u\\orca\\agy-sessions\\s3\\conversationsZ\\h.db',
+  'C:\\Users\\u\\.qoder\\projects\\p\\t.jsonl',
+  'c:\\users\\u\\.qoder\\projects\\p\\t.jsonl',
+  '/mixed\\root/i.db',
+  '/mixed\\root\\j.db',
+  '/mixed/root/k.db',
+  '/top-level.db',
+  '\\top-level.db',
+  'rel/dir/l.db',
+  'rel/dirt/l.db',
+  '/elsewhere/m.db',
+  'plain-name',
+];
+
+// Deterministic pseudo-random paths over a small alphabet, so separators,
+// repeated separators and shared prefixes all occur often.
+function randomPaths(seed, count) {
+  let state = seed >>> 0;
+  const next = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let x = state;
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+  const alphabet = ['a', 'b', 'ab', '/', '\\', '.', 'C:', ' '];
+  return Array.from({ length: count }, () => {
+    const length = Math.floor(next() * 8);
+    let path = '';
+    for (let i = 0; i < length; i += 1) path += alphabet[Math.floor(next() * alphabet.length)];
+    return path;
+  });
+}
+
+test('rootMatcher selects exactly the keys the former roots.some() rule did', () => {
+  const cases = [
+    [PRUNE_ROOTS, PRUNE_KEYS],
+    [PRUNE_ROOTS, [...PRUNE_ROOTS, ...PRUNE_KEYS]],
+  ];
+  for (let seed = 1; seed <= 40; seed += 1) {
+    const paths = randomPaths(seed, 120);
+    cases.push([paths.slice(0, 20), paths]);
+    // Keys built from roots, so most of them sit on or just past a boundary.
+    const roots = paths.slice(20, 40);
+    cases.push([roots, roots.flatMap(root => paths.slice(40, 46).map(tail => root + tail))]);
+  }
+  let matched = 0;
+  let compared = 0;
+  for (const [roots, keys] of cases) {
+    const before = underRootBefore(roots);
+    const after = rootMatcher(roots);
+    for (const key of keys) {
+      const expected = before(key);
+      assert.equal(after(key), expected, `key ${JSON.stringify(key)} under ${JSON.stringify(roots)}`);
+      if (expected) matched += 1;
+      compared += 1;
+    }
+  }
+  // The cases must exercise both outcomes, not only one.
+  assert.ok(matched > 1000 && compared - matched > 1000, `${matched} of ${compared} matched`);
+  assert.equal(rootMatcher([])('/a'), false);
+});
+
+test('pruneFileEntries removes the same entries as the former rule', { skip: !hasNodeSqlite }, (t) => {
+  withTempCache(t);
+  const keys = [...new Set([...PRUNE_ROOTS.filter(Boolean), ...PRUNE_KEYS])];
+  const live = new Set(keys.filter((_, index) => index % 3 === 0));
+  const before = underRootBefore(PRUNE_ROOTS);
+  const expected = keys.filter(key => !(before(key) && !live.has(key))).sort();
+  // A sanity check on the fixture: some entries go, some stay under a root
+  // because they are live, and some stay because no root covers them.
+  assert.ok(expected.length < keys.length);
+  assert.ok(keys.some(key => before(key) && live.has(key)));
+  assert.ok(keys.some(key => !before(key)));
+
+  assert.equal(commitFileEntries('antigravity', 1, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
+  // Entries of another source or algorithm version are never touched.
+  assert.equal(commitFileEntries('dsh', 1, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
+  assert.equal(commitFileEntries('antigravity', 2, keys.map(key => ({ key, sig: 's', payload: {} }))), true);
+
+  assert.equal(pruneFileEntries('antigravity', 1, PRUNE_ROOTS, [...live]), true);
+  assert.deepStrictEqual([...loadFileEntries('antigravity', 1).keys()].sort(), expected);
+  assert.equal(loadFileEntries('dsh', 1).size, keys.length);
+  assert.equal(loadFileEntries('antigravity', 2).size, keys.length);
+});
+
+test('pruneFileEntries stays fast with thousands of enumerated directories', { skip: !hasNodeSqlite }, (t) => {
+  withTempCache(t);
+  // Orca gives agy one directory per session; the former rule compared every
+  // entry with every directory (about 10-13 s at 6,000 directories).
+  const dirs = Array.from({ length: 6000 }, (_, i) =>
+    `/Users/u/Library/Application Support/orca/agy-sessions/session-${i}/conversations`);
+  const liveKeys = dirs.map(dir => `${dir}/live.db`);
+  const staleKeys = dirs.map(dir => `${dir}/gone.db`);
+  const outside = Array.from({ length: 200 }, (_, i) => `/Users/u/.gemini/antigravity/conversations/${i}.db`);
+  assert.equal(commitFileEntries('antigravity', 1,
+    [...liveKeys, ...staleKeys, ...outside].map(key => ({ key, sig: 's', payload: {} }))), true);
+
+  const started = performance.now();
+  assert.equal(pruneFileEntries('antigravity', 1, dirs, liveKeys), true);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 5000, `prune took ${Math.round(elapsed)} ms`);
+
+  const left = loadFileEntries('antigravity', 1);
+  assert.equal(left.size, liveKeys.length + outside.length);
+  assert.ok(liveKeys.every(key => left.has(key)));
+  assert.ok(outside.every(key => left.has(key)));
+  assert.ok(staleKeys.every(key => !left.has(key)));
 });
