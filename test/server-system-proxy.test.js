@@ -11,13 +11,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { daemonLoop, proxyRetryDelay, PROXY_RETRY_DELAYS_MS } from '../src/daemon.js';
-import { pacEvaluator, resetPacRound } from '../src/pac.js';
+import { lastPacServedPortForTests, pacEvaluator, resetPacRound, rewritePacScript } from '../src/pac.js';
 import { installRoutedTunnel, proxyFetch } from '../src/proxy-tunnel.js';
 import { systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
 import { beginSystemProxyRound, resetSystemProxyForTests, setupSystemProxy, systemProxyServerBlock } from '../src/system-route.js';
@@ -316,9 +317,11 @@ test('PAC on macOS: the system\'s own answers, read from a file the CLI reads di
     { route: 'stop', reason: 'pac' });
 });
 
-test('PAC: a terminal quota read (ZCode) follows the system\'s answer instead of pausing', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
+test('PAC: a terminal quota read (ZCode) follows the system\'s answer instead of pausing, `SOCKS5 a; DIRECT` included', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
   const h = await harness(t);
-  const pac = await pacServer(t, proxyPac(`PROXY ${h.httpProxy}; DIRECT`));
+  // genpac's template: the system alone answers DIRECT here (it skips SOCKS5),
+  // which sent the key direct before the rewrite (cross-review, #261).
+  const pac = await pacServer(t, proxyPac(`SOCKS5 ${h.socks}; DIRECT`));
   const system = process.platform === 'win32' ? h.hook('reg', regQuery({ enable: false, pac: pac.url })) : h.hook('scutil', scutilTop({ pac: pac.url }));
   const script = `
     const { setupEnvProxy } = await import('./src/env-proxy.js');
@@ -337,7 +340,7 @@ test('PAC: a terminal quota read (ZCode) follows the system\'s answer instead of
   // The stand-in answers `{}` here: what matters is that the read went through the proxy.
   assert.notEqual(product.status, 'unsupported', product.message);
   assert.deepEqual(h.seen.secure.map(({ path }) => path), ['/api/monitor/usage/quota/limit']);
-  assert.deepEqual(h.seen.proxy, [`http CONNECT ${SECURE_HOST}:443`]);
+  assert.deepEqual(h.seen.proxy, [`socks5 ${SECURE_HOST}:443`]);
 });
 
 test('the system evaluator: first answer, SOCKS, DIRECT, and anything else not worked out', () => {
@@ -522,4 +525,97 @@ test('a round reads a PAC script once and asks the system once per address, whoe
   } finally {
     resetPacRound();
   }
+});
+
+// One set of PAC cases for both systems' evaluators (#261, keyword rewrite):
+// the system skips `SOCKS5` and `HTTPS`, so the CLI hands it a rewritten copy.
+const KEYWORD_CASES = [
+  ['SOCKS5 127.0.0.1:1080; DIRECT', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['socks5 127.0.0.1:1080; DIRECT', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT', { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' }],
+  ['HTTPS 127.0.0.1:8443; DIRECT', { route: 'proxy', proxy: 'https://127.0.0.1:8443' }],
+  ['PROXY 127.0.0.1:7890; DIRECT', { route: 'proxy', proxy: 'http://127.0.0.1:7890' }],
+  ['DIRECT', { route: 'direct' }],
+];
+
+test('the keyword rewrite: SOCKS5 and HTTPS entries, `https:` left alone, addresses remembered', () => {
+  const { script, marks } = rewritePacScript([
+    'function FindProxyForURL(url, host) {',
+    '  if (url.substring(0, 6) == "https:") return "SOCKS5 a:1080; socks5 b:1080; DIRECT";',
+    "  if (host == 'x') return 'HTTPS p.example:443; PROXY q:3128';",
+    '  return "HTTPS [::1]:8443";',
+    '}',
+  ].join('\n'));
+  assert.match(script, /"https:"/);
+  assert.match(script, /"SOCKS a:1080; SOCKS b:1080; DIRECT"/);
+  assert.match(script, /'PROXY p\.example:443; PROXY q:3128'/);
+  assert.match(script, /"PROXY \[::1\]:8443"/);
+  assert.doesNotMatch(script, /SOCKS5|HTTPS /i);
+  assert.deepEqual(marks, { tls: ['p.example:443', '[::1]:8443'], plain: ['q:3128'] });
+  // The first answer, with what the script said about its address.
+  const marked = (entry, marksOf) => pacEvaluator({ evaluate: (_, urls) => ({ answers: urls.map(() => [entry]), marks: marksOf }) })
+    .route({ kind: 'pac', url: 'x' }, 'https://a.example/');
+  assert.deepEqual(marked({ kind: 'http', host: 'p.example', port: 443 }, marks), { route: 'proxy', proxy: 'https://p.example:443' });
+  assert.deepEqual(marked({ kind: 'http', host: '::1', port: 8443 }, marks), { route: 'proxy', proxy: 'https://[::1]:8443' });
+  assert.deepEqual(marked({ kind: 'http', host: 'q', port: 3128 }, marks), { route: 'proxy', proxy: 'http://q:3128' });
+  // An address named both ways cannot be told apart.
+  assert.deepEqual(marked({ kind: 'http', host: 'p.example', port: 443 }, { tls: ['p.example:443'], plain: ['p.example:443'] }),
+    { route: 'stop', reason: 'pac' });
+  assert.deepEqual(marked({ kind: 'http', host: 'p.example', port: 443 }, { tls: ['p.example'], plain: [] }),
+    { route: 'proxy', proxy: 'https://p.example:443' }, 'no port in the script: any port of that host');
+});
+
+test('PAC keywords the system skips: both systems follow the rewritten script', { skip: !SYSTEM_PAC && 'no system PAC evaluator here' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vbu-pac-keywords-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let files = 0;
+  const pacFile = body => {
+    const path = join(dir, `case-${files += 1}.pac`);
+    writeFileSync(path, body);
+    return { kind: 'pac', url: process.platform === 'win32' ? `file:///${path.replace(/\\/g, '/')}` : `file://${path}` };
+  };
+  const route = (config, url = 'https://a.example/') => {
+    resetPacRound();
+    return pacEvaluator().route(config, url);
+  };
+  for (const [answer, expected] of KEYWORD_CASES) {
+    assert.deepEqual(route(pacFile(`function FindProxyForURL(url, host) { return "${answer}"; }`)), expected, answer);
+  }
+  // The same address named with HTTPS and with PROXY: not worked out.
+  const both = pacFile('function FindProxyForURL(url, host) {\n  if (host == "a.example") return "HTTPS 127.0.0.1:8443; DIRECT";\n'
+    + '  return "PROXY 127.0.0.1:8443";\n}\n');
+  assert.deepEqual(route(both), { route: 'stop', reason: 'pac' });
+  assert.deepEqual(route(both, 'https://b.example/'), { route: 'stop', reason: 'pac' });
+  // `https:` in the script is not a keyword.
+  const scheme = pacFile('function FindProxyForURL(url, host) {\n  if (url.substring(0, 6) == "https:") return "PROXY 127.0.0.1:7890; DIRECT";\n'
+    + '  return "DIRECT";\n}\n');
+  assert.deepEqual(route(scheme), { route: 'proxy', proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(route(scheme, 'http://a.example/'), { route: 'direct' });
+  // A script that cannot be read, is too big, or does not come within 3 s: not worked out.
+  assert.deepEqual(route({ kind: 'pac', url: pacFile('').url.replace(/case-\d+\.pac$/, 'missing.pac') }), { route: 'stop', reason: 'pac' });
+  const big = `function FindProxyForURL(url, host) { return "DIRECT"; }\n//${'x'.repeat(1024 * 1024)}\n`;
+  assert.deepEqual(route(pacFile(big)), { route: 'stop', reason: 'pac' });
+  const silent = net.createServer(() => {});
+  await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve));
+  t.after(() => silent.close());
+  const started = Date.now();
+  assert.deepEqual(route({ kind: 'pac', url: `http://127.0.0.1:${silent.address().port}/proxy.pac` }), { route: 'stop', reason: 'pac' });
+  assert.ok(Date.now() - started < 12_000, `gave up after ${Date.now() - started} ms`);
+});
+
+test('Windows: the rewritten copy is served on loopback only while the call runs', { skip: process.platform !== 'win32' && 'Windows only' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vbu-pac-served-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'proxy.pac');
+  writeFileSync(path, 'function FindProxyForURL(url, host) { return "SOCKS5 127.0.0.1:1080; DIRECT"; }');
+  resetPacRound();
+  assert.deepEqual(pacEvaluator().route({ kind: 'pac', url: `file:///${path.replace(/\\/g, '/')}` }, 'https://a.example/'),
+    { route: 'proxy', proxy: 'socks5://127.0.0.1:1080' });
+  const port = lastPacServedPortForTests();
+  assert.ok(port > 0, 'served on a port');
+  const error = await new Promise(resolve => {
+    const socket = net.connect(port, '127.0.0.1', () => { socket.destroy(); resolve(null); });
+    socket.on('error', resolve);
+  });
+  assert.equal(error?.code, 'ECONNREFUSED', 'the listener is closed once PowerShell is done');
 });
