@@ -560,7 +560,7 @@ test('OpenCode Go scopes an account sign-in cache by workspace, not by its rotat
     integrationId: 'opencode', value: accountLogin({ access: 'acc-after', orgID: 'wrk_other' }),
   }]);
   const run = (root, fetchImpl) => fetchQuotaProducts(['opencode-go'], {
-    environment: { VIBE_USAGE_OPENCODE_DIRS: join(dataRoot, root), VIBE_USAGE_QUOTA_CACHE_DIR: cacheDir },
+    environment: { VIBE_USAGE_OPENCODE_DIRS: join(dataRoot, root), VIBE_USAGE_QUOTA_CACHE_DIR: cacheDir, VIBE_USAGE_SYSTEM_PROXY: '0' },
     home: '/definitely/missing-home',
     now: NOW,
     fetchImpl,
