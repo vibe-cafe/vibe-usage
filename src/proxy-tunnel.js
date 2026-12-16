@@ -18,8 +18,9 @@
  * `http.globalAgent` at it for the rest of the process. Requests that pass
  * their own agent (the Antigravity loopback reader) are unaffected.
  * `proxyFetch` returns the same `fetch` without installing it anywhere, for
- * callers that route only their own requests (Cursor through the system
- * proxy, `cursorRoute()` in cursor-login.js).
+ * callers that route only their own requests through the system proxy:
+ * Cursor (`cursorRoute()` in cursor-login.js) and the Kimi, ZCode and
+ * OpenCode Go quota reads (`vendorRoute()` in system-route.js).
  */
 import http from 'node:http';
 import https from 'node:https';

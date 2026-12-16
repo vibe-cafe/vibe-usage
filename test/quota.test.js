@@ -950,7 +950,7 @@ test('fetch handles only requested products and uses sanitized cache on transien
     access_token: 'must-never-enter-cache',
     expires_at: 2_000_000_000,
   }));
-  const environment = { VIBE_USAGE_QUOTA_CACHE_DIR: join(root, 'cache') };
+  const environment = { VIBE_USAGE_QUOTA_CACHE_DIR: join(root, 'cache'), VIBE_USAGE_SYSTEM_PROXY: '0' };
   try {
     const live = await fetchQuotaProducts(['kimi-code'], {
       environment,

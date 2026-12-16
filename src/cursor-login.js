@@ -28,8 +28,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
-import { proxyFetch } from './proxy-tunnel.js';
-import { systemProxyConfigFor, systemProxyConfigured, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
+import { systemProxyConfigured, systemProxySettings } from './system-proxy.js';
+import { followSystemProxy, isDesktopAppRun } from './system-route.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -154,28 +154,14 @@ export function cursorRoute(urls, {
 } = {}) {
   const block = blockFor(urls, { env });
   if (block) return { block };
-  if (signIn === 'provided' || /-app$/.test(env.VIBE_USAGE_SURFACE?.trim() || '')) {
+  if (signIn === 'provided' || isDesktopAppRun(env)) {
     return signIn === 'stored' && !chosenProxies(env).https && systemProxyConfigured({ env }) ? { block: APP_SYSTEM_PROXY_BLOCK } : {};
   }
-  if (chosenProxies(env).https) return {};
-  const settings = systemProxy({ env });
-  if (urls.every(url => systemProxyConfigFor(url, settings).kind === 'none')) return {};
-  const routes = urls.map(url => systemProxyRoute(url, settings));
-  const stop = routes.find(({ route }) => route === 'stop');
-  if (stop) return { block: SYSTEM_PROXY_BLOCKS[stop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable };
-  if (versions.bun) return routes.every(({ route }) => route === 'direct') ? {} : { block: SYSTEM_PROXY_BLOCKS.bun };
-  // Each hop, redirects included, is routed again; one whose route cannot be
-  // worked out fails instead of choosing one.
-  return {
-    fetch: proxyFetch({
-      route: (scheme, host) => {
-        const hop = systemProxyRouteFor(scheme, host, settings);
-        if (hop.route === 'stop') throw new Error((SYSTEM_PROXY_BLOCKS[hop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable).message);
-        return hop.route === 'proxy' ? hop.proxy : null;
-      },
-    }),
-    proxied: url => systemProxyRoute(url, settings).route === 'proxy',
-  };
+  // The part shared with the other vendors' quota reads (system-route.js).
+  const route = followSystemProxy(urls, {
+    env, systemProxy, versions, stopError: stop => new Error(SYSTEM_PROXY_BLOCKS[stop].message),
+  });
+  return route.stop ? { block: SYSTEM_PROXY_BLOCKS[route.stop] } : route;
 }
 
 // --- Tokens -----------------------------------------------------------------

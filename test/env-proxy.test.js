@@ -293,7 +293,8 @@ test('the guard checks the addresses the provider will actually use', async (t) 
   const home = mkdtempSync(join(tmpdir(), 'vibe-usage-env-proxy-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   setup({ env: { HTTPS_PROXY: 'socks5://127.0.0.1:7891' }, versions: NODE_24, execArgv: [], httpModule: fakeHttp() });
-  const base = { HOME: home, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota-cache') };
+  // No system proxy: the bypassed requests go on to it (#260), not to this machine's own.
+  const base = { HOME: home, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota-cache'), VIBE_USAGE_SYSTEM_PROXY: '0' };
   const run = async (ids, environment) => Object.fromEntries((await fetchQuotaProducts(ids, {
     fetchImpl: () => { throw new Error('no network in tests'); }, home, environment: { ...base, ...environment },
   })).products.map(product => [product.id, product.status]));
@@ -325,7 +326,7 @@ test('SOCKS blocks only the providers whose hosts are not bypassed', async (t) =
     fetchImpl: () => { throw new Error('no network in tests'); },
     home,
     environment: {
-      HOME: home, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota-cache'), VIBE_USAGE_CONFIG_DIR: home,
+      HOME: home, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota-cache'), VIBE_USAGE_CONFIG_DIR: home, VIBE_USAGE_SYSTEM_PROXY: '0',
       // The web fallback is direct, but the dashboard's api2.cursor.sh is not.
       NO_PROXY: 'localhost,127.0.0.1,::1,api.kimi.com,auth.kimi.com,cursor.com',
     },
