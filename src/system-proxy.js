@@ -13,7 +13,9 @@
 //   `systemProxyRoute()` gives the route of one request. `cursorRoute()`
 //   (cursor-login.js) and `vendorRoute()` (system-route.js, the three quota
 //   reads) send those requests through a fixed proxy with `proxy-tunnel.js`
-//   and pause them for the rest: only the system can evaluate a PAC script.
+//   and pause them for the rest. A PAC script is evaluated by the system
+//   itself (`pac.js`, #261, approved 2026-12-16): its first answer is the
+//   route; where the system gives none, the request stops.
 // - `systemProxyConfigured()` (2026-11-25): is anything configured at all.
 //   Kept for the desktop apps' paths: a stored Cursor sign-in in an app's run,
 //   and older Mac apps' (before 0.8.1) Cursor quota, which then reads the web
@@ -37,6 +39,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import net from 'node:net';
+import { pacEvaluator } from './pac.js';
 
 const WINDOWS_SETTINGS_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WINDOWS_POLICY_KEY = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
@@ -85,10 +88,11 @@ function configStoreReadable(run) {
  * macOS: the settings for each host, asked of the system when first needed
  * (`scutil --proxy <host>`, about 15 ms) and kept for this call's lifetime.
  */
-function byHost(answer, readable) {
+function byHost(answer, readable, pac) {
   const answers = new Map();
   return {
     kind: 'byHost',
+    pac,
     lookup(host) {
       if (answers.has(host)) return answers.get(host);
       let config;
@@ -136,7 +140,7 @@ function hookedStoreReadable(env) {
   }
 }
 
-function testHook(env) {
+function testHook(env, pac) {
   const forced = env.VIBE_USAGE_SYSTEM_PROXY?.trim();
   if (forced === '0') return { settings: NONE };
   if (forced === '1') return { settings: UNREADABLE };
@@ -147,14 +151,17 @@ function testHook(env) {
     return { settings: byHost(host => {
       if (!statSync(path).isDirectory()) return readFileSync(path, 'utf8');
       return readFileSync(existsSync(join(path, host)) ? join(path, host) : join(path, 'default'), 'utf8');
-    }, () => hookedStoreReadable(env)) };
+    }, () => hookedStoreReadable(env), pac) };
   }
   try {
-    return { settings: fromRegistry(readFileSync(file[2], 'utf8')) };
+    return { settings: withPac(fromRegistry(readFileSync(file[2], 'utf8')), pac) };
   } catch {
     return { settings: UNREADABLE };
   }
 }
+
+// A PAC setting comes with the evaluator of its settings (`pac.js`).
+const withPac = (settings, pac) => (settings.kind === 'pac' ? { ...settings, pac } : settings);
 
 /**
  * The system proxy for this user, as the system applies it:
@@ -163,17 +170,22 @@ function testHook(env) {
  *     -- `proxies` holds the proxy each scheme goes through (`http://host:port`
  *     for an HTTP CONNECT proxy, `socks5://host:port`), null where the system
  *     sends that scheme direct;
- *   { kind: 'pac' } | { kind: 'autoDiscovery' } | { kind: 'unreadable' } |
+ *   { kind: 'pac', url } -- the PAC script's address, evaluated by the system
+ *     (`pac` on the settings: `pacEvaluator()`; `systemProxyRouteFor()` asks it);
+ *   { kind: 'autoDiscovery' } | { kind: 'unreadable' } |
  *   { kind: 'unsure', reason } -- the settings that apply cannot be told.
  * On macOS: `{ kind: 'byHost' }`, the system answering per host;
- * `systemProxyConfigFor()` gives the settings for one URL either way.
+ * `systemProxyConfigFor()` gives the settings for one URL either way. The
+ * evaluator, like the answers, lives as long as the returned settings.
  */
-export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
-  const forced = testHook(env);
+export function systemProxySettings({
+  platform = process.platform, env = process.env, run = execFileSync, pac = pacEvaluator({ platform, run, env }),
+} = {}) {
+  const forced = testHook(env, pac);
   if (forced) return forced.settings;
-  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), () => configStoreReadable(run));
+  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), () => configStoreReadable(run), pac);
   try {
-    if (platform === 'win32') return fromRegistry(windowsInternetSettings(run, { strict: true }));
+    if (platform === 'win32') return withPac(fromRegistry(windowsInternetSettings(run, { strict: true })), pac);
   } catch {
     return platform === 'darwin' || platform === 'win32' ? UNREADABLE : NONE;
   }
@@ -281,7 +293,10 @@ function macConfig(dict, bypass) {
   const flags = ['ProxyAutoConfig', 'ProxyAutoDiscovery', 'HTTP', 'HTTPS', 'SOCKS'].map(name => switchValue(dict[`${name}Enable`]));
   if (flags.includes(null)) return UNREADABLE;
   const [pac, discovery, ...fixedOn] = flags;
-  if (pac) return PAC;
+  if (pac) {
+    const url = typeof dict.ProxyAutoConfigURLString === 'string' ? dict.ProxyAutoConfigURLString.trim() : '';
+    return url ? { kind: 'pac', url } : PAC;
+  }
   if (discovery) return AUTO_DISCOVERY;
   const servers = {};
   for (const [i, name] of ['HTTP', 'HTTPS', 'SOCKS'].entries()) {
@@ -422,7 +437,8 @@ function windowsProxies(text) {
 function fromRegistry(text) {
   const values = registryValues(text);
   if (!values.size) return UNREADABLE;
-  if (values.get('autoconfigurl')?.data.trim()) return PAC;
+  const pacUrl = values.get('autoconfigurl')?.data.trim();
+  if (pacUrl) return { kind: 'pac', url: pacUrl };
   const enabled = values.get('proxyenable');
   if (!enabled) return NONE;
   if (enabled.type !== 'REG_DWORD') return UNREADABLE;
@@ -531,19 +547,30 @@ export function systemProxyConfigFor(url, settings) {
   return settings.kind === 'byHost' ? settings.lookup(hostOf(target.hostname)) : settings;
 }
 
+/** The URL a PAC script is asked about for a request to `host` (the path plays no part here). */
+function pacTarget(scheme, host) {
+  const name = hostOf(host);
+  return `${scheme}://${net.isIPv6(name) ? `[${name}]` : name}/`;
+}
+
 /**
  * The route a request for `scheme` (`https` / `http`) to `host` takes:
  *   { route: 'proxy', proxy } | { route: 'direct' } -- no proxy for its
- *     scheme, or its host surely on the bypass list;
+ *     scheme, its host surely on the bypass list, or the system's answer for
+ *     a PAC script;
  *   { route: 'stop', reason } -- the system's choice cannot be worked out:
- *     'pac', 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass list
- *     may or may not cover it), 'domainUnsure' / 'scopedUnsure' (which of
+ *     'pac' (the system gave no usable answer for the PAC script, or there is
+ *     no evaluator), 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass
+ *     list may or may not cover it), 'domainUnsure' / 'scopedUnsure' (which of
  *     several settings applies cannot be told).
  */
 export function systemProxyRouteFor(scheme, host, settings) {
   const name = hostOf(host);
   const config = settings.kind === 'byHost' ? settings.lookup(name) : settings;
   if (config.kind === 'none') return { route: 'direct' };
+  if (config.kind === 'pac') {
+    return config.url && settings.pac ? settings.pac.route(config, pacTarget(scheme, name)) : { route: 'stop', reason: 'pac' };
+  }
   if (config.kind === 'unsure') return { route: 'stop', reason: config.reason };
   if (config.kind !== 'fixed') return { route: 'stop', reason: config.kind };
   const proxy = config.proxies[scheme];
@@ -553,14 +580,38 @@ export function systemProxyRouteFor(scheme, host, settings) {
   return bypass === 'maybe' ? { route: 'stop', reason: 'bypassUnsure' } : { route: 'proxy', proxy };
 }
 
-/** `systemProxyRouteFor()` for a URL; one that is not http(s) cannot be worked out. */
-export function systemProxyRoute(url, settings) {
+function schemeAndHost(url) {
   let target;
   try {
     target = new URL(url);
   } catch {
-    return { route: 'stop', reason: 'unreadable' };
+    return null;
   }
   const scheme = { 'https:': 'https', 'http:': 'http' }[target.protocol];
-  return scheme ? systemProxyRouteFor(scheme, target.hostname, settings) : { route: 'stop', reason: 'unreadable' };
+  return scheme ? { scheme, host: target.hostname } : null;
+}
+
+/** `systemProxyRouteFor()` for a URL; one that is not http(s) cannot be worked out. */
+export function systemProxyRoute(url, settings) {
+  const target = schemeAndHost(url);
+  return target ? systemProxyRouteFor(target.scheme, target.host, settings) : { route: 'stop', reason: 'unreadable' };
+}
+
+/**
+ * Asks the system about every URL of a decision that falls under a PAC script
+ * in one call per script, instead of one call per URL (`pac.js`; on Windows a
+ * call costs about 0.4 s). Routing afterwards uses the answers.
+ */
+export function prepareSystemProxy(urls, settings) {
+  if (!settings.pac) return;
+  const byScript = new Map();
+  for (const url of urls) {
+    const target = schemeAndHost(url);
+    if (!target) continue;
+    const config = settings.kind === 'byHost' ? settings.lookup(hostOf(target.host)) : settings;
+    if (config.kind !== 'pac' || !config.url) continue;
+    if (!byScript.has(config.url)) byScript.set(config.url, { config, targets: [] });
+    byScript.get(config.url).targets.push(pacTarget(target.scheme, target.host));
+  }
+  for (const { config, targets } of byScript.values()) settings.pac.prepare(config, targets);
 }

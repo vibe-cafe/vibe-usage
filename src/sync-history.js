@@ -48,6 +48,10 @@ export const SYNC_FAILURE_CODES = Object.freeze({
   // Everything else was synced; Codex alone was not uploaded this run because
   // the server gave no answer about the machine's Ultrafast cut.
   codex_held: 'Codex 本次未上传（服务端没有答复 Ultrafast 档位起点）',
+  // A terminal or background run could not work out the system proxy's route
+  // to the server (PAC the system could not evaluate, automatic discovery,
+  // unreadable settings, Bun): nothing was sent, the next sync retries (#261).
+  proxy_unresolved: '按系统代理算不出发往服务器的线路，本次未上传',
   unexpected_error: '意外错误',
 });
 
@@ -73,6 +77,8 @@ function indexingRecord(indexing) {
 }
 
 const NETWORK_ERROR_CODES = new Set([
+  // EPROXY: the proxy itself failed the tunnel (proxy-tunnel.js).
+  'EPROXY',
   'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN',
   'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EPIPE',
 ]);
@@ -84,6 +90,7 @@ export function syncFailureFromError(err) {
   if (message === 'SETTINGS_UNAVAILABLE' || err?.code === 'SETTINGS_UNAVAILABLE') {
     return { code: 'settings_unavailable' };
   }
+  if (err?.code === 'EPROXYUNRESOLVED') return { code: 'proxy_unresolved' };
   const status = err?.statusCode;
   if (Number.isInteger(status) && status >= 100 && status <= 599) return { code: 'server_error', status };
   if (message.startsWith('Invalid JSON response')) return { code: 'invalid_response' };

@@ -7,10 +7,15 @@
 // First written for Cursor (`cursorRoute()` in cursor-login.js; #218, plan B
 // approved by the maintainer 2026-12-14). The part that does not depend on
 // Cursor's sign-in lives here and also routes the Kimi, ZCode and OpenCode Go
-// quota reads (`vendorRoute()`; #260, approved 2026-12-16).
+// quota reads (`vendorRoute()`; #260, approved 2026-12-16). Every other
+// request -- our own server above all -- follows the same route through the
+// process's global agents (`setupSystemProxy()`; #261, approved 2026-12-16).
+// A PAC script is evaluated by the system (`pac.js`), its first answer used.
+import net from 'node:net';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
-import { proxyFetch } from './proxy-tunnel.js';
-import { systemProxyConfigFor, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
+import { resetPacRound } from './pac.js';
+import { installRoutedTunnel, proxyFetch } from './proxy-tunnel.js';
+import { prepareSystemProxy, systemProxyConfigFor, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
 
 /**
  * Why the route of a request cannot be worked out: the stops of
@@ -48,6 +53,8 @@ export function followSystemProxy(urls, {
   if (chosenProxies(env).https) return {};
   const settings = systemProxy({ env });
   if (urls.every(url => systemProxyConfigFor(url, settings).kind === 'none')) return {};
+  // A PAC script: one system call for all of them.
+  prepareSystemProxy(urls, settings);
   const routes = urls.map(url => systemProxyRoute(url, settings));
   const stop = routes.find(({ route }) => route === 'stop');
   if (stop) return { stop: known(stop.reason) };
@@ -72,8 +79,8 @@ const vendorBlock = (stop, message, cause) => Object.freeze({
   notice: `${cause}（可在终端设置 HTTPS_PROXY，或交给桌面端读取），为避免直连已跳过`,
 });
 export const VENDOR_SYSTEM_PROXY_BLOCKS = Object.freeze({
-  pac: vendorBlock('pac', 'The system proxy uses a PAC script, which only the system can evaluate',
-    '系统代理用的是 PAC 脚本，命令行算不出该走哪条线'),
+  pac: vendorBlock('pac', 'The system proxy uses a PAC script the system could not evaluate (unreachable or broken)',
+    '系统代理用的是 PAC 脚本，系统这次没算出该走哪条线（PAC 读不到或写坏）'),
   autoDiscovery: vendorBlock('autoDiscovery', 'The system proxy is set to automatic discovery, which only the system can evaluate',
     '系统代理开了自动发现，命令行算不出该走哪条线'),
   unreadable: vendorBlock('unreadable', 'The system proxy settings could not be read', '读不懂系统代理设置'),
@@ -103,4 +110,141 @@ export function vendorRoute(urls, {
     env, systemProxy, versions, stopError: stop => new Error(VENDOR_SYSTEM_PROXY_BLOCKS[stop].message),
   });
   return route.stop ? { block: VENDOR_SYSTEM_PROXY_BLOCKS[route.stop] } : route;
+}
+
+// --- Every other request of a terminal or background run (#261) -----------
+
+// How this process routes the requests that do not choose their own route
+// (our server and `doctor`'s probes, through the default `https` / `http`
+// agents; every `fetch` to a host other than loopback routes itself): 'off' (the environment's proxy, a desktop
+// app's run, a system without proxy settings to read), 'routed' (the global
+// agents follow the system proxy) or 'bun' (no tunnel: a request the system
+// would send through a proxy is not sent).
+let installed = { mode: 'off' };
+// The system proxy as read for this round: one sync (the background service
+// reads it again every 30 minutes) or one command. `trouble`: this round's
+// route to a server could not be worked out, or a tunnel through the system
+// proxy failed -- what the background service retries soon for.
+let round = null;
+
+const STOP_LABELS = Object.freeze({
+  pac: 'PAC', autoDiscovery: '自动发现', unreadable: '设置读不懂', bypassUnsure: '例外列表拿不准',
+  domainUnsure: '多份按域名生效的设置', scopedUnsure: '只在部分网络上开着', bun: 'Bun 下跟不了',
+});
+
+/**
+ * The error a request fails with when the system proxy's route for it cannot
+ * be worked out: `code` 'EPROXYUNRESOLVED', `stop`, `cause` (the Chinese
+ * clause the sync prints) and a message with the remedy.
+ */
+export function proxyUnresolvedError(stop) {
+  const cause = `读不到系统代理（${STOP_LABELS[stop] ?? STOP_LABELS.unreadable}）的线路`;
+  const remedy = stop === 'pac' ? '可在终端设置 HTTPS_PROXY，或先打开代理软件' : '可在终端设置 HTTPS_PROXY';
+  return Object.assign(new Error(`${cause}，没有连接服务器；${remedy}`), { code: 'EPROXYUNRESOLVED', stop, cause });
+}
+
+const isLoopback = host => {
+  const name = String(host).toLowerCase().replace(/^\[|\]$/g, '');
+  return name === 'localhost' || name.endsWith('.localhost') || name === '::1' || (net.isIPv4(name) && name.startsWith('127.'));
+};
+
+/**
+ * A new round reads the system proxy again on its next request (a sync calls
+ * this first): settings, PAC script and answers, and no connection kept from
+ * the last round.
+ */
+export function beginSystemProxyRound() {
+  round = null;
+  resetPacRound();
+  installed.uninstall?.flush?.();
+}
+
+/**
+ * Whether this round's trouble was the system proxy: the route to a server
+ * could not be worked out, or a tunnel through the system proxy failed (the
+ * proxy tool not running yet). Kept whatever the sync finally reports (a held
+ * Codex, a settings outage).
+ */
+export function systemProxyRoundTrouble() {
+  return Boolean(round?.trouble);
+}
+
+const currentRound = (systemProxy, env) => (round ??= { settings: systemProxy({ env }), trouble: false });
+
+/**
+ * Turns on the system-proxy route for the rest of the process, once at start
+ * (`run()` in index.js, after `setupEnvProxy()`), for a terminal or the
+ * background service without proxy variables on macOS / Windows (or with the
+ * `VIBE_USAGE_SYSTEM_PROXY` test hook). Each request is routed when it
+ * connects, by the settings of the current round: loopback always direct;
+ * none, a host surely on the bypass list or a PAC answer of DIRECT direct; a
+ * fixed proxy or a PAC answer through `proxy-tunnel.js`; anything that cannot
+ * be worked out fails with `proxyUnresolvedError()` and is not sent. A proxy
+ * that is set but not running fails like any network failure, never direct.
+ * Desktop apps hand their proxy over as variables and are left alone. Under
+ * Bun nothing is installed; `systemProxyServerBlock()` keeps our server's
+ * requests from going direct where the system would proxy them.
+ */
+export function setupSystemProxy({
+  env = process.env, versions = process.versions, platform = process.platform,
+  systemProxy = systemProxySettings, install = installRoutedTunnel,
+} = {}) {
+  installed.uninstall?.();
+  installed = { mode: 'off' };
+  round = null;
+  resetPacRound();
+  const hooked = Boolean(env.VIBE_USAGE_SYSTEM_PROXY?.trim());
+  if (platform !== 'darwin' && platform !== 'win32' && !hooked) return installed;
+  const { https, http } = chosenProxies(env);
+  if (https || http || isDesktopAppRun(env)) return installed;
+  const routeFor = (scheme, host) => {
+    if (isLoopback(host)) return { route: 'direct' };
+    const current = currentRound(systemProxy, env);
+    const hop = systemProxyRouteFor(scheme, host, current.settings);
+    if (hop.route === 'stop') current.trouble = true;
+    return hop;
+  };
+  if (versions.bun) {
+    installed = { mode: 'bun', routeFor };
+    return installed;
+  }
+  const uninstall = install({
+    route: (scheme, host) => {
+      const hop = routeFor(scheme, host);
+      if (hop.route === 'stop') throw proxyUnresolvedError(hop.reason);
+      return hop.route === 'proxy' ? hop.proxy : null;
+    },
+    onTunnelError: () => { currentRound(systemProxy, env).trouble = true; },
+  });
+  installed = { mode: 'routed', routeFor, uninstall: typeof uninstall === 'function' ? uninstall : undefined };
+  return installed;
+}
+
+/**
+ * Why a request to `url` (our server) cannot be sent this round, as a
+ * `proxyUnresolvedError()`, or null. Checked before the request, so a sync
+ * that cannot reach the server says why and does nothing else.
+ */
+export function systemProxyServerBlock(url) {
+  if (installed.mode === 'off') return null;
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return null;
+  }
+  const scheme = { 'https:': 'https', 'http:': 'http' }[target.protocol];
+  if (!scheme) return null;
+  const hop = installed.routeFor(scheme, target.hostname);
+  if (hop.route === 'stop') return proxyUnresolvedError(hop.reason);
+  if (installed.mode === 'bun' && hop.route === 'proxy') return proxyUnresolvedError('bun');
+  return null;
+}
+
+/** Test hook: undo `setupSystemProxy()`. */
+export function resetSystemProxyForTests() {
+  installed.uninstall?.();
+  installed = { mode: 'off' };
+  round = null;
+  resetPacRound();
 }
