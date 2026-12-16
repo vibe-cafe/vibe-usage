@@ -539,6 +539,12 @@ async function runSyncPasses({
       const result = await parse({
         extraRoots: extraRootList(config.extraRoots?.[source]),
         previousInfo: state.parserMeta?.[source],
+        // Existing target-scoped hashes distinguish shared credits from
+        // CLI tokens even on the first sync after an upgrade.
+        ...(source === 'kiro' ? {
+          previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('kiro|')),
+          uploadKey: b => bucketKey({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' }),
+        } : {}),
         magpie,
         ...(source === 'codex' ? {
           codexExtraHome: codexHome,

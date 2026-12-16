@@ -291,7 +291,11 @@ test('parse reads native ~/.kiro/sessions/cli/*.jsonl event streams', async () =
   ].join('\n') + '\n');
 
   const prevCliSessionsDir = process.env.KIRO_CLI_SESSIONS_DIR;
+  const prevCliDbPath = process.env.KIRO_CLI_DB_PATH;
+  const prevSessionsDir = process.env.KIRO_SESSIONS_DIR;
   process.env.KIRO_CLI_SESSIONS_DIR = cliDir;
+  process.env.KIRO_CLI_DB_PATH = join(root, 'missing.sqlite3');
+  process.env.KIRO_SESSIONS_DIR = join(root, 'missing-archives');
   try {
     const result = await parse();
     assert.equal(result.sessions.length, 0);
@@ -314,6 +318,8 @@ test('parse reads native ~/.kiro/sessions/cli/*.jsonl event streams', async () =
     }]);
   } finally {
     restoreEnv('KIRO_CLI_SESSIONS_DIR', prevCliSessionsDir);
+    restoreEnv('KIRO_CLI_DB_PATH', prevCliDbPath);
+    restoreEnv('KIRO_SESSIONS_DIR', prevSessionsDir);
     rmSync(root, { recursive: true, force: true });
   }
 });

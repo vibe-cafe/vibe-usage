@@ -1,6 +1,7 @@
 import {
   createReadStream,
   existsSync,
+  lstatSync,
   readFileSync,
   readdirSync,
   statSync,
@@ -9,6 +10,8 @@ import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { aggregateToBuckets } from './aggregate.js';
+import { estimateKiroInput } from './kiro-context.js';
+import { readKiroV3Sessions } from './kiro-v3.js';
 import { queryDbJsonSnapshotOnLock, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
 
 const KIRO_AGENT_RELATIVE = join('User', 'globalStorage', 'kiro.kiroagent');
@@ -80,11 +83,18 @@ export function getKiroUserPath() {
   return existsSync(def) ? def : null;
 }
 
+// Optional stores may not be installed. A permissions or I/O error, unlike
+// ENOENT, must not look like an empty history and enable a different source.
+function optionalStorePath(path) {
+  // A dangling link still denotes an installed store: let the read fail.
+  return lstatSync(path, { throwIfNoEntry: false }) ? path : null;
+}
+
 export function getKiroCliDbPath() {
   const explicit = process.env.KIRO_CLI_DB_PATH?.trim();
   if (explicit) {
     const r = resolve(explicit);
-    return existsSync(r) ? r : null;
+    return optionalStorePath(r);
   }
   let def;
   if (process.platform === 'darwin') {
@@ -95,17 +105,17 @@ export function getKiroCliDbPath() {
   } else {
     def = join(homedir(), '.local', 'share', 'kiro-cli', 'data.sqlite3');
   }
-  return existsSync(def) ? def : null;
+  return optionalStorePath(def);
 }
 
 export function getKiroSessionsDir() {
   const explicit = process.env.KIRO_SESSIONS_DIR?.trim();
   if (explicit) {
     const r = resolve(explicit);
-    return existsSync(r) ? r : null;
+    return optionalStorePath(r);
   }
   const def = join(homedir(), '.kiro_sessions');
-  return existsSync(def) ? def : null;
+  return optionalStorePath(def);
 }
 
 // Native Kiro CLI session event streams: ~/.kiro/sessions/cli/*.jsonl
@@ -113,10 +123,10 @@ export function getKiroCliSessionsDir() {
   const explicit = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
   if (explicit) {
     const r = resolve(explicit);
-    return existsSync(r) ? r : null;
+    return optionalStorePath(r);
   }
   const def = join(homedir(), '.kiro', 'sessions', 'cli');
-  return existsSync(def) ? def : null;
+  return optionalStorePath(def);
 }
 
 function queryOptionalDb(dbPath, sql) {
@@ -124,7 +134,7 @@ function queryOptionalDb(dbPath, sql) {
     return queryDbJsonSnapshotOnLock(dbPath, sql, { tempPrefix: 'vibe-usage-kiro-' });
   } catch (err) {
     const msg = err && typeof err.message === 'string' ? err.message : '';
-    if (/no such table|no such column/i.test(msg)) return [];
+    if (/no such table/i.test(msg)) return [];
     throw err;
   }
 }
@@ -333,70 +343,48 @@ export function conversationsToEstimateEntries(conversations) {
 
 function readArchivedConversations(sessionsDir) {
   if (!sessionsDir) return [];
-  let files;
-  try {
-    files = readdirSync(sessionsDir).filter(f => f.endsWith('.json'));
-  } catch {
-    return [];
-  }
   const conversations = [];
-  for (const file of files) {
-    try {
-      const obj = JSON.parse(readFileSync(join(sessionsDir, file), 'utf-8'));
-      if (obj?.conversation_id && obj?.value) conversations.push(obj);
-    } catch {
-      // skip malformed archives
-    }
+  for (const file of readdirSync(sessionsDir)) {
+    if (!file.endsWith('.json')) continue;
+    const obj = JSON.parse(readFileSync(join(sessionsDir, file), 'utf-8'));
+    if (obj?.conversation_id && obj?.value) conversations.push(obj);
   }
   return conversations;
 }
 
 function readCliDbConversations(dbPath) {
   if (!dbPath) return [];
+  const db = statSync(dbPath);
+  // SQLite treats a truncated zero-byte database as a fresh empty one.
+  if (!db.isFile() || !db.size) throw new Error('incomplete session database');
   const conversations = [];
   for (const row of queryOptionalDb(
     dbPath,
     'SELECT conversation_id, key as cwd, created_at, updated_at, value FROM conversations_v2',
   )) {
-    try {
-      conversations.push({
-        conversation_id: row.conversation_id,
-        cwd: row.cwd || 'unknown',
-        created_at: Number(row.created_at) || 0,
-        updated_at: Number(row.updated_at) || 0,
-        value: JSON.parse(row.value),
-      });
-    } catch {
-      // skip malformed conversations
-    }
+    conversations.push({
+      conversation_id: row.conversation_id,
+      cwd: row.cwd || 'unknown',
+      created_at: Number(row.created_at) || 0,
+      updated_at: Number(row.updated_at) || 0,
+      value: JSON.parse(row.value),
+    });
   }
 
   for (const row of queryOptionalDb(dbPath, 'SELECT key as cwd, value FROM conversations')) {
-    try {
-      const data = JSON.parse(row.value);
-      const conversationId = data?.conversation_id;
-      if (!conversationId) continue;
-      const { createdAt, updatedAt } = extractConversationTimes(data);
-      conversations.push({
-        conversation_id: conversationId,
-        cwd: row.cwd || 'unknown',
-        created_at: createdAt,
-        updated_at: updatedAt,
-        value: data,
-      });
-    } catch {
-      // skip malformed conversations
-    }
+    const data = JSON.parse(row.value);
+    const conversationId = data?.conversation_id;
+    if (!conversationId) continue;
+    const { createdAt, updatedAt } = extractConversationTimes(data);
+    conversations.push({
+      conversation_id: conversationId,
+      cwd: row.cwd || 'unknown',
+      created_at: createdAt,
+      updated_at: updatedAt,
+      value: data,
+    });
   }
   return conversations;
-}
-
-function readCliEstimateEntries() {
-  const conversations = [
-    ...readArchivedConversations(getKiroSessionsDir()),
-    ...readCliDbConversations(getKiroCliDbPath()),
-  ];
-  return conversationsToEstimateEntries(conversations);
 }
 
 // ---------------------------------------------------------------------------
@@ -443,24 +431,42 @@ function getKiroCliSystemOverheadTokens() {
 function loadCliSessionMeta(sessionsDir, sessionId) {
   try {
     const d = JSON.parse(readFileSync(join(sessionsDir, `${sessionId}.json`), 'utf-8'));
+    const modelInfo = d?.session_state?.rts_model_state?.model_info;
+    const turns = d?.session_state?.conversation_metadata?.user_turn_metadatas;
+    const snapshots = new Map();
+    for (const turn of Array.isArray(turns) ? turns : []) {
+      const ids = turn?.message_ids;
+      if (!Array.isArray(ids) || ids.length < 2 || !ids[0] || !ids.at(-1)) continue;
+      // This is a turn-level summary. The final percentage applies to the
+      // last response, not retroactively to every tool call in the turn.
+      snapshots.set(ids.at(-1), {
+        promptId: ids[0],
+        model: turn.model,
+        usagePercentage: turn.final_context_usage_percentage ??
+          (turn.total_request_count === 1 ? turn.context_usage_percentage : null),
+        contextWindowTokens: turn.context_window_tokens,
+      });
+    }
     return {
       cwd: (d && typeof d.cwd === 'string' && d.cwd) || 'unknown',
-      model: d?.session_state?.rts_model_state?.model_info?.model_id || null,
+      model: modelInfo?.model_id || null,
+      snapshots,
     };
-  } catch {
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
     return { cwd: 'unknown', model: null };
   }
 }
 
 async function readCliSessionEntries(sessionsDir, fileName) {
   const sessionId = fileName.replace(/\.jsonl$/, '');
-  const { cwd, model: metaModel } = loadCliSessionMeta(sessionsDir, sessionId);
+  const { cwd, model: metaModel, snapshots } = loadCliSessionMeta(sessionsDir, sessionId);
   const filePath = join(sessionsDir, fileName);
 
-  let mtime;
-  try { mtime = statSync(filePath).mtime; } catch { mtime = new Date(); }
+  const { mtime } = statSync(filePath);
 
   const events = [];
+  const promptIds = [];
   const rl = createInterface({
     input: createReadStream(filePath, { encoding: 'utf-8' }),
     crlfDelay: Infinity,
@@ -468,19 +474,31 @@ async function readCliSessionEntries(sessionsDir, fileName) {
   for await (const raw of rl) {
     const line = raw.trim();
     if (!line) continue;
-    try { events.push(JSON.parse(line)); } catch { /* skip malformed line */ }
+    try {
+      const event = JSON.parse(line);
+      if (event?.kind === 'Prompt') promptIds.push(event.data?.message_id);
+      events.push(event);
+    } catch {
+      // Still estimate readable v2 calls, but don't infer a cross-store join.
+      promptIds.push(null);
+    }
   }
 
-  return cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime });
+  const entries = cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime, snapshots });
+  if (!entries.length && promptIds.includes(null)) throw new Error('incomplete v2 stream');
+  return { entries, promptIds: entries.length ? promptIds : [] };
 }
 
 // Pure state machine over a Kiro CLI session's ordered events. Exposed for tests.
-export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fallbackTimestamp = null } = {}) {
+export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fallbackTimestamp = null, snapshots } = {}) {
   const entries = [];
   let curTs = null;      // Date from the enclosing Prompt (epoch seconds)
   let cumulative = 0;    // running conversation context, re-sent every turn
   let pendingInput = 0;  // fresh input accumulated since the last assistant turn
   let curModel = model;
+  let promptId;
+  let promptTimestamp;
+  let previousContext;
 
   for (const ev of events) {
     const data = ev?.data;
@@ -488,8 +506,11 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
     const content = Array.isArray(data.content) ? data.content : [];
 
     if (ev.kind === 'Prompt') {
+      promptId = data.message_id;
       const ts = data.meta?.timestamp;
-      if (typeof ts === 'number' && ts > 0) curTs = new Date(ts * 1000);
+      // A fallback timestamp can bucket an undated call, not date its window.
+      promptTimestamp = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : null;
+      if (promptTimestamp) curTs = promptTimestamp;
       for (const item of content) {
         pendingInput += item?.kind === 'image' ? IMAGE_TOKENS : estTokens(item?.data);
       }
@@ -514,12 +535,13 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
         }
       }
 
-      const inputTokens = pendingInput;
-      // Each request re-sends the whole prior conversation (cache read) plus the
-      // optional per-call system-prompt/tool-schema overhead.
-      const cachedInputTokens = cumulative + getKiroCliSystemOverheadTokens();
+      const snapshot = snapshots?.get(data.message_id);
+      const matched = snapshot && snapshot.promptId === promptId && snapshot.model === curModel;
+      previousContext = estimateKiroInput(matched ? snapshot : null, curModel, previousContext,
+        pendingInput, cumulative, getKiroCliSystemOverheadTokens(), promptTimestamp);
+      const { inputTokens, cachedInputTokens, calibrated } = previousContext;
 
-      if (inputTokens > 0 || output > 0 || reasoning > 0) {
+      if (inputTokens > 0 || output > 0 || reasoning > 0 || calibrated) {
         entries.push({
           source: 'kiro',
           model: curModel || ESTIMATE_MODEL,
@@ -534,35 +556,28 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
 
       // Grow the running context: fresh input + everything generated this turn,
       // including the thinking signature (it persists in history and is re-sent).
-      cumulative += inputTokens + output + reasoning + signatureTokens;
+      cumulative += pendingInput + output + reasoning + signatureTokens;
       pendingInput = 0;
     } else if (ev.kind === 'Compaction') {
       cumulative = estTokens(data.summary);
       pendingInput = 0;
+      previousContext = { model: previousContext?.model };
     }
   }
 
   return entries;
 }
 
-async function readCliSessionStreamEntries() {
-  const dir = getKiroCliSessionsDir();
-  if (!dir) return [];
-  let files;
-  try {
-    files = readdirSync(dir).filter(f => f.endsWith('.jsonl'));
-  } catch {
-    return [];
+async function readCliSessionStreamEntries(dir) {
+  const sessions = new Map();
+  if (!dir) return sessions;
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    const session = await readCliSessionEntries(dir, name);
+    // Even a prompt-only file is not proof of an independent v3 session.
+    sessions.set(name.slice(0, -6), session);
   }
-  const entries = [];
-  for (const file of files) {
-    try {
-      for (const entry of await readCliSessionEntries(dir, file)) entries.push(entry);
-    } catch {
-      // skip unreadable / concurrently rotated session
-    }
-  }
-  return entries;
+  return sessions;
 }
 
 function parseLogTimestamp(raw) {
@@ -600,8 +615,9 @@ function numberFrom(...values) {
 
 function maxNumberFrom(...values) {
   const nums = values
-    .map(value => Number(value))
-    .filter(Number.isFinite);
+    .filter(value => typeof value === 'number' || (typeof value === 'string' && value.trim()))
+    .map(Number)
+    .filter(n => Number.isFinite(n) && n >= 0);
   if (nums.length === 0) return null;
   return Math.max(...nums);
 }
@@ -743,43 +759,101 @@ function parseLegacyTokens(base) {
   return rowsToLegacyEntries(rows);
 }
 
-export async function parse() {
-  // 1. Official Kiro CLI native event streams (~/.kiro/sessions/cli/*.jsonl).
-  //    This is where the shipping CLI actually records conversations; the
-  //    conversations_v2 DB path below is empty on those installs.
-  const streamEntries = await readCliSessionStreamEntries();
-  if (streamEntries.length > 0) {
-    return { buckets: aggregateToBuckets(streamEntries), sessions: [] };
+function readFailure(store) {
+  // `skipped` prevents state pruning, not upload. Don't send partial totals,
+  // v3 copies of shipped calls, or newly exposed archive paths during a gap.
+  return { buckets: [], sessions: [], skipped: true, warnings: [`kiro: failed to read the ${store}.`] };
+}
+
+function withholdUpload(reason) {
+  return { buckets: [], sessions: [], skipped: true, warnings: [`kiro: upload withheld: ${reason}.`] };
+}
+
+async function readCredits() {
+  const userPath = getKiroUserPath();
+  const snapshots = userPath ? await readUsageSnapshots(userPath) : [];
+  // null: no IDE readings. []: valid readings, but no whole credit yet.
+  // Uploading v3 estimates in the latter case would lock out future credits.
+  return snapshots.length ? snapshotsToCreditEntries(snapshots) : null;
+}
+
+export async function parse({ previousBucketKeys = [], uploadKey } = {}) {
+  // IDE snapshots cover the whole account, not just IDE calls. Stick to one
+  // unit for this upload target, even through rotation of the active log.
+  if (previousBucketKeys.some(key => key.startsWith(`kiro|${CREDIT_MODEL}|`))) {
+    const credits = await readCredits();
+    if (!credits?.length) return withholdUpload('no whole-credit delta available');
+    return { buckets: aggregateToBuckets(credits), sessions: [] };
   }
 
-  // 2. Kiro CLI conversations DB / archived snapshots (other CLI variants).
+  const override = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
+  const sessionRoot = override ? resolve(override) : join(homedir(), '.kiro', 'sessions');
+  let sessions;
   try {
-    const estimateEntries = readCliEstimateEntries();
-    if (estimateEntries.length > 0) {
-      return { buckets: aggregateToBuckets(estimateEntries), sessions: [] };
+    const v2Dir = getKiroCliSessionsDir();
+    sessions = await readCliSessionStreamEntries(v2Dir);
+    if (override && v2Dir) {
+      const nested = optionalStorePath(join(v2Dir, 'cli'));
+      for (const [id, session] of await readCliSessionStreamEntries(nested)) {
+        if (!sessions.has(id)) sessions.set(id, session);
+      }
     }
+  } catch {
+    return readFailure('v2 session store');
+  }
+  const v3 = await readKiroV3Sessions(sessionRoot, estTokens, IMAGE_TOKENS, getKiroCliSystemOverheadTokens(), sessions);
+  const native = Array.from(sessions.values()).flatMap(session => session.entries);
+  if (native.length && !v3.size) return { buckets: aggregateToBuckets(native), sessions: [] };
+
+  let conversations;
+  try {
+    conversations = readArchivedConversations(getKiroSessionsDir());
+  } catch {
+    return readFailure('session archive');
+  }
+  try {
+    conversations = conversations.concat(readCliDbConversations(getKiroCliDbPath()));
   } catch (err) {
     if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Kiro CLI');
-    throw err;
+    return readFailure('legacy session database');
   }
 
-  const userPath = getKiroUserPath();
-  if (!userPath) return { buckets: [], sessions: [] };
-
-  const snapshots = await readUsageSnapshots(userPath);
-  const entries = snapshotsToCreditEntries(snapshots);
-  if (entries.length > 0) {
-    return { buckets: aggregateToBuckets(entries), sessions: [] };
+  // Preserve the pre-v3 priority: v2 > SQLite/archive > shared credits.
+  // If we already sent tokens, never add shared credits in a later sync.
+  const entries = native.length ? native : conversationsToEstimateEntries(conversations);
+  const archiveFallback = !native.length && entries.length > 0;
+  if (!entries.length && !previousBucketKeys.length) {
+    const credits = await readCredits();
+    if (credits !== null) return { buckets: aggregateToBuckets(credits), sessions: [] };
+  }
+  const legacyIds = new Set(conversations.filter(c => c.value?.history?.length).map(c => c.conversation_id));
+  for (const [id, calls] of v3) {
+    if (legacyIds.has(id)) continue;
+    for (const entry of calls) entries.push(entry);
+  }
+  if (entries.length) {
+    const buckets = aggregateToBuckets(entries);
+    // An empty or prompt-only v2 store could be a temporary truncation.
+    // Don't expose archive projects if we can no longer reproduce old keys.
+    // A new empty placeholder alone must not stop independent v3 uploads.
+    if (archiveFallback && sessions.size && previousBucketKeys.length) {
+      const keys = new Set(uploadKey ? buckets.map(uploadKey) : []);
+      if (previousBucketKeys.some(key => !keys.has(key))) {
+        return withholdUpload('prior token keys cannot be reproduced');
+      }
+    }
+    return { buckets, sessions: [] };
   }
 
   // Keep old token telemetry available for explicit debugging, but do not use
   // it by default: it is not Kiro's billing source and causes false model rows.
-  if (process.env.VIBE_USAGE_KIRO_LEGACY_TOKENS === '1') {
+  if (process.env.VIBE_USAGE_KIRO_LEGACY_TOKENS === '1' && getKiroUserPath()) {
     const base = getKiroBasePath();
-    if (!base) return { buckets: [], sessions: [] };
-    const legacyEntries = parseLegacyTokens(base);
-    return { buckets: aggregateToBuckets(legacyEntries), sessions: [] };
+    const legacyEntries = base ? parseLegacyTokens(base) : [];
+    if (legacyEntries.length) return { buckets: aggregateToBuckets(legacyEntries), sessions: [] };
   }
+
+  if (previousBucketKeys.length) return withholdUpload('no token history available');
 
   // state.vscdb contains only the latest cumulative credit snapshot. The parser
   // stays stateless, so a single cumulative point cannot be uploaded as a bucket
