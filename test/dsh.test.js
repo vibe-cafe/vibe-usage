@@ -465,7 +465,9 @@ test('DSH attributes DS Bot sessions to their Bot name', { skip: !hasBuiltinZstd
       },
     }));
     const previousHome = process.env.DSH_HOME;
+    const previousBotProjects = process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
     process.env.DSH_HOME = home;
+    process.env.VIBE_USAGE_DSH_BOT_PROJECTS = '1';
     try {
       writeSession(sessions, 'proj-bot', 'session-bot-main', withSeq([
         sessionRecord('session-bot-main', '/home/me/.dsh/bot/workspace'),
@@ -481,6 +483,8 @@ test('DSH attributes DS Bot sessions to their Bot name', { skip: !hasBuiltinZstd
     } finally {
       if (previousHome === undefined) delete process.env.DSH_HOME;
       else process.env.DSH_HOME = previousHome;
+      if (previousBotProjects === undefined) delete process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
+      else process.env.VIBE_USAGE_DSH_BOT_PROJECTS = previousBotProjects;
     }
   });
 });

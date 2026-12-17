@@ -235,6 +235,11 @@ function isPromptSource(source) {
  * the state file (current Bot sessions only) and never fails the DSH parser.
  */
 function loadDshBotProjects() {
+  // Project names feed the upload keys. Turning a Bot's whole existing history
+  // from `workspace` into its Bot name creates a parallel set of server rows
+  // (the server keeps both projects), so do not change it during a normal
+  // upgrade; enable only together with a reset/re-upload of the machine.
+  if (!process.env.VIBE_USAGE_DSH_BOT_PROJECTS) return null;
   const botDir = join(getDshHome(), 'bot');
   const statePath = join(botDir, 'state.json');
   const dbPath = join(botDir, 'usage.sqlite');
