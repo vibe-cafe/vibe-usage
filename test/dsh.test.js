@@ -439,6 +439,56 @@ test('DSH ignores plugin-sourced user messages and assistant-only sessions', { s
   });
 });
 
+test('DSH counts DS Bot bot prompts as prompts and uses step/start as the reply start', { skip: !hasBuiltinZstd }, async () => {
+  await withDshSessions(async (sessions) => {
+    writeSession(sessions, 'proj-bot', 'session-bot', withSeq([
+      sessionRecord('session-bot', '/home/me/.dsh/bot/workspace'),
+      userRecord(1700000000000, 'bot'),
+      { type: 'step/start', time: 1700000040000, data: { turn: 1, step: 1 } },
+      assistantRecord(1700000050000, 'model-a', { inputTokens: 5, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0 }),
+    ]), true);
+
+    const result = await parse();
+    assert.equal(result.sessions.length, 1);
+    assert.equal(result.sessions[0].activeSeconds, 10);
+    assert.equal(result.sessions[0].project, 'workspace');
+  });
+});
+
+test('DSH attributes DS Bot sessions to their Bot name', { skip: !hasBuiltinZstd }, async () => {
+  await withDshSessions(async (sessions) => {
+    const home = join(sessions, '..');
+    mkdirSync(join(home, 'bot'), { recursive: true });
+    writeFileSync(join(home, 'bot', 'state.json'), JSON.stringify({
+      bots: {
+        'session-bot-id': { id: 'session-bot-id', name: '测试 Bot', sessionId: 'session-bot-main' },
+      },
+    }));
+    const previousHome = process.env.DSH_HOME;
+    const previousBotProjects = process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
+    process.env.DSH_HOME = home;
+    process.env.VIBE_USAGE_DSH_BOT_PROJECTS = '1';
+    try {
+      writeSession(sessions, 'proj-bot', 'session-bot-main', withSeq([
+        sessionRecord('session-bot-main', '/home/me/.dsh/bot/workspace'),
+        userRecord(1700000000000, 'bot'),
+        assistantRecord(1700000010000, 'model-a', { inputTokens: 5, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0 }),
+      ]), true);
+
+      const result = await parse();
+      assert.equal(result.buckets.length, 1);
+      assert.equal(result.buckets[0].project, '测试 Bot');
+      assert.equal(result.sessions.length, 1);
+      assert.equal(result.sessions[0].project, '测试 Bot');
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = previousHome;
+      if (previousBotProjects === undefined) delete process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
+      else process.env.VIBE_USAGE_DSH_BOT_PROJECTS = previousBotProjects;
+    }
+  });
+});
+
 test('DSH replies are timed with their own output tokens', async () => {
   // Model time: from the request to the reply, at most 30 s + output / 20
   // per second (aggregate.js replySpan()). Output includes reasoning.
