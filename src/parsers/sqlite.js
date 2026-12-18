@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -17,15 +17,24 @@ const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
  * directory and breaks the promise that reads leave the source untouched, so
  * those databases are read through a disposable snapshot instead.
  */
+function resolveDatabasePath(dbPath) {
+  try {
+    return realpathSync(dbPath);
+  } catch {
+    return dbPath;
+  }
+}
+
 function isWalWithoutWal(dbPath) {
+  const realPath = resolveDatabasePath(dbPath);
   let fd;
   try {
-    fd = openSync(dbPath, 'r');
+    fd = openSync(realPath, 'r');
     const header = Buffer.alloc(20);
     if (readSync(fd, header, 0, 20, 0) < 20) return false;
     if (header.toString('latin1', 0, 16) !== SQLITE_HEADER_MAGIC) return false;
     const walMode = header[18] === 2 || header[19] === 2;
-    return walMode && !existsSync(`${dbPath}-wal`);
+    return walMode && !existsSync(`${realPath}-wal`);
   } catch {
     return false;
   } finally {
@@ -35,11 +44,12 @@ function isWalWithoutWal(dbPath) {
 
 function withDisposableSnapshot(dbPath, tempPrefix, fn) {
   const snapshotDir = mkdtempSync(join(tmpdir(), tempPrefix || 'vibe-usage-sqlite-'));
-  const queryPath = join(snapshotDir, basename(dbPath));
+  const sourcePath = resolveDatabasePath(dbPath);
+  const queryPath = join(snapshotDir, basename(sourcePath));
   try {
-    copyFileSync(dbPath, queryPath);
+    copyFileSync(sourcePath, queryPath);
     for (const suffix of ['-shm', '-wal']) {
-      const companion = `${dbPath}${suffix}`;
+      const companion = `${sourcePath}${suffix}`;
       if (existsSync(companion)) copyFileSync(companion, `${queryPath}${suffix}`);
     }
     return fn(queryPath);

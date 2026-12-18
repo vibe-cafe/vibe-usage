@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { delimiter, join } from 'node:path';
 
 import {
   queryDbJson,
+  queryDbJsonSnapshot,
   withNodeSqlite,
   withNodeSqliteSnapshotOnLock,
 } from '../src/parsers/sqlite.js';
@@ -55,18 +56,29 @@ async function createPlainDb(dbPath) {
   }
 }
 
-function canDisableNodeSqlite() {
-  const probe = spawnSync(process.execPath, [
+let nodeSqliteDisableArgs;
+
+function disableNodeSqliteArgs() {
+  if (nodeSqliteDisableArgs !== undefined) return nodeSqliteDisableArgs;
+  const withFlag = spawnSync(process.execPath, [
     '--no-experimental-sqlite',
     '-e',
     "try{require('node:sqlite');process.exit(1)}catch{process.exit(0)}",
   ]);
-  if (probe.status === 0) return true;
+  if (withFlag.status === 0) {
+    nodeSqliteDisableArgs = ['--no-experimental-sqlite'];
+    return nodeSqliteDisableArgs;
+  }
   const withoutFlag = spawnSync(process.execPath, [
     '-e',
     "try{require('node:sqlite');process.exit(1)}catch{process.exit(0)}",
   ]);
-  return withoutFlag.status === 0;
+  nodeSqliteDisableArgs = withoutFlag.status === 0 ? [] : null;
+  return nodeSqliteDisableArgs;
+}
+
+function canDisableNodeSqlite() {
+  return disableNodeSqliteArgs() !== null;
 }
 
 function runCliFallback(dir, dbPath, sql, { snapshot = false } = {}) {
@@ -99,7 +111,9 @@ function runCliFallback(dir, dbPath, sql, { snapshot = false } = {}) {
     FAKE_DB_PATH: dbPath,
     FAKE_SQL: sql,
   };
-  const result = spawnSync(process.execPath, ['--no-experimental-sqlite', scriptFile], {
+  const disableArgs = disableNodeSqliteArgs();
+  assert.ok(disableArgs, 'node:sqlite must be unavailable for the CLI fallback test');
+  const result = spawnSync(process.execPath, [...disableArgs, scriptFile], {
     encoding: 'utf-8',
     env,
   });
@@ -163,4 +177,31 @@ test('the sqlite3 CLI snapshot fallback stays writable on the disposable copy', 
   assert.equal(args.includes('-readonly'), false, `snapshot copy must not be opened with -readonly: ${JSON.stringify(args)}`);
   assert.equal(args[0], '-json');
   assert.notEqual(args[1], dbPath, 'snapshot reads must use the disposable copy');
+});
+
+
+test('SQLite reads and snapshots see WAL rows behind a symlinked database', { skip: process.platform === 'win32' || !hasNodeSqlite }, async (t) => {
+  const dir = tempDir(t, 'vibe-usage-sqlite-symlink-');
+  const realDir = join(dir, 'real');
+  mkdirSync(realDir);
+  const realDb = join(realDir, 'app.db');
+  const aliasDb = join(dir, 'alias.db');
+  const { DatabaseSync } = await import('node:sqlite');
+  const writer = new DatabaseSync(realDb);
+  try {
+    writer.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    writer.exec("CREATE TABLE usage (v TEXT); INSERT INTO usage VALUES ('base');");
+    writer.exec("INSERT INTO usage VALUES ('wal-only');");
+    assert.ok(existsSync(`${realDb}-wal`), 'the fixture keeps a WAL beside the target');
+    symlinkSync(realDb, aliasDb);
+
+    const direct = queryDbJson(aliasDb, 'SELECT v FROM usage ORDER BY v');
+    assert.deepEqual(direct.map((row) => row.v), ['base', 'wal-only']);
+
+    const snapshotted = queryDbJsonSnapshot(aliasDb, 'SELECT v FROM usage ORDER BY v');
+    assert.deepEqual(snapshotted.map((row) => row.v), ['base', 'wal-only']);
+    assert.equal(existsSync(`${aliasDb}-wal`), false, 'the symlink directory must not gain companion files');
+  } finally {
+    writer.close();
+  }
 });
