@@ -56,6 +56,11 @@ export function parserCacheEnabled() {
   return process.env.VIBE_USAGE_PARSER_CACHE !== '0';
 }
 
+// Let parsers skip collecting signatures and staging writes on older Node.
+export function parserCacheAvailable() {
+  return parserCacheEnabled() && Boolean(getNodeSqlite()?.DatabaseSync);
+}
+
 export function parserCachePath() {
   const base = process.env.VIBE_USAGE_CACHE_DIR?.trim()
     || join(homedir(), '.vibe-usage', 'cache');
@@ -248,7 +253,7 @@ export function saveSourceSnapshot(source, algoVersion, manifest, payload) {
   if (!manifest) return false;
   let serialized;
   try {
-    if (!parserCacheEnabled() || !getNodeSqlite()?.DatabaseSync) return false;
+    if (!parserCacheAvailable()) return false;
     serialized = JSON.stringify(payload);
   } catch {
     return false;
