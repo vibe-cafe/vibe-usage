@@ -5,6 +5,17 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from '../src/parsers/grok.js';
 
+test.beforeEach((t) => {
+  const cache = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-cache-'));
+  const previous = process.env.VIBE_USAGE_CACHE_DIR;
+  process.env.VIBE_USAGE_CACHE_DIR = cache;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_CACHE_DIR;
+    else process.env.VIBE_USAGE_CACHE_DIR = previous;
+    rmSync(cache, { recursive: true, force: true });
+  });
+});
+
 test('parse reads Grok session turn_completed usage and session timings', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-test-'));
   const sessionsDir = join(root, 'sessions');
