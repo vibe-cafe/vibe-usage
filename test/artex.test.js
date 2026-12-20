@@ -20,7 +20,7 @@ const mode = process.env.ARTEX_FIXTURE_MODE || 'ok';
 if (mode === 'fail') process.exit(1);
 const rowsFile = process.env.ARTEX_FIXTURE_ROWS_FILE;
 if (rowsFile && fs.existsSync(rowsFile)) {
-  const lines = fs.readFileSync(rowsFile, 'utf-8').split(/\r?\n/).filter(l => l.trim());
+  const lines = fs.readFileSync(rowsFile, 'utf-8').split(/\\r?\\n/).filter(l => l.trim());
   for (const line of lines) console.log(line);
 }
 process.exit(0);
