@@ -31,6 +31,7 @@ test.after(() => rmSync(scratch, { recursive: true, force: true }));
 // missing) and types/enums, checked against real reports below.
 const { WARNING_CODES: CODES } = await import('../src/warning-codes.js');
 const { SYNC_FAILURE_CODES: FAILURES } = await import('../src/sync-history.js');
+const { windowReasons } = await import('../src/window-guard.js');
 const { PROBE_ERRORS: PROBES } = await import('../src/doctor.js');
 const S = 'string';
 const N = 'number';
@@ -62,6 +63,10 @@ const LAST_SYNC = {
   warnings: { mapOf: N, keys: Object.keys(CODES) },
   error: oneOf(enumOf(...Object.keys(CODES)), null),
   serverDropped: N,
+  windowGuard: optional({
+    accepted: N, held: N, rejected: N, retainedHistory: optional(N),
+    reasons: { mapOf: N, keys: [...windowReasons] },
+  }),
 };
 const TOOL = {
   id: S, name: S, detected: B, extraRoots: N, uploaded: COUNTS, mergedInto: oneOf({ arrayOf: S }, null), lastSync: oneOf(LAST_SYNC, null),
@@ -229,6 +234,8 @@ function setupMachine(apiUrl) {
       historyEntry({
         id: 'b',
         tools: {
+          antigravity: { buckets: 12, sessions: 0,
+            windowGuard: { accepted: 2, held: 0, rejected: 0, retainedHistory: 9, reasons: {} } },
           codex: { buckets: 0, sessions: 0, skipped: true, indexing: { completed: 120, total: 400 } },
           'kimi-code': { buckets: 0, sessions: 0, skipped: true, warnings: { read_failed: 2 } },
           cursor: { buckets: 0, sessions: 0, skipped: true, warnings: { cursor_token_encrypted: 1 } },
@@ -303,6 +310,9 @@ test('doctor --json emits the versioned contract and reads nothing it may not', 
       assert.deepEqual(report.syncHistory.entries[1].failure, { code: 'server_error', status: 502 });
       assert.equal(report.syncHistory.entries[0].tools, undefined, 'tool details live under tools[]');
 
+      const ag = report.tools.find(tool => tool.id === 'antigravity');
+      assert.equal(ag.lastSync.windowGuard.retainedHistory, 9);
+      assert.deepEqual(ag.lastSync.warnings, {});
       const codex = report.tools.find(tool => tool.id === 'codex');
       assert.equal(codex.detected, true);
       assert.deepEqual(codex.uploaded, { buckets: 2, sessions: 1 });
@@ -351,6 +361,7 @@ test('doctor prints a pasteable text report with only fixed fields', async () =>
       assert.match(stdout, /MiniMax Code\s+未检测到数据目录 · 上次 0 buckets · 已跳过，结果不完整/);
       assert.doesNotMatch(stdout, /MiniMax Code[^\n]*正常/);
       assert.match(stdout, /Cindy\s+已检测 · 数据并入 Codex CLI \/ pi/);
+      assert.match(stdout, /Antigravity.*正常 · 云端保留了 9 个半小时的原有模型归属/);
       assert.match(stdout, /最近一次后台同步 \d{2}-\d{2} \d{2}:\d{2} 未记录结束/);
       assert.match(stdout, /Codex CLI\s+已检测 · 上次 0 buckets · 正在建立本地索引 120\/400 · 累计已上传 2 buckets \/ 1 sessions/);
       assert.match(stdout, /Kimi Code\s+未检测到数据目录 · 上次 0 buckets · 已跳过，结果不完整 · 读文件失败 ×2（read_failed）/);

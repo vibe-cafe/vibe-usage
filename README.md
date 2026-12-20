@@ -306,9 +306,21 @@ name, response model, matching step model or recognized numeric ID, in that
 order. Missing or conflicting evidence gives `unknown` and keeps the tokens.
 Changing models in a conversation no longer renames an unidentified call.
 
-Check `status` or `doctor` for **暂未更新的时间段** and the reason. An
-unfinished index or a recent call waiting for the ledger resumes on later
-syncs. Other holds report a failed or partially completed sync. Upgrade all
+Through 0.15.18, an unidentified Antigravity call could inherit the previous
+call's model. If correcting that history would shrink a row or leave an old
+row behind, the cloud keeps the original attribution for the entire half
+hour. This counts as a completed check. The CLI skips that half hour until
+local usage changes.
+`status` and `doctor` show how many half hours the cloud kept on the last sync.
+Any new usage in a half hour that still conflicts also stays off the server.
+In practice this affects the half hour in which you upgrade while using
+Antigravity. An explicit `reset` clears cloud data and re-uploads everything
+still in the local logs with the new attribution.
+
+For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
+reason. An unfinished index or a recent call waiting for the ledger resumes
+on later syncs. Other holds, including the same model conflicts for Magpie
+tools, report a failed or partially completed sync and retry. Upgrade all
 collectors and restart installed background services. An older collector
 cannot write protected rows. A server without the capability uses the prior
 attribution and local checks. No reset is needed to upgrade.

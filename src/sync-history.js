@@ -256,10 +256,10 @@ export function beginSyncRecord({ surface: defaultSurface = 'cli', now = () => D
     },
 
     noteWindow(source, status, code) {
-      if (finished || !['accepted', 'held', 'rejected'].includes(status)) return;
+      if (finished || !['accepted', 'held', 'rejected', 'retainedHistory'].includes(status)) return;
       const stats = tool(source).windowGuard ??= { accepted: 0, held: 0, rejected: 0, reasons: {} };
-      stats[status]++;
-      if (status !== 'accepted' && windowReasons.has(code)) {
+      stats[status] = count(stats[status]) + 1;
+      if ((status === 'held' || status === 'rejected') && windowReasons.has(code)) {
         stats.reasons[code] = count(stats.reasons[code]) + 1;
       }
     },
@@ -317,7 +317,7 @@ function versionOrNull(value) {
   return typeof value === 'string' && VERSION_RE.test(value) ? value : null;
 }
 
-function sanitizeTool(raw) {
+function sanitizeTool(source, raw) {
   if (!raw || typeof raw !== 'object') return null;
   const tool = { buckets: count(raw.buckets), sessions: count(raw.sessions) };
   if (raw.skipped === true) tool.skipped = true;
@@ -336,6 +336,7 @@ function sanitizeTool(raw) {
     const reasons = {};
     for (const code of windowReasons) if (count(stats.reasons?.[code])) reasons[code] = count(stats.reasons[code]);
     tool.windowGuard = { accepted: count(stats.accepted), held: count(stats.held), rejected: count(stats.rejected), reasons };
+    if (source === 'antigravity' && count(stats.retainedHistory)) tool.windowGuard.retainedHistory = stats.retainedHistory;
   }
   return tool;
 }
@@ -354,6 +355,10 @@ const reasonLabels = {
   rule_mismatch: '归属规则不匹配', codex_ultrafast_cut: 'Ultrafast 起点不匹配',
   invalid_window: '汇总数据无效', implausible: '用量超出合理范围', future_window: '时间超前',
 };
+
+export function retainedHistorySummary(stats) {
+  return stats?.retainedHistory ? `云端保留了 ${stats.retainedHistory} 个半小时的原有模型归属` : '';
+}
 
 export function windowSummary(stats) {
   if (!stats || !(stats.held + stats.rejected)) return '';
@@ -379,7 +384,7 @@ export function sanitizeSyncEntry(raw) {
   if (raw.tools && typeof raw.tools === 'object') {
     for (const [source, value] of Object.entries(raw.tools)) {
       if (!SOURCE_RE.test(source)) continue;
-      const tool = sanitizeTool(value);
+      const tool = sanitizeTool(source, value);
       if (tool) tools[source] = tool;
     }
   }

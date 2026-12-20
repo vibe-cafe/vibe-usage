@@ -19,7 +19,7 @@ import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } fr
 import { setupEnvProxy } from './env-proxy.js';
 import { setupSystemProxy } from './system-route.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
-import { readSyncHistory, windowSummary } from './sync-history.js';
+import { readSyncHistory, retainedHistorySummary, windowSummary } from './sync-history.js';
 
 function printSmallHeader() {
   console.log();
@@ -62,9 +62,12 @@ async function showStatus() {
     // The newest sync could not work out the system proxy's route to the
     // server (#261): say so, it is why nothing new arrived.
     const { entries } = readSyncHistory();
-    for (const { id } of TOOLS) {
+    for (const { id, name } of TOOLS) {
       const last = entries.find(e => e.tools[id] || (e.parsed && !e.pending.includes(id)));
-      const summary = windowSummary(last?.tools[id]?.windowGuard);
+      const stats = last?.tools[id]?.windowGuard;
+      const retained = retainedHistorySummary(stats);
+      if (retained) console.log(dimText(`  ${name} · ${retained}`));
+      const summary = windowSummary(stats);
       if (summary) console.log(warn('  ' + id + ' ' + summary));
     }
     if (entries[0]?.failure?.code === 'proxy_unresolved') {

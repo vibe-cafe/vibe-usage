@@ -23,7 +23,9 @@ import {
 import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
-import { commitWindow, guardSource, planWindows, readWindowSettings, receipts, windowKey } from './window-guard.js';
+import {
+  commitWindow, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
+} from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
 import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
@@ -524,7 +526,7 @@ async function runSyncPasses({
     if (seenWindows.has(key)) return;
     seenWindows.add(key);
     record.noteWindow(source, status, code);
-    if (status === 'accepted') return;
+    if (status === 'accepted' || status === 'retainedHistory') return;
     if (!['ledger_pending', 'indexing'].includes(code)) windowFailure = true;
     if (!windowIssues.has(source)) {
       record.noteWarning(source, 'upload_withheld');
@@ -1164,9 +1166,10 @@ async function runSyncPasses({
           const confirmed = receipts(windowGuard, result.windowGuard);
           for (const unit of units) {
             const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
-            noteWindow(unit, decision);
+            const retained = isRetainedHistory(unit.source, decision);
+            noteWindow(unit, retained ? { status: 'retainedHistory' } : decision);
             if (commitWindow(state, unit, decision)) batchStateChanged = true;
-            if (decision.status === 'accepted') markCommitted('w:' + unit.key);
+            if (decision.status === 'accepted' || retained) markCommitted('w:' + unit.key);
           }
         }
         for (const b of batch) {

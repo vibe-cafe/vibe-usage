@@ -435,8 +435,9 @@ on v1. Preserve the local migration rules above for legacy servers.
   cache creation 5m and 1h. Preserve raw quarter-hour starts for native Codex.
   Keep a DB window together, with at most 100 ids, normally 100 changes,
   1,000 changes for one large window, 4 MiB compressed and 8 MiB raw.
-- Validate the entire receipt before committing `applied` or `already_current`.
-  Retain every old hash and hold parser progress until confirmation. A removed
+- Validate the entire receipt before committing any window. Keep every old
+  hash and hold parser progress until `applied`, `already_current` or the
+  final Antigravity decision below. A removed
   key in a live window can send an empty delta. Fully vanished windows still
   prune locally on complete reads. Keys and hashes stay unchanged. Optional
   `state.windowRetries` maps hashed coordinates to target digest and retry mode
@@ -446,6 +447,22 @@ on v1. Preserve the local migration rules above for legacy servers.
   Fail after both passes for substantive holds or refusals. Waiting for the
   index or recent ledger entries is progress. Diagnostics use only counts
   and fixed codes in `docs/doctor-json.md`.
+- **Antigravity upgrade (approved 2026-12-20 by Hogan).** Through 0.15.18,
+  a call without model evidence could inherit the preceding call's model.
+  Since `ag-call-v1` covers all history, that difference can persist forever.
+  Only for `antigravity`, treat a validated `held` receipt with `retained_rows`
+  or `row_regression` as final. The server keeps the entire original half hour.
+  Replace the old local keys with the target hashes, clear its retry hint and
+  advance parser progress as for an accepted window. Compare it again only
+  when local usage changes. Count it separately in `windowGuard.retainedHistory`
+  for sync history, `status` and `doctor`. It adds no upload, hold, warning or
+  failure. The same codes for Magpie sources still fail and retry.
+  A later delta that omits a regressed row can receive `snapshot_mismatch`
+  or `missing_base` first. These still fail and trigger the usual full
+  comparison on the next sync.
+  New usage in a conflicting half hour also stays off the server, typically
+  only when Antigravity is in use during the upgrade. An explicit `reset`
+  clears cloud data and re-uploads available logs with per-call attribution.
 - A successful explicit reset rewinds registered server cuts and rebuilds
   an existing local Magpie cut as `none` on v1 even with a working daemon.
   Optional `state.rebuildMagpie` survives retries until settings are confirmed,
@@ -468,9 +485,10 @@ generation and each source's rule, enroll/check action and applicable cut,
 along with the window fields above. The proof contains no credentials,
 conversations, ledger rows, upstream addresses or call identifiers. Requests
 authenticate to our server with the existing key.
-(6) Other tools, sessions and activity keep syncing. Conflicting history
-remains visible at the old value with a per-tool explanation, including in
-quiet runs. See `test/window-guard*.test.js` and the parser and cache suites.
+(6) Other tools, sessions and activity keep syncing. Retained Antigravity
+history is visible in local diagnostics. Outstanding holds still get a
+per-tool explanation even in quiet runs. See `test/window-guard*.test.js`
+and the parser and cache suites.
 
 ## Kiki source proposal
 

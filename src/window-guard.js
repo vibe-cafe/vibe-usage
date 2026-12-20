@@ -244,8 +244,16 @@ export function receipts(request, reply) {
   return grouped;
 }
 
+// ag-call-v1 covers all history. A model borrowed by an older collector
+// cannot be reassigned on the server. Remember the local target so only a
+// change to that half hour triggers another comparison.
+export function isRetainedHistory(source, { status, code }) {
+  return source === 'antigravity' && status === 'held'
+    && (code === 'retained_rows' || code === 'row_regression');
+}
+
 export function commitWindow(state, unit, decision) {
-  if (decision.status === 'accepted') {
+  if (decision.status === 'accepted' || isRetainedHistory(unit.source, decision)) {
     for (const k of unit.old) delete state.buckets[k];
     for (const [k, h] of unit.hashes) state.buckets[k] = h;
     if (state.windowRetries) delete state.windowRetries[unit.retryKey];
