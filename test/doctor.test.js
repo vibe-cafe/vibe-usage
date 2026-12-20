@@ -361,7 +361,7 @@ test('doctor prints a pasteable text report with only fixed fields', async () =>
       assert.match(stdout, /MiniMax Code\s+未检测到数据目录 · 上次 0 buckets · 已跳过，结果不完整/);
       assert.doesNotMatch(stdout, /MiniMax Code[^\n]*正常/);
       assert.match(stdout, /Cindy\s+已检测 · 数据并入 Codex CLI \/ pi/);
-      assert.match(stdout, /Antigravity.*正常 · 云端沿用原有模型归属的时间段 9 个/);
+      assert.match(stdout, /Antigravity.*正常 · 云端沿用原值的时间段 9 个/);
       assert.match(stdout, /最近一次后台同步 \d{2}-\d{2} \d{2}:\d{2} 未记录结束/);
       assert.match(stdout, /Codex CLI\s+已检测 · 上次 0 buckets · 正在建立本地索引 120\/400 · 累计已上传 2 buckets \/ 1 sessions/);
       assert.match(stdout, /Kimi Code\s+未检测到数据目录 · 上次 0 buckets · 已跳过，结果不完整 · 读文件失败 ×2（read_failed）/);

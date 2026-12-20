@@ -209,7 +209,7 @@ for (const [before, after, code] of [
   const report = await doctor();
   assert.deepEqual(report.tools.find(tool => tool.id === ag).lastSync.windowGuard, history().tools[ag].windowGuard);
   assert.equal(report.tools.find(tool => tool.id === ag).uploaded.buckets, 2);
-  assert.match(renderDoctorText(report), /Antigravity.*云端沿用原有模型归属的时间段 1 个/);
+  assert.match(renderDoctorText(report), /Antigravity.*云端沿用原值的时间段 1 个/);
   assert.doesNotMatch(renderDoctorText(report), /暂未更新|部分完成|upload_withheld/);
   assert.ok(f.queries.every(q => q === '?hostname=machine&windowGuard=1'));
   assert.equal(await f.sync(), 0);
@@ -267,7 +267,7 @@ test('a permanent Antigravity split exits cleanly on upgrade and three more CLI 
   assert.doesNotMatch(stderr, /暂未更新|部分完成|同步未完成/);
   assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
   const { stdout } = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
-  assert.match(stdout, /Antigravity.*云端沿用原有模型归属的时间段 1 个/);
+  assert.match(stdout, /Antigravity.*云端沿用原值的时间段 1 个/);
   assert.match(stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
   assert.equal(history().uploaded.buckets, 0);
   assert.doesNotMatch(stdout, /暂未更新|! .*Antigravity/);

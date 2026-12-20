@@ -357,7 +357,7 @@ const reasonLabels = {
 };
 
 export function retainedHistorySummary(stats) {
-  return stats?.retainedHistory ? `云端沿用原有模型归属的时间段 ${stats.retainedHistory} 个` : '';
+  return stats?.retainedHistory ? `云端沿用原值的时间段 ${stats.retainedHistory} 个` : '';
 }
 
 export function windowSummary(stats) {
