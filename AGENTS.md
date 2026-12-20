@@ -1010,6 +1010,43 @@ Across 78 budgeted runs, zero returned `skipped` and the longest took 51.3 s. Ag
 
 For the reboot comparison, 0.15.13 (`0c73082`) first completed from the copied cache in 0.4 / 0.5 s. Upgrading and rebooting together gave uploadable data in run 1 and a complete index in run 9 on both runtimes. This misses the general first-run completion condition for a predecessor's cache. Once algorithm 9 had completed, both reboot runs finished in run 1, as in the pre-merge check.
 
+**Window guard, before merge (2026-12-20, #284, `50920420` → `37e9222b`).** The maintainer's cache was copied at 20:21 +08:00, with `v7`, `v8` and `v9` present. All configured homes and `~/.codex` alone were the same input (zero extra roots). Both versions read the same 5,162 rollout paths to their captured byte lengths (431 plain, 4,731 compressed), with independent writable caches, non-TTY, the default 45 s budget, an empty Magpie ledger and no local cut, and the registered Ultrafast cut `2026-11-18T09:30:00.000Z`. On v1, enrollment was enabled and Codex had no registered Magpie scope (`codexGuarded: false`). Node 24.24.0 was the Mac app's runtime. Node 22.19.0 was the local substitute for the Windows app's 22.23.1. Rebuilds and uncached references ran side by side across both versions and runtimes.
+
+Each entry gives one run's completed rollouts out of 5,162 and elapsed seconds (`count@s`). The complete column gives the final run's seconds. The reboot starts used the cache main completed from the current one, with every stat's device number shifted by 1,000.
+
+| Start | Node | Code | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
+|---|---:|---|---|---|---|---:|---:|
+| Current | 24 | main | — | — | — | 0.342 | 173 |
+| Current | 24 | #284 | — | — | — | 1.112 | 246 |
+| Current | 22 | main | — | — | — | 0.311 | 174 |
+| Current | 22 | #284 | — | — | — | 1.085 | 164 |
+| Without `v7` | 24 | main | — | — | — | 0.320 | 181 |
+| Without `v7` | 24 | #284 | — | — | — | 1.113 | 239 |
+| Without `v7` | 22 | main | — | — | — | 0.317 | 174 |
+| Without `v7` | 22 | #284 | — | — | — | 1.103 | 163 |
+| Without `v9` | 24 | main | 273@45.04, 323@47.92, 430@37.94 | 436@30.49, 445@41.73 | 1264@30.12, 2241@30.41, 3556@31.02, 3710@30.24, 3822@30.15, 3958@36.05, 4025@32.90, 4674@30.63 | 28.60 | 4292 |
+| Without `v9` | 24 | #284 | 273@45.04, 323@47.92, 430@37.94 | 436@30.50, 445@41.30 | 1259@30.10, 2208@30.11, 3556@31.71, 3710@30.36, 3819@30.11, 3958@36.01, 4025@33.16, 4654@30.38 | 29.06 | 4254 |
+| Without `v9` | 22 | main | 272@45.05, 323@47.99, 430@37.98 | 436@34.34, 440@33.24, 448@43.07 | 1459@30.21, 2561@30.29, 3602@30.33, 3711@30.19, 3885@30.31, 3958@30.63, 4030@30.38, 4628@30.10 | 29.46 | 2370 |
+| Without `v9` | 22 | #284 | 272@45.05, 323@47.98, 430@37.95 | 436@34.33, 440@33.72, 445@30.89 | 1143@30.10, 2003@31.07, 3351@30.29, 3673@30.44, 3722@30.92, 3947@30.91, 3978@30.19, 4090@32.21, 4860@30.29 | 17.72 | 2408 |
+| Simulated reboot | 24 | main | — | — | — | 0.329 | 161 |
+| Simulated reboot | 24 | #284 | — | — | — | 1.420 | 233 |
+| Simulated reboot | 22 | main | — | — | — | 0.308 | 174 |
+| Simulated reboot | 22 | #284 | — | — | — | 1.481 | 160 |
+| Empty | 24 | main | 187@46.97, 323@50.25, 430@37.99 | 436@37.11, 445@31.61 | 2742@30.09, 3739@30.11, 4004@30.18 | 27.52 | 4244 |
+| Empty | 24 | #284 | 187@46.97, 323@50.26, 430@38.00 | 436@37.12, 445@31.63 | 2749@30.09, 3740@30.94, 4008@30.09 | 26.74 | 4228 |
+| Empty | 22 | main | 187@47.04, 323@50.28, 430@37.97 | 436@41.44, 445@39.56 | 2713@30.10, 3940@30.09, 4139@30.08 | 15.40 | 2397 |
+| Empty | 22 | #284 | 187@47.04, 323@50.30, 430@37.96 | 436@40.98, 445@39.83 | 2710@30.12, 3939@30.13, 4135@30.08 | 15.46 | 2407 |
+| Uncached reference | 24 | main | — | — | — | 421.585 | 4184 |
+| Uncached reference | 24 | #284 | — | — | — | 421.593 | 3947 |
+| Uncached reference | 22 | main | — | — | — | 421.515 | 2462 |
+| Uncached reference | 22 | #284 | — | — | — | 421.519 | 2461 |
+
+Across 107 budgeted runs, zero returned `skipped` and the longest took 50.295 s. The upgrade completed in run 1 on both runtimes, with 5,159 header hits, 5,146 result hits and six raw rollout reads. Both reboot runs completed in run 1 without a raw rollout read. Removing `v7` made no material difference. Removing `v9` left neither version a compatible cache and required 14 / 15 runs on main and 14 / 16 on #284 (Node 24 / 22). Both versions completed from empty caches in nine runs on both runtimes.
+
+Every completed output matched all four uncached reads byte for byte, including row order, with 4,915 parser buckets, 5,149 sessions and 1,101,313,271 tokens. No partial run exceeded the complete result in any token field. Every run, including every empty-cache first run, matched the reference keys and hashes for all 22 of the day's upload buckets (9,433,989 tokens across 16 half hours, 15 closed) and all 53 sessions active that day.
+
+Against the copied `state.json` (3,559 Codex buckets, 5,147 sessions and 2,410 activity rows, projects hidden), both versions' first upgrade runs would send one changed bucket, two new sessions, one changed session and one changed activity row. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs four, with the same session changes and activity deferred until completion. Every series would send the same one bucket (498,446 tokens) and three sessions for the day on its first run, and no further changes for that day. No upload was performed. The machine had no Magpie participation, so this measurement covers the native Codex upgrade and candidate-cut path only.
+
 ## Development & Testing
 
 ```bash

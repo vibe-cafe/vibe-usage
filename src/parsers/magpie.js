@@ -52,6 +52,7 @@ function mayOverrideTier(model) {
   if (!concrete(model)) return true;
   if (model.includes('/')) return !/^(?:anthropic|claude|google|gemini)\//i.test(model);
   const id = bareModel(model).toLowerCase();
+  if (/^(?:(?:us|global)\.)?anthropic\.claude-/.test(id)) return false;
   return id === 'claude-unknown' || !/^(?:claude|gemini)-/.test(id);
 }
 

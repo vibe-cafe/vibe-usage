@@ -849,6 +849,10 @@ function priorityLedger(agent, model = 'actual') {
 
 for (const [source, model] of [
   ['claude-code', 'claude-sonnet-4-5'],
+  ['claude-code', 'claude-opus-4-6[1m]:xhigh'],
+  ['claude-code', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0'],
+  ['claude-code', 'global.anthropic.claude-sonnet-4-5-20250929-v1:0'],
+  ['claude-code', 'anthropic.claude-sonnet-4-5-20250929-v1:0'],
   ['claude-code', 'gemini-3-pro'],
   ['pi-coding-agent', 'anthropic/sonnet'],
   ['pi-coding-agent', 'google/flash'],
@@ -872,6 +876,9 @@ for (const [source, model, expected] of [
   ['pi-coding-agent', 'openai/actual', 'magpie/openai/actual-priority'],
   ['claude-code', 'actual', 'actual-priority'],
   ['claude-code', 'gpt-6.2-astra', 'gpt-6.2-astra-priority'],
+  ['claude-code', 'gpt-5.4:xhigh', 'gpt-5.4:xhigh-priority'],
+  ['claude-code', 'o3', 'o3-priority'],
+  ['claude-code', 'relay.anthropic.claude-sonnet-4-5', 'relay.anthropic.claude-sonnet-4-5-priority'],
   ['claude-code', undefined, 'magpie/openai/actual-priority'],
 ]) {
   test(source + ' waits for a late Priority row (' + (model ?? 'missing model') + ')', async t => {
