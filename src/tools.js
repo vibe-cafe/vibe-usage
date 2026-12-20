@@ -29,6 +29,16 @@ import { findOmpDataDirs, findPiDataDirs } from './pi-roots.js';
 import { findQoderDataDirs, getQoderProjectsDir } from './qoder-roots.js';
 import { findWorkbuddyDataDirs } from './workbuddy-roots.js';
 
+// ARTEX is an opt-in self-hosted service: there is no default on-disk store to
+// discover. `ARTEX_CONFIG` points at its config.json (preserved into the
+// background service); `VIBE_USAGE_ARTEX_CONFIG` is a test-only fixture override.
+export function getArtexConfigPath(env = process.env) {
+  const fixture = env.VIBE_USAGE_ARTEX_CONFIG?.trim();
+  const primary = env.ARTEX_CONFIG?.trim();
+  const raw = fixture || primary || '';
+  return raw && isAbsolute(raw) ? raw : null;
+}
+
 export function getAlmaDbPath(env = process.env, platform = process.platform, home = homedir()) {
   const pathImpl = platform === 'win32' ? win32 : posix;
   const override = env.VIBE_USAGE_ALMA_DB?.trim();
@@ -418,6 +428,15 @@ export const TOOLS = [
     id: 'alma',
     dataDir: getAlmaDbPath(),
     detectDataDirs: () => [getAlmaDbPath()].filter(existsSync),
+  },
+  {
+    name: 'ARTEX',
+    id: 'artex',
+    dataDir: getArtexConfigPath() ?? '',
+    detectDataDirs: () => {
+      const configPath = getArtexConfigPath();
+      return configPath && existsSync(configPath) ? [configPath] : [];
+    },
   },
   {
     name: 'Cindy',
