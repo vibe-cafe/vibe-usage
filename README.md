@@ -295,8 +295,10 @@ contains no credentials, conversations, call identifiers, upstream addresses
 or original ledger records. No extra service is contacted.
 
 Failed comparisons can leave a disposable digest and retry mode in
-`state.json`. After an explicit reset, a local flag keeps the Magpie rebuild
-pending across syncs if the ledger is missing or the rebuild is unfinished.
+`state.json`. After an explicit reset, a local flag keeps an unfinished
+Magpie rebuild pending across syncs. A missing ledger delays only half hours
+with calls that need it. Native calls and Pi replies with a concrete response
+model can still upload in other half hours.
 Local diagnostics keep counts and fixed reasons.
 
 With this protection, Antigravity assigns each database call its own display

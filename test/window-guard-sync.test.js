@@ -16,6 +16,7 @@ for (const key of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'A
 process.env.VIBE_USAGE_MAGPIE_TEST_FILE = join(home, 'ledger.jsonl');
 process.env.VIBE_USAGE_SYSTEM_PROXY = '0';
 const { parsers } = await import('../src/parsers/index.js');
+const { createMagpieContext } = await import('../src/parsers/magpie.js');
 const { runSync, DEFERRABLE_SOURCES } = await import('../src/sync.js');
 const { runReset } = await import('../src/reset.js');
 const { loadState, clearState } = await import('../src/state.js');
@@ -147,6 +148,8 @@ async function fixture(t) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const apiUrl = 'http://127.0.0.1:' + server.address().port;
   saveConfig({ hostname: 'machine', apiUrl, apiKey: 'vbu_fixture', magpieStartAt: 'none' });
+  // Keep CLI status lines out of node:test's output stream.
+  t.mock.method(console, 'log', () => {});
   const stderr = process.stderr.write;
   process.stderr.write = s => { f.stderr += s; return true; };
   t.after(() => {
@@ -589,10 +592,10 @@ function codexFiles(t) {
   mkdirSync(join(dir, 'sessions'));
   isolate(t, { CODEX_HOME: dir, VIBE_USAGE_CINDY_DIRS: join(dir, 'no-cindy'), VIBE_USAGE_CACHE_DIR: join(dir, 'cache') });
   parsers.codex = originals.codex;
-  const write = (id, timestamp, input, { fork, compressed, more = [] } = {}) => {
+  const write = (id, timestamp, input, { fork, compressed, more = [], provider = 'magpie', model = 'routed' } = {}) => {
     const rows = [{ type: 'session_meta', timestamp, payload: {
-      id, cwd: '/fixture/' + id, model_provider: 'magpie', forked_from_id: fork } },
-    { type: 'turn_context', timestamp, payload: { model: 'routed' } },
+      id, cwd: '/fixture/' + id, model_provider: provider, forked_from_id: fork } },
+    { type: 'turn_context', timestamp, payload: { model } },
     { type: 'token_usage_record', timestamp, payload: { response_id: id, usage: { input_tokens: input, output_tokens: 0 },
       thread_token_usage: { total_tokens: input } } }, ...more];
     const path = join(dir, 'sessions', id + '.jsonl' + (compressed ? '.zst' : ''));
@@ -649,18 +652,41 @@ test('an incomplete read and a pending index have independent inclusive bounds',
   assert.deepEqual(history().tools.codex.windowGuard.reasons, { incomplete_read: 1, indexing: 1 });
 });
 
-for (const mode of ['cold', 'v9', 'overlap']) {
-  test('first guarded sync with six pending Magpie histories: ' + mode, async t => {
+test('an empty rollout is ignored before cold header discovery', async t => {
+  const f = await fixture(t);
+  const { dir, write } = codexFiles(t);
+  const today = new Date(Math.floor(Date.now() / 1800000) * 1800000 - 3600000).toISOString();
+  writeFileSync(join(dir, 'sessions', 'empty.jsonl'), '');
+  write('active', today, 777);
+  await f.sync();
+  assert.equal(f.total('codex', today), 777);
+  assert.equal(history().tools.codex.warnings?.read_failed, undefined);
+  assert.equal(f.bodies[0].windowGuard.windows.length, 1);
+});
+
+for (const mode of ['cold', 'v9', 'overlap', 'large', 'recent overlap', 'compressed', 'native']) {
+  test('first sync with six pending Codex histories: ' + mode, async t => {
+    const compressed = mode === 'compressed';
+    if (compressed && !zlib.zstdCompressSync) return t.skip('requires zstd');
     const f = await fixture(t);
     const { dir, write } = codexFiles(t);
+    const native = mode === 'native';
+    const provider = native ? 'openai' : 'magpie';
+    if (native) saveConfig({ ...loadConfig(), magpieStartAt: undefined });
     const today = new Date(Math.floor(Date.now() / 1800000) * 1800000 - 3600000).toISOString();
     const old = new Date(Date.parse(today) - 30 * 86400000).toISOString();
     const extra = { type: 'token_usage_record', timestamp: today, payload: { response_id: 'late',
       usage: { input_tokens: 23, output_tokens: 0 }, thread_token_usage: { total_tokens: 24 } } };
+    const overlap = mode.endsWith('overlap');
     for (let i = 0; i < 6; i++) {
-      const more = mode === 'overlap' ? [extra, { type: 'event_msg', timestamp: old, payload: {} }] : [];
-      const file = write('old' + i, old, 1, { more });
-      utimesSync(file, new Date(old), new Date(old));
+      const more = [];
+      if (native || compressed || mode === 'large' || mode === 'recent overlap') {
+        more.push({ type: 'response_item', timestamp: old, payload: { output: 'x'.repeat(70000) } });
+      }
+      if (overlap) more.push(extra, { type: 'event_msg', timestamp: old, payload: {} });
+      const file = write('old' + i, old, 1, { more, compressed, provider });
+      const modified = new Date(compressed || mode === 'recent overlap' ? Date.now() : old);
+      utimesSync(file, modified, modified);
     }
     if (mode === 'v9') {
       await originals.codex();
@@ -680,7 +706,7 @@ for (const mode of ['cold', 'v9', 'overlap']) {
       }
       rmSync(current, { recursive: true });
     }
-    write('today', today, 777);
+    write('today', today, 777, { provider });
     const now = Date.now;
     const stream = fs.createReadStream;
     let elapsed = 0;
@@ -699,12 +725,16 @@ for (const mode of ['cold', 'v9', 'overlap']) {
     await f.sync();
     const stats = history().tools.codex;
     assert.ok(stats.indexing && !stats.skipped);
-    assert.equal(f.table.has('codex' + old), false);
-    if (mode === 'overlap') assert.equal(f.table.has('codex' + today), false);
+    if (native) {
+      assert.equal(stats.indexing.completed, 2);
+      assert.equal(f.total('codex', old), 1);
+      assert.equal(f.bodies[0].windowGuard, undefined);
+    } else assert.equal(f.table.has('codex' + old), false);
+    if (overlap) assert.equal(f.table.has('codex' + today), false);
     else assert.equal(f.total('codex', today), 777);
     parsers.codex = originals.codex;
     await f.sync();
-    assert.equal(f.total('codex', today), 777 + (mode === 'overlap' ? 6 * 23 : 0));
+    assert.equal(f.total('codex', today), 777 + (overlap ? 6 * 23 : 0));
     assert.equal(f.total('codex', old), 6);
     await f.sync();
     assert.equal(history().uploaded.buckets, 0);
@@ -785,10 +815,149 @@ test('blocked enrollment, pending ledger, failed ledger and incomplete indexing 
   assert.equal(f.bodies[0].client.codexUltrafastStartAt, epoch);
 });
 
-test('reset with no ledger survives ordinary retries and only clears after a confirmed OMP rebuild', async t => {
+const resetLocal = () => runReset(['--local'], { prompt: async () => 'y',
+  runSync: () => runSync({ quiet: true, throws: true }) });
+
+function claudeFiles(t) {
+  const root = mkdtempSync(join(home, 'claude-reset-'));
+  const dir = join(root, 'projects', 'fixture');
+  mkdirSync(dir, { recursive: true });
+  isolate(t, { VIBE_USAGE_CLAUDE_DIRS: root, VIBE_USAGE_CLAUDE_DESKTOP_DIRS: join(root, 'absent') });
+  parsers['claude-code'] = originals['claude-code'];
+  return (id, timestamp, model, input = 100) => writeFileSync(join(dir, id + '.jsonl'), JSON.stringify({
+    type: 'assistant', timestamp, message: { id, model, usage: { input_tokens: input, output_tokens: 18 } },
+  }) + '\n');
+}
+
+test('Pi rebuilds and keeps syncing concrete response models without a ledger', async t => {
   const f = await fixture(t);
-  const dir = join(home, 'omp-reset');
-  mkdirSync(dir);
+  const dir = mkdtempSync(join(home, 'pi-reset-'));
+  isolate(t, { VIBE_USAGE_PI_SESSION_DIRS: dir, VIBE_USAGE_CINDY_DIRS: join(dir, 'absent') });
+  const source = 'pi-coding-agent';
+  parsers[source] = originals[source];
+  saveConfig({ ...loadConfig(), magpieStartAt: undefined });
+  const write = (id, timestamp) => writeFileSync(join(dir, id + '.jsonl'), [
+    { type: 'session', id, timestamp, cwd: '/fixture/project' },
+    { type: 'message', id, timestamp, message: { role: 'assistant', provider: 'magpie', model: 'group/lab',
+      responseModel: 'openai/actual', usage: { input: 100, output: 18 } } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  write('one', start);
+  await f.sync();
+  assert.equal(loadConfig().magpieStartAt, 'none');
+  await resetLocal();
+  assert.equal(f.total(source), 118);
+  assert.equal(loadState().rebuildMagpie, undefined);
+  await f.sync();
+  assert.equal(history().uploaded.buckets, 0);
+  write('two', next);
+  await f.sync();
+  assert.equal(f.total(source, next), 118);
+  for (const rows of f.table.values()) assert.equal([...rows.values()][0][1], 'magpie/openai/actual');
+  assert.doesNotMatch(JSON.stringify(f.bodies), /group\/lab/);
+});
+
+test('routed Codex and OpenCode windows wait on reset even with warm caches, native windows advance', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const f = await fixture(t);
+  const { dir, write } = codexFiles(t);
+  write('route', start, 100, { model: 'group/lab' });
+  write('direct', next, 777, { provider: 'openai', model: 'gpt-5' });
+  isolate(t, { VIBE_USAGE_OPENCODE_DIRS: dir });
+  parsers.opencode = originals.opencode;
+  const db = new DatabaseSync(join(dir, 'opencode.db'));
+  db.exec('CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)');
+  const insert = db.prepare('INSERT INTO message VALUES (?, ?, ?)');
+  for (const [providerID, modelID, at] of [['magpie', 'group/lab', start], ['openai', 'gpt-5', next]]) {
+    insert.run(providerID, 'session', JSON.stringify({ role: 'assistant', providerID, modelID,
+      time: { created: Date.parse(at), completed: Date.parse(at) }, tokens: { input: 100, output: 18 } }));
+  }
+  db.close();
+  await f.sync(); // seed Codex entries and the OpenCode snapshot before reset
+  f.bodies.length = 0;
+  await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
+  await f.fail();
+  assert.equal(f.table.size, 2);
+  assert.equal(f.total('codex', next), 777);
+  assert.equal(f.total('opencode', next), 118);
+  assert.equal(loadState().rebuildMagpie, true);
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, ['codex', 'opencode'].map(agent => JSON.stringify({
+    t: start, agent, response_id: agent === 'codex' ? 'route' : undefined, session: 'session', status: 200,
+    provider: 'openai', model: 'actual', in: 100, out: agent === 'codex' ? 0 : 18, cache_read: 0, cache_write: 0,
+  })).join('\n') + '\n');
+  await f.sync();
+  assert.equal(f.total('codex'), 100);
+  assert.equal(f.total('opencode'), 118);
+  assert.doesNotMatch(JSON.stringify(f.bodies), /group\/lab/);
+  assert.equal(loadState().rebuildMagpie, undefined);
+});
+
+test('after uninstalling Magpie, registered Codex and Claude sources rebuild and upload native calls', async t => {
+  const f = await fixture(t);
+  const { write } = codexFiles(t);
+  const claude = claudeFiles(t);
+  for (const s of ['codex', 'claude-code']) f.guard.magpie.sources[s] = { startAt: next };
+  const add = (id, timestamp) => {
+    write(id, timestamp, 777, { provider: 'openai', model: 'gpt-5' });
+    claude(id, timestamp, 'claude-sonnet-4-5');
+  };
+  add('first', start);
+  await resetLocal();
+  assert.equal(loadState().rebuildMagpie, undefined);
+  add('second', next);
+  await f.sync();
+  for (const at of [start, next]) {
+    assert.equal(f.total('codex', at), 777);
+    assert.equal(f.total('claude-code', at), 118);
+  }
+});
+
+for (const outage of ['ledger', 'settings']) {
+  test('unenrolled Claude group waits across reset and retries without ' + outage, async t => {
+    const f = await fixture(t);
+    const write = claudeFiles(t);
+    const ledger = () => writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, JSON.stringify({
+      t: start, agent: 'claude', response_id: 'call', status: 200, provider: 'openai',
+      model: 'actual', tier_served: 'priority', in: 100, out: 18, cache_read: 0, cache_write: 0,
+    }) + '\n');
+    await f.sync(); // cache the privacy choice for a settings outage
+    write('call', start, 'group/lab');
+    if (outage === 'settings') {
+      ledger();
+      f.settingsStatus = 400;
+    } else {
+      // A no-ledger whole-source snapshot from before reset lacks call evidence.
+      await originals['claude-code']({ magpie: createMagpieContext({
+        startAt: 'none', tierCuts: new Map([['claude-code', 0]]),
+      }) });
+    }
+    await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
+    await f.fail();
+    assert.equal(loadState().rebuildMagpie, true);
+    assert.equal(f.guard.magpie.sources['claude-code'].startAt, null);
+    assert.equal(f.table.size, 0);
+    if (outage === 'ledger') {
+      write('same', start, 'claude-sonnet-4-5', 2);
+      write('later', next, 'claude-sonnet-4-5');
+      await f.fail();
+      assert.equal(f.total('claude-code', next), 118);
+      assert.equal(f.table.has('claude-code' + start), false);
+      assert.equal(history().tools['claude-code'].windowGuard.reasons.ledger_unavailable, 1);
+      ledger();
+    } else f.settingsStatus = 200;
+    await f.sync();
+    assert.equal(f.total('claude-code'), outage === 'ledger' ? 138 : 118);
+    assert.ok([...f.table.get('claude-code' + start).values()].some(row => row[1] === 'magpie/openai/actual-priority'));
+    assert.equal(loadState().rebuildMagpie, undefined);
+    await f.sync();
+    assert.equal(history().uploaded.buckets, 0);
+    assert.doesNotMatch(JSON.stringify(f.bodies), /group\/lab/);
+  });
+}
+
+function ompGroup(t) {
+  const dir = mkdtempSync(join(home, 'omp-reset-'));
   isolate(t, { VIBE_USAGE_OMP_SESSION_DIRS: dir });
   writeFileSync(join(dir, 'session.jsonl'), [
     { type: 'session', id: 'one', timestamp: start, cwd: '/fixture/project' },
@@ -796,6 +965,11 @@ test('reset with no ledger survives ordinary retries and only clears after a con
       model: 'group/lab', responseId: 'call', usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 } } },
   ].map(JSON.stringify).join('\n') + '\n');
   parsers.omp = originals.omp;
+}
+
+test('reset with no ledger survives ordinary retries and only clears after a confirmed OMP rebuild', async t => {
+  const f = await fixture(t);
+  ompGroup(t);
   f.guard.magpie.sources.omp = { startAt: next };
   await runReset(['--local'], { prompt: async () => 'y', runSync: options =>
     assert.rejects(runSync({ ...options, throws: true }), { code: 'WINDOW_GUARD_HELD' }) });
@@ -830,15 +1004,15 @@ test('explicit reset rewinds an established local cut before the protected rebui
   mkdirSync(daemon, { recursive: true });
   writeFileSync(join(daemon, 'ai.vibecafe.vibe-usage.plist'), 'synthetic installed daemon');
   f.guard.magpie.sources.omp = { startAt: next };
-  parsers.omp = async () => [bucket('base', 10, start, 'p', 'omp')];
+  ompGroup(t);
   await runReset(['--local'], { prompt: async () => 'y', runSync: options =>
     assert.rejects(runSync({ ...options, throws: true }), { code: 'WINDOW_GUARD_HELD' }) });
-  assert.equal(f.bodies.length, 0);
+  assert.equal(f.table.size, 0); // the session can still upload
   assert.equal(history().tools.omp.windowGuard.reasons.ledger_unavailable, 1);
   writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '');
   f.rows = [bucket('High', 100)];
   await runReset(['--local'], { prompt: async () => 'y' });
   assert.equal(loadConfig().magpieStartAt, 'none');
-  assert.equal(f.bodies[0].windowGuard.resetGeneration, 5);
-  assert.equal(f.bodies[0].windowGuard.scopes.find(s => s.source === 'omp').startAt, epoch);
+  assert.equal(f.bodies.at(-1).windowGuard.resetGeneration, 5);
+  assert.equal(f.bodies.at(-1).windowGuard.scopes.find(s => s.source === 'omp').startAt, epoch);
 });

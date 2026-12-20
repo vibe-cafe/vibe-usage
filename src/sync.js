@@ -536,10 +536,10 @@ async function runSyncPasses({
   };
   const windowNotice = () => [...windowIssues].map(([s, stats]) => s + ' ' + windowSummary(stats)).join('，');
   const finishPasses = (ingested) => {
-    // A successful HTTP request alone is insufficient: the ledger, every
-    // participating parser and every window receipt must be complete.
+    // The ledger itself is optional. Wait for complete parsers and
+    // confirmation of every affected window, including legacy holds.
     if (rebuildMagpie && confirmedSettings && (!guard || guard.valid)
-      && ledger.ledgerExists && !ledger.incomplete && !rebuildIncomplete && !codexHeld
+      && !rebuildIncomplete && !codexHeld
       && ![...windowIssues.keys()].some(source => MAGPIE_SOURCES.has(source))) {
       delete state.rebuildMagpie;
       saveState(state, identity);
@@ -592,7 +592,9 @@ async function runSyncPasses({
   const runParser = async ([source, parse]) => {
     try {
       if (source === 'codex' && codexUltrafast.hold) return { source, result: heldCodexResult() };
-      const magpie = ledger.forParser();
+      const magpie = ledger.forParser({
+        trackLedgerWindows: rebuildMagpie && (!confirmedSettings || !ledger.ledgerExists) && MAGPIE_SOURCES.has(source),
+      });
       const result = await parse({
         extraRoots: extraRootList(config.extraRoots?.[source]),
         previousInfo: state.parserMeta?.[source],
@@ -601,6 +603,7 @@ async function runSyncPasses({
         ...(source === 'codex' ? {
           codexExtraHome: codexHome,
           codexUltrafastStartAt: codexUltrafast.startAt,
+          codexGuarded: guard?.scopes.get(source)?.action === 'check',
         } : {}),
       });
       return { source, result, magpie };
@@ -676,8 +679,8 @@ async function runSyncPasses({
     // Snapshot only this pass. A deferred or failed parser can have
     // attribution decisions of its own even before it returns a result.
     const magpie = {
-      startAt: ledger.startAt, failed: ledger.failed, incomplete: ledger.incomplete, ledgerExists: ledger.ledgerExists,
-      sources: new Set(), pending: [], tooLong: [],
+      startAt: ledger.startAt, failed: ledger.failed, incomplete: ledger.incomplete,
+      sources: new Set(), pending: [], tooLong: [], ledgerWindows: new Set(),
     };
     for (const { source, result, error, magpie: signals } of parserOutcomes) {
       if (error) {
@@ -698,6 +701,9 @@ async function runSyncPasses({
       okSources.add(source);
       if (signals) {
         if (signals.sources.has(source)) magpie.sources.add(source);
+        for (const bucketStart of signals.ledgerWindowStarts ?? []) {
+          magpie.ledgerWindows.add(windowKey({ source, bucketStart }));
+        }
         for (const b of signals.pending) if (b.source === source) magpie.pending.push(b);
         for (const b of signals.tooLong) if (b.source === source) magpie.tooLong.push(b);
         magpie.failed ||= signals.failed;
@@ -777,7 +783,10 @@ async function runSyncPasses({
     // timeout still leaves this pass's per-tool counts and index progress.
     record.notePassDone(parserOutcomes.map(({ source }) => source));
     record.flush();
-    const noteHeld = sources => sources.forEach(source => record.noteWarning(source, 'upload_withheld'));
+    const noteHeld = sources => {
+      if (rebuildMagpie && sources.some(source => MAGPIE_SOURCES.has(source))) rebuildIncomplete = true;
+      sources.forEach(source => record.noteWarning(source, 'upload_withheld'));
+    };
     if (rebuildMagpie && parserOutcomes.some(({ source, result }) => MAGPIE_SOURCES.has(source)
       && (!completeSources.has(source) || result.incompleteThroughMs != null || result.unresolvedReplays?.length))) {
       rebuildIncomplete = true;
@@ -861,16 +870,17 @@ async function runSyncPasses({
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
     // Cached privacy is not an answer about enrollment. Do not let a
     // settings outage during a reset write unverified group names.
-    if (rebuildMagpie && !guard && (!magpie.ledgerExists || magpie.incomplete)) {
+    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || magpie.incomplete)) {
       allBuckets = allBuckets.filter(b => {
-        if (!magpie.sources.has(b.source)) return true;
-        noteWindow({ source: b.source, key: windowKey(b) }, { code: 'ledger_unavailable' });
+        const key = windowKey(b);
+        if (!magpie.ledgerWindows.has(key) && !(magpie.incomplete && magpie.sources.has(b.source))) return true;
+        noteWindow({ source: b.source, key }, { code: confirmedSettings ? 'ledger_unavailable' : 'invalid_settings' });
         completeSources.delete(b.source);
         return false;
       });
     }
     const plan = planWindows(allBuckets, state, guardInPass ? guard : null,
-      { host, magpie, okSources, incomplete, replayWindows, rebuildMagpie });
+      { host, magpie, okSources, incomplete, replayWindows });
     const magpiePlan = planMagpie(plan.ordinary, {
       ...magpie,
       guardedSources: plan.sources,

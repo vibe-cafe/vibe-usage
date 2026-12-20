@@ -114,7 +114,7 @@ function prepareWindow(unit, guard, state) {
 
 // Partition *before* the local migration guard. A server comparison replaces
 // guesses about redistribution, never the requirement of a complete read.
-export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows, rebuildMagpie }) {
+export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows }) {
   const plan = { ordinary: buckets, sources: new Set(), preserve: new Set(), send: [], held: [], retriesPruned: false };
   if (!guard) return plan;
   const candidates = new Set(magpie.sources);
@@ -157,12 +157,13 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
   for (const unit of units.values()) {
     const { source, time, rows, hashes, old } = unit;
     const coverage = incomplete.get(source);
-    const needsLedger = source !== 'antigravity' && localStart !== null && time + HALF_HOUR_MS > localStart;
-    const missing = rebuildMagpie && !magpie.ledgerExists;
+    const afterCut = source !== 'antigravity' && localStart !== null && time + HALF_HOUR_MS > localStart;
     let code = unit.code;
     if (!code && coverage?.indexThrough != null && !(time > coverage.indexThrough)) code = 'indexing';
     if (coverage?.readThrough != null && !(time > coverage.readThrough)) code = 'incomplete_read';
-    const ledgerBlocked = needsLedger && (magpie.incomplete || missing);
+    // An unreadable ledger still invokes the existing post-cut guard.
+    // An absent one during reset only affects windows that need it.
+    const ledgerBlocked = (afterCut && magpie.incomplete) || magpie.ledgerWindows?.has(unit.key);
     if (ledgerBlocked) code = 'ledger_unavailable';
     if (!rows.length && !code) {
       // Fully vanished, ordinary liveness pruning. A digest is a hint

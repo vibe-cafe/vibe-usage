@@ -725,7 +725,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   const startedAt = Date.now();
   const budget = workBudgetMs();
   const ctx = {
-    collectMagpie: !!magpie?.ledgerExists,
+    collectMagpie: !!(magpie?.ledgerExists || magpie?.ledgerWindowStarts),
     cacheEnabled: claudeCacheEnabled(),
     shouldStop: Number.isFinite(budget) ? () => Date.now() - startedAt >= budget : null,
     progressed: false,

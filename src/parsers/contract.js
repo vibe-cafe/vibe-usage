@@ -9,7 +9,7 @@
  * `incompleteThroughMs` is a local-only inclusive upper bound on missing
  * usage from a best-effort read (Infinity if unknown). Omit on a complete read.
  * During indexing, windowCoverage.completeAfterMs bounds every outstanding
- * token timestamp from verified indexes or complete timestamp scans.
+ * token timestamp using known token times or #282's unread-file bound.
  * Antigravity's optionalStoresSkipped freezes pruning without marking
  * healthy offline stores unreadable. Both signals are local to this pass.
  *

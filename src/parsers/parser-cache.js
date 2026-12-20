@@ -218,7 +218,9 @@ export function localTimeZoneToken() {
  */
 export function magpieManifestToken(magpie, source) {
   if (!magpie) return 'magpie:none';
-  if (magpie.failed || magpie.ledgerExists !== false) return null;
+  // Claude and OpenCode snapshots have already aggregated away the
+  // individual calls needed to locate ledger-dependent reset windows.
+  if (magpie.failed || magpie.ledgerExists !== false || magpie.ledgerWindowStarts) return null;
   const start = magpie.startAt === undefined ? 'undef' : String(magpie.startAt);
   return `magpie:${start}|exists:0|tier:${magpie.tierCuts?.get(source) ?? 'legacy'}`;
 }

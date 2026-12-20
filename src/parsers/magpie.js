@@ -146,7 +146,11 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
     get incomplete() { return partial || this.failed; },
     // All parsers observe the same ledger and cut, including changes made
     // by discover(). Each writes only its own attribution decisions.
-    forParser() { return Object.assign(Object.create(ctx), signals()); },
+    forParser({ trackLedgerWindows = false } = {}) {
+      const parser = Object.assign(Object.create(ctx), signals());
+      if (trackLedgerWindows) parser.ledgerWindowStarts = new Set();
+      return parser;
+    },
     discover(hasResponseModel = false) {
       let live;
       let archives = new Map();
@@ -196,6 +200,17 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
       if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
       const cut = magpieStartTime(ctx.startAt);
       if (kind !== 'claude' || candidates.some(e => isGroup(e.model))) this.sources.add(candidates[0].source);
+      // A reset removed the old hashes. Identify dependent calls before
+      // attribution can replace a route name, even without a confirmed cut.
+      // Only Claude lacks a provider flag. Pi can resolve a reply locally.
+      if (this.ledgerWindowStarts) {
+        for (const e of candidates) {
+          if (kind === 'claude' && !isGroup(e.model)) continue;
+          // Without a cut even Pi would still emit the original group.
+          if (kind === 'pi' && cut !== null && concrete(e.magpie.responseModel)) continue;
+          this.ledgerWindowStarts.add(roundToHalfHour(e.timestamp).toISOString());
+        }
+      }
       if (cut === null || ctx.failed) return entries;
       // OpenCode has no response id: require a one-to-one match in both
       // directions, including two local messages competing for one ledger row.
