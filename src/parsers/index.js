@@ -18,6 +18,7 @@ import { parse as parseKiki } from './kiki.js';
 import { parse as parseKilo } from './kilo.js';
 import { parse as parseAmp } from './amp.js';
 import { parse as parseAlma } from './alma.js';
+import { parse as parseArtex } from './artex.js';
 import { parse as parseDroid } from './droid.js';
 import { parse as parseDsh } from './dsh.js';
 import { parse as parseAntigravity } from './antigravity.js';
@@ -57,6 +58,7 @@ export const parsers = {
   'kimi-code': parseKimiCode,
   'amp': parseAmp,
   'alma': parseAlma,
+  'artex': parseArtex,
   'droid': parseDroid,
   'dsh': parseDsh,
   'antigravity': parseAntigravity,
