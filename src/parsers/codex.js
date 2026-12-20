@@ -2,7 +2,6 @@ import { normalizeUsageRecord } from './codex-usage-record.js';
 import {
   closeSync,
   createReadStream,
-  existsSync,
   openSync,
   readSync,
   readdirSync,
@@ -110,9 +109,8 @@ function isCompressedRollout(filePath) {
  * where no plain sibling exists, compressed `.jsonl.zst`.
  * Codex CLI stores sessions as: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
  */
-function findRolloutFiles(dir, strict = false) {
+function findRolloutFiles(dir, strict, discovery, root = true) {
   const results = [];
-  if (!existsSync(dir)) return results;
   try {
     const names = new Set();
     const entries = readdirSync(dir, { withFileTypes: true });
@@ -120,7 +118,7 @@ function findRolloutFiles(dir, strict = false) {
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        for (const nested of findRolloutFiles(fullPath, strict)) results.push(nested);
+        for (const nested of findRolloutFiles(fullPath, strict, discovery, false)) results.push(nested);
       } else if (entry.name.endsWith('.jsonl')) {
         results.push(fullPath);
       } else if (isCompressedRollout(entry.name)
@@ -129,9 +127,11 @@ function findRolloutFiles(dir, strict = false) {
       }
     }
   } catch (err) {
+    // The two top-level session directories are optional. A directory we
+    // just listed disappearing, or a permission error, leaves a partial view.
+    if (root && err?.code === 'ENOENT') return results;
     if (strict && err?.code !== 'ENOENT') throw err;
-    // Default roots are best-effort; configured roots must never look empty
-    // merely because a directory became unreadable between syncs.
+    discovery.readFailed = true;
   }
   return results;
 }
@@ -1489,8 +1489,14 @@ function undecodableRollout(err, cacheStats) {
 }
 
 async function parseNativeCodex(options = {}) {
-  const discovery = { undecodable: 0 };
+  const discovery = { undecodable: 0, readFailed: false };
   const result = await parseCodexHomes(options, discovery);
+  // Best-effort reads still return the other rollouts. Tell sync that their
+  // sums cannot replace the hashes used by the Magpie migration guard.
+  if (discovery.readFailed) {
+    result.warnings ??= [];
+    result.warnings.push('codex: 部分会话读取失败，本次统计可能不完整，请检查文件权限后重试');
+  }
   if (discovery.undecodable === 0) return result;
   // Node without node:zlib zstd (before 22.15): these rollouts stay unread as
   // in every earlier release, and the rest of Codex still syncs. Said on every
@@ -1656,7 +1662,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   const dirs = codexHomes.flatMap(codexHome => (
     codexSessionDirs(codexHome).map(dir => ({ codexHome, dir, strict: strictHomes.has(codexHome) }))
   ));
-  if (!dirs.some(({ dir }) => existsSync(dir))) return { buckets: [], sessions: [] };
 
   // Without a Magpie ledger or cut, attribution leaves every entry unchanged,
   // so pre-#143 cache entries are still exact (see codex-cache.js). A context
@@ -1685,7 +1690,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   for (const { codexHome, dir, strict } of dirs) {
     let filePaths;
     try {
-      filePaths = findRolloutFiles(dir, strict);
+      filePaths = findRolloutFiles(dir, strict, discovery);
     } catch {
       return {
         buckets: [], sessions: [], skipped: true,
@@ -1731,6 +1736,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${codexHome}`],
           };
         }
+        discovery.readFailed = true;
       }
     }
   }
@@ -2028,6 +2034,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
               warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${file.codexHome}`],
             };
           }
+          discovery.readFailed = true;
           indexDone.add(file.filePath);
           continue;
         }

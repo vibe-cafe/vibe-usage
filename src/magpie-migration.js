@@ -42,8 +42,11 @@ function archiveFlip(oldKeys, current, uploaded, moves) {
 
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
-export function planMagpieMigration(buckets, state, { startAt, failed = false, pending = [], archiveMoves } = {}) {
+export function planMagpieMigration(buckets, state, {
+  startAt, failed = false, pending = [], archiveMoves, incompleteSources,
+} = {}) {
   const start = magpieStartTime(startAt);
+  const afterCut = coord => start !== null && Date.parse(coord.slice(coord.lastIndexOf('|') + 1)) >= start;
   const current = new Map();
   const previous = new Map();
   for (const b of buckets) {
@@ -60,9 +63,20 @@ export function planMagpieMigration(buckets, state, { startAt, failed = false, p
     previous.get(coord).add(key);
   }
   const held = new Map();
+  const preserveBuckets = new Set();
   const isMagpie = key => splitKey(key).model?.startsWith('magpie/');
   for (const [coord, oldKeys] of previous) {
     const rows = current.get(coord);
+    // The missing rollout may be the only evidence of an archive move.
+    // Keep even vanished keys, and never commit a partial sum over an old
+    // hash. New windows (including today's first upload) have no old keys.
+    if (incompleteSources?.size && incompleteSources.has(coord.slice(0, coord.indexOf('|'))) && afterCut(coord)) {
+      for (const key of oldKeys) preserveBuckets.add(key);
+      if (rows && [...rows].some(([key, b]) => bucketHash(b) !== state.buckets[key])) {
+        held.set(coord, '本次用量读取不完整；下次同步会重新核对归档');
+      }
+      continue;
+    }
     // Entirely vanished windows follow ordinary source-scoped pruning.
     if (!rows) continue;
     const missing = [...oldKeys].filter(key => !rows.has(key));
@@ -75,12 +89,11 @@ export function planMagpieMigration(buckets, state, { startAt, failed = false, p
   for (const b of pending) held.set(coordinate(b), '最近 10 分钟的请求尚未与账本配对；请等待下次同步');
   if (failed && start !== null) {
     for (const coord of new Set([...current.keys(), ...previous.keys()])) {
-      if (Date.parse(coord.slice(coord.lastIndexOf('|') + 1)) >= start) {
+      if (afterCut(coord)) {
         held.set(coord, '本机账本读取失败；请检查账本路径和读取权限后重试');
       }
     }
   }
-  const preserveBuckets = new Set();
   for (const coord of held.keys()) {
     for (const key of previous.get(coord) || []) preserveBuckets.add(key);
   }

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { promisify } from 'node:util';
-import { gzipSync, gunzipSync } from 'node:zlib';
+import zlib, { gzipSync, gunzipSync } from 'node:zlib';
 
 const home = mkdtempSync(join(tmpdir(), 'vibe-magpie-migration-'));
 const oldEnv = { ...process.env };
@@ -386,6 +386,175 @@ for (const source of ['claude-code', 'omp']) {
     });
   }
 }
+
+test('a skipped parser with rows delays only its own previously uploaded post-cut windows', async t => {
+  const f = fixture(t);
+  const { apiUrl, received } = await server(t, f, { uploadProject: true });
+  f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: NEXT });
+  const old = bucket({ bucketStart: NEXT });
+  const beforeCut = bucket();
+  const otherTool = { ...old, source: 'pi-coding-agent' };
+  const previous = [old, beforeCut, otherTool];
+  const grown = previous.map(b => ({ ...b, inputTokens: 200, totalTokens: 220 }));
+  const newModel = { ...old, model: 'other' };
+  const newProject = { ...old, project: 'other' };
+  const sync = (rows, skipped) => f.run(restrict(['omp', 'pi-coding-agent']) + `
+    for (const source of Object.keys(parsers)) parsers[source] = async () => ({
+      buckets: ${JSON.stringify(rows)}.filter(b => b.source === source), sessions: [],
+      skipped: source === 'omp' && ${skipped},
+    });
+    const { runSync } = await import('./src/sync.js');
+    await runSync({ quiet: true, surface: 'daemon', throws: true });
+  `);
+  await sync(previous, false);
+  const sent = () => received.splice(0).flatMap(p => p.buckets ?? []).map(bucketKey).sort();
+  sent();
+  const current = [...grown, newModel, newProject];
+  await sync(current, true);
+  assert.deepEqual(sent(), [beforeCut, otherTool, newProject].map(bucketKey).sort());
+  assert.equal(f.read('state.json').buckets[bucketKey(old)], bucketHash(old));
+  await sync(current, false);
+  assert.deepEqual(sent(), [old, newModel].map(bucketKey).sort());
+  assert.equal(f.read('state.json').buckets[bucketKey(old)], bucketHash(grown[0]));
+});
+
+// Two rollouts contribute to the same half hour. Only the first call needs
+// the archive. The live-only view has either one combined row or two rows.
+async function codexUpgrade(t, { merge = false, direct = false, totals = [120, 120] } = {}) {
+  const f = fixture(t);
+  const { apiUrl, received, stored } = await server(t, f, { codexUltrafast: { startAt: T }, uploadProject: merge });
+  f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: direct ? undefined : 'none' });
+  const dir = join(f.env.CODEX_HOME, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  const model = direct ? 'gpt-5' : 'group/lab';
+  const restored = 'magpie/deepseek/deepseek-flash';
+  function rollout(id, timestamp, total) {
+    const file = join(dir, `rollout-${id}.jsonl`);
+    const usage = { input_tokens: total - 2, output_tokens: 2, total_tokens: total };
+    writeFileSync(file, [
+      { type: 'session_meta', timestamp, payload: { id, cwd: '/fixture', model_provider: direct ? 'openai' : 'magpie' } },
+      { type: 'turn_context', timestamp, payload: { model } },
+      { type: 'token_usage_record', timestamp, payload: { response_id: id, usage, thread_token_usage: usage } },
+    ].map(JSON.stringify).join('\n') + '\n');
+    return file;
+  }
+  const first = rollout('first', T, totals[0]);
+  const second = rollout('second', T, totals[1]);
+  const ledger = (id, total) => JSON.stringify({ t: T, agent: 'codex', provider: 'deepseek', model: 'deepseek-flash',
+    response_id: id, status: 200, in: total - 2, out: 2, cache_read: 0, cache_write: 0 }) + '\n';
+  if (!direct) writeFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, merge ? ledger('second', totals[1]) : '');
+  const sync = (setup = '') => f.run(setup + restrict(['codex']) + `
+    const { runSync } = await import('./src/sync.js');
+    await runSync({ quiet: true, surface: 'daemon', throws: true });
+  `);
+  const cloud = () => Object.fromEntries([...stored.values()].filter(b => b.bucketStart === T).map(b => [b.model, b.totalTokens]));
+  const hashes = () => Object.fromEntries(Object.entries(f.read('state.json').buckets).filter(([key]) => key.endsWith('|' + T)));
+  const history = () => f.read('sync-history.json').entries.at(-1).tools.codex;
+  await sync();
+  const expected = merge ? { [model]: totals[0], [restored]: totals[1] } : { [model]: totals[0] + totals[1] };
+  assert.deepEqual(cloud(), expected);
+  const before = hashes();
+  received.length = 0;
+  async function checkUpgrade() {
+    const result = await sync();
+    assert.equal(history().indexing, undefined);
+    assert.match(result.stderr, /模型归属发生翻转.*暂停上传 1 个窗口/);
+    assert.equal(history().warnings.upload_withheld, 1);
+    assert.deepEqual(cloud(), expected);
+    assert.deepEqual(hashes(), before);
+    assert.ok(received.flatMap(p => p.buckets ?? []).every(b => b.bucketStart !== T));
+  }
+  if (!direct) {
+    const archive = join(f.root, 'usage-archive', 'usage-000001.jsonl');
+    mkdirSync(dirname(archive));
+    writeFileSync(archive, ledger('first', totals[0]));
+    await checkUpgrade();
+  }
+  return { f, first, second, rollout, sync, checkUpgrade, received, history, hashes, before };
+}
+
+for (const direct of [false, true]) {
+  test(`Codex indexing: ${direct ? 'ordinary users still upload partial sums' : 'an archive split stays at 240 across a partial read'}`, async t => {
+    const { f, first, rollout, sync, checkUpgrade, received, history, hashes, before } = await codexUpgrade(t, { direct });
+    // A cold cache, three headers and the two recent rollouts use up the
+    // default non-TTY budget (5 reads x 9 s). Only the archived call waits.
+    f.env.VIBE_USAGE_CACHE_DIR = join(f.root, 'cold');
+    utimesSync(first, 1, 1);
+    rollout('today', NEXT, 60);
+    await sync(`
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const open = fs.createReadStream;
+      let now = Date.parse('2026-11-05T10:00:00Z');
+      Date.now = () => now;
+      fs.createReadStream = (path, ...args) => {
+        if (path.startsWith(process.env.CODEX_HOME)) now += 9000;
+        return open(path, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    assert.deepEqual(history().indexing, { phase: 'usage', completed: 2, total: 3 });
+    assert.equal(history().skipped, undefined);
+    const sent = received.flatMap(p => p.buckets ?? []).map(b => [b.bucketStart, b.totalTokens]).sort();
+    assert.deepEqual(sent, direct ? [[T, 120], [NEXT, 60]] : [[NEXT, 60]]);
+    if (direct) {
+      assert.equal(history().warnings?.upload_withheld, undefined);
+      await sync();
+      assert.deepEqual(hashes(), before);
+    } else {
+      assert.deepEqual(hashes(), before);
+      assert.equal(history().warnings.upload_withheld, 1);
+      await checkUpgrade();
+    }
+  });
+}
+
+test('Codex archive merge stays at 240 across complete reads', async t => {
+  const { checkUpgrade } = await codexUpgrade(t, { merge: true });
+  await checkUpgrade();
+});
+
+test('Codex keeps the archive split protected when a listed rollout cannot be read', async t => {
+  const { first, sync, checkUpgrade, history, hashes, before } = await codexUpgrade(t);
+  await sync(`
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const stat = fs.statSync;
+    fs.statSync = (path, ...args) => {
+      if (path === ${JSON.stringify(first)}) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+      return stat(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `);
+  assert.deepEqual(hashes(), before);
+  assert.equal(history().warnings.read_failed, 1);
+  await checkUpgrade();
+});
+
+test('Codex archive merge stays at 2,976 when zstd is unavailable and plain rollouts return', async t => {
+  const { first, second, sync, checkUpgrade, history, hashes, before } = await codexUpgrade(t, { merge: true, totals: [2528, 448] });
+  const originals = new Map();
+  for (const file of [first, second]) {
+    const plain = readFileSync(file);
+    originals.set(file, plain);
+    // On Node 20 the decoder is already absent and the file is never opened.
+    writeFileSync(file + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
+    rmSync(file);
+    await sync(`
+      import zlib from 'node:zlib';
+      Object.defineProperty(zlib, 'createZstdDecompress', { value: undefined });
+    `);
+    assert.equal(history().warnings.decoder_unavailable, 1);
+    assert.equal(history().skipped, undefined);
+    assert.equal(history().buckets, file === first ? 1 : 0, 'also exercise the empty sync fast path');
+    assert.deepEqual(hashes(), before);
+  }
+  for (const [file, plain] of originals) {
+    writeFileSync(file, plain);
+    rmSync(file + '.zst');
+  }
+  await checkUpgrade();
+});
 
 test('sync automatically chooses none on first use and current half-hour end after a Key rebound', async t => {
   const f = fixture(t);

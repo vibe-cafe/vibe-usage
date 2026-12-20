@@ -622,6 +622,7 @@ async function runSyncPasses({
     // scoped to these so a transient parser failure doesn't evict that tool's
     // state and force a full re-upload next run.
     const okSources = new Set();
+    const incompleteSources = new Set();
 
     for (const { source, result, error } of parserOutcomes) {
       if (error) {
@@ -674,6 +675,10 @@ async function runSyncPasses({
       // reports `indexing` until it has read the rest): what it left out is
       // still there and still uploaded.
       if (!skipped && !indexing) okSources.add(source);
+      // A partial sum can also overwrite a live hash. The five Magpie
+      // parsers warn on missing input, notably Codex without zstd, which
+      // still returns the plain rollouts without setting skipped or indexing.
+      if (MAGPIE_SOURCES.has(source) && (skipped || indexing || warnings.length)) incompleteSources.add(source);
       for (const bucket of buckets) allBuckets.push(bucket);
       for (const session of sessions) allSessions.push(session);
       if (buckets.length > 0 || sessions.length > 0) {
@@ -692,7 +697,7 @@ async function runSyncPasses({
     // the same withheld windows a second time.
     const magpieInPass = parserOutcomes.some(({ source }) => MAGPIE_SOURCES.has(source));
     const planMagpie = (buckets, options) => (magpieInPass
-      ? planMagpieMigration(buckets, state, options)
+      ? planMagpieMigration(buckets, state, { ...options, incompleteSources })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
     if (allBuckets.length === 0 && allSessions.length === 0) {
