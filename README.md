@@ -309,8 +309,10 @@ Changing models in a conversation no longer renames an unidentified call.
 Through 0.15.18, an unidentified Antigravity call could inherit the previous
 call's model. If correcting that history would shrink a row or leave an old
 row behind, the cloud keeps the original attribution for the entire half
-hour. This counts as a completed check. The CLI skips that half hour until
-local usage changes.
+hour. The CLI keeps the original upload hashes and records a separate
+digest of the checked local usage in `state.json`. It skips the check while
+the digest matches. If an older background service rewrites the file and
+drops the digest, the next sync checks that half hour again.
 `status` and `doctor` show how many half hours the cloud kept on the last sync.
 Any new usage in a half hour that still conflicts also stays off the server.
 In practice this affects the half hour in which you upgrade while using

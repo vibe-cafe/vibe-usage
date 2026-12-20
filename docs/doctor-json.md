@@ -235,6 +235,11 @@ and local or request failures (`invalid_settings`, `ledger_pending`, `ledger_una
 Both `applied` and `already_current` increment `accepted`. For Antigravity alone,
 held receipts with `retained_rows` or `row_regression` increment only
 `retainedHistory`. They add no `upload_withheld` warning or sync failure.
+Only a fresh receipt counts. Unchanged retained targets add nothing to
+the next sync's counts. Uploaded bucket counts still use the original keys.
+When only cached privacy settings are available, `invalid_settings` counts
+deferred windows with new or changed buckets after privacy mapping. An
+unchanged retained target or a session-only change adds no failure.
 A later completed pass supersedes these counts, even if that pass found
 nothing to upload.
 

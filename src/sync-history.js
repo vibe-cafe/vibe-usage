@@ -349,7 +349,7 @@ const reasonLabels = {
   ledger_pending: '等待 Magpie 账本配对', ledger_unavailable: '请检查 Magpie 账本是否可读',
   indexing: '索引未完成，下次继续', incomplete_read: '本地数据读取不完整',
   window_guard_required: '请升级采集器并重启后台服务', invalid_receipt: '未收到完整确认',
-  invalid_settings: '无法确认服务端起点', window_too_large: '时间段超出上传限制',
+  invalid_settings: '上传设置不可用', window_too_large: '时间段超出上传限制',
   model_too_long: '模型名称过长', upload_failed: '上传未确认',
   unsupported_window_guard_version: '服务端不支持此核对版本', invalid_window_guard: '服务端拒绝核对请求',
   rule_mismatch: '归属规则不匹配', codex_ultrafast_cut: 'Ultrafast 起点不匹配',
@@ -357,7 +357,7 @@ const reasonLabels = {
 };
 
 export function retainedHistorySummary(stats) {
-  return stats?.retainedHistory ? `云端保留了 ${stats.retainedHistory} 个半小时的原有模型归属` : '';
+  return stats?.retainedHistory ? `云端沿用原有模型归属的时间段 ${stats.retainedHistory} 个` : '';
 }
 
 export function windowSummary(stats) {

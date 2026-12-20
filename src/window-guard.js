@@ -73,41 +73,47 @@ function wireRow(b) {
 }
 
 // Input is already aggregated under the upload privacy choice. Several raw
-// quarter-hour starts can map to one DB key. Re-send every component of a
-// merged key if any changes, never prove just the changed part.
-function prepareWindow(unit, guard, state) {
-  const { source, time, rows, old, hashes } = unit;
-  const scope = guard.scopes.get(source);
-  const format = source === 'antigravity' ? AG : time < guard.tierCuts.get(source) ? 'mg-legacy' : MG;
+// quarter-hour starts can map to one DB key. Use the same complete target
+// for the local retention check and the proof sent to the server.
+function windowTarget({ rows, hashes }, hostname, state) {
   const parts = new Map();
   const complete = new Map();
   for (const b of rows) {
-    if (!iso(b.bucketStart, HALF_HOUR_MS / 2) || clientHostname(b.hostname) !== guard.hostname) return 'invalid_window';
+    if (!iso(b.bucketStart, HALF_HOUR_MS / 2) || clientHostname(b.hostname) !== hostname) return null;
     const row = wireRow(b);
-    if (!row) return 'invalid_window';
+    if (!row) return null;
     if (!parts.has(b.bucketStart)) parts.set(b.bucketStart, new Map());
     const part = parts.get(b.bucketStart);
     const key = JSON.stringify(row.slice(0, 2));
-    if (part.has(key)) return 'invalid_window';
+    if (part.has(key)) return null;
     part.set(key, { row, changed: hashes.get(bucketKey(b)) !== state.buckets[bucketKey(b)] });
     const sum = complete.get(key) ?? [row[0], row[1], 0, 0, 0, 0, 0, 0];
     for (let i = 2; i < 8; i++) {
       sum[i] += row[i];
-      if (!count(sum[i])) return 'invalid_window';
+      if (!count(sum[i])) return null;
     }
     complete.set(key, sum);
   }
-  const targetSha256 = digestWindow(complete.values());
+  return { parts, rowCount: complete.size, targetSha256: digestWindow(complete.values()) };
+}
+
+// Re-send every component of a merged key if any changes.
+function prepareWindow(unit, guard, state) {
+  const { source, time, old, hashes } = unit;
+  const target = unit.target ?? windowTarget(unit, guard.hostname, state);
+  if (!target) return 'invalid_window';
+  const { parts, rowCount, targetSha256 } = target;
+  const format = source === 'antigravity' ? AG : time < guard.tierCuts.get(source) ? 'mg-legacy' : MG;
   const retry = state.windowRetries?.[unit.retryKey];
   const full = retry?.mode === 'full' || parts.size > 1 || old.some(k => !hashes.has(k)
     && !parts.has(splitBucketKey(k).bucketStart));
-  unit.scope = scope;
+  unit.scope = guard.scopes.get(source);
   unit.windows = [];
   unit.size = 0;
   for (const [bucketStart, part] of parts) {
     const changed = [...part.values()].filter(item => full || item.changed).map(item => item.row);
     unit.size += changed.length;
-    unit.windows.push({ source, bucketStart, format, rowCount: complete.size, targetSha256, changed });
+    unit.windows.push({ source, bucketStart, format, rowCount, targetSha256, changed });
   }
   if (unit.size > 1000) return 'window_too_large';
 }
@@ -124,6 +130,46 @@ export function localWindowSources(buckets, priorKeys, host, magpie) {
   return new Set([...candidates].filter(guardSource));
 }
 
+function partitionWindows(buckets, sources, state) {
+  const ordinary = [];
+  const units = new Map();
+  function get(b) {
+    const key = windowKey(b);
+    if (!units.has(key)) units.set(key, { key, source: b.source, time: windowTime(b.bucketStart),
+      rows: [], hashes: new Map(), old: [] });
+    return units.get(key);
+  }
+  for (const b of buckets) {
+    if (!sources.has(b.source)) { ordinary.push(b); continue; }
+    const unit = get(b);
+    unit.rows.push(b);
+    const key = bucketKey(b);
+    const hash = bucketHash(b);
+    unit.hashes.set(key, hash);
+    if (state.buckets[key] !== hash) unit.changed = true;
+  }
+  return { ordinary, units, get };
+}
+
+function matchesRetainedTarget(unit, hostname, state) {
+  if (unit.source !== 'antigravity' || !unit.rows.length || !state.windowRetries) return false;
+  unit.retryKey = sha([hostname, unit.source, unit.time]);
+  const hint = state.windowRetries[unit.retryKey];
+  if (hint?.mode !== 'retained') return false;
+  unit.target = windowTarget(unit, hostname, state);
+  return unit.target && hint.targetSha256 === unit.target.targetSha256;
+}
+
+// Defer the entire source, but report only new or changed local rows.
+// Missing rows cannot be inferred from an unconfirmed settings response.
+export function deferWindowSources(buckets, state, host, magpie) {
+  const sources = localWindowSources(buckets, Object.keys(state.buckets), host, magpie);
+  const { ordinary, units } = partitionWindows(buckets, sources, state);
+  const hostname = clientHostname(host);
+  const changed = [...units.values()].filter(unit => unit.changed && !matchesRetainedTarget(unit, hostname, state));
+  return { sources, ordinary, changed };
+}
+
 // Partition *before* the local migration guard. A server comparison replaces
 // guesses about redistribution, never the requirement of a complete read.
 export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows }) {
@@ -136,20 +182,8 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
     if (candidates.has(source) || guard.scopes.get(source)?.action === 'check'
       || guard.blocked.get(source) === 'invalid_settings') plan.sources.add(source);
   }
-  const units = new Map();
-  function get(b) {
-    const key = windowKey(b);
-    if (!units.has(key)) units.set(key, { key, source: b.source, time: windowTime(b.bucketStart),
-      rows: [], hashes: new Map(), old: [] });
-    return units.get(key);
-  }
-  plan.ordinary = [];
-  for (const b of buckets) {
-    if (!plan.sources.has(b.source)) { plan.ordinary.push(b); continue; }
-    const unit = get(b);
-    unit.rows.push(b);
-    unit.hashes.set(bucketKey(b), bucketHash(b));
-  }
+  const { ordinary, units, get } = partitionWindows(buckets, plan.sources, state);
+  plan.ordinary = ordinary;
   for (const key of priorKeys) {
     if (!plan.sources.has(key.slice(0, key.indexOf('|')))) continue;
     const b = splitBucketKey(key);
@@ -183,12 +217,13 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
       }
       continue;
     }
+    // A retained target may omit a cloud key. Protect it even on quiet runs.
     for (const key of old) plan.preserve.add(key);
-    const dirty = old.length !== hashes.size || [...hashes].some(([k, h]) => state.buckets[k] !== h);
-    if (!unit.code && !dirty && !ledgerBlocked) continue;
+    const dirty = old.length !== hashes.size || unit.changed;
+    if (!unit.code && !ledgerBlocked && (!dirty || matchesRetainedTarget(unit, guard.hostname, state))) continue;
     code ||= guard.blocked.get(source);
     if (!code) {
-      unit.retryKey = sha([guard.hostname, source, time]);
+      unit.retryKey ??= sha([guard.hostname, source, time]);
       code = prepareWindow(unit, guard, state);
     }
     if (code) plan.held.push({ ...unit, code });
@@ -259,10 +294,17 @@ export function isRetainedHistory(source, { status, code }) {
 }
 
 export function commitWindow(state, unit, decision) {
-  if (decision.status === 'accepted' || isRetainedHistory(unit.source, decision)) {
+  if (decision.status === 'accepted') {
     for (const k of unit.old) delete state.buckets[k];
     for (const [k, h] of unit.hashes) state.buckets[k] = h;
     if (state.windowRetries) delete state.windowRetries[unit.retryKey];
+    return true;
+  }
+  if (isRetainedHistory(unit.source, decision)) {
+    // A 0.15.18 daemon still diffs against these hashes. Replacing them
+    // would make it resend the original rows and abort its batch on 409.
+    const retries = state.windowRetries ??= {};
+    retries[unit.retryKey] = { targetSha256: unit.windows[0].targetSha256, mode: 'retained' };
     return true;
   }
   if (['missing_base', 'snapshot_mismatch'].includes(decision.code)) {

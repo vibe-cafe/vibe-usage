@@ -21,7 +21,7 @@ const { parsers } = await import('../src/parsers/index.js');
 const { createMagpieContext } = await import('../src/parsers/magpie.js');
 const { runSync, DEFERRABLE_SOURCES } = await import('../src/sync.js');
 const { runReset } = await import('../src/reset.js');
-const { bucketHash, bucketKey, loadState, clearState } = await import('../src/state.js');
+const { bucketHash, bucketKey, loadState, saveState, stateIdentity, clearState } = await import('../src/state.js');
 const { readSyncHistory, sanitizeSyncEntry } = await import('../src/sync-history.js');
 const { saveConfig, loadConfig } = await import('../src/config.js');
 const { collectDoctorReport, renderDoctorText } = await import('../src/doctor.js');
@@ -178,7 +178,8 @@ for (const [before, after, code] of [
   f.rows = [bucket('High', before)];
   await f.sync();
   assert.equal(f.callModels, undefined);
-  const localHashes = () => Object.fromEntries(f.rows.map(b => [bucketKey({ ...b, hostname: 'machine' }), bucketHash(b)]));
+  const hashes = rows => Object.fromEntries(rows.map(b => [bucketKey({ ...b, hostname: 'machine' }), bucketHash(b)]));
+  const uploaded = hashes([...f.rows, bucket('Medium', 33, next)]);
   f.settings.windowGuard = f.guard;
   f.revision++;
   f.rows = [...after.map(([m, n]) => bucket(m, n)), bucket('Medium', 33, next)];
@@ -198,19 +199,23 @@ for (const [before, after, code] of [
   assert.doesNotMatch(f.stderr, /暂未更新|部分完成|同步未完成/);
   const state = loadState();
   assert.equal(state.parserMeta[ag].revision, 2);
-  assert.deepEqual(state.buckets, localHashes());
-  assert.equal(state.windowRetries, undefined);
+  assert.deepEqual(state.buckets, uploaded);
+  const marker = () => ({ mode: 'retained', targetSha256: f.bodies.at(-1).windowGuard.windows[0].targetSha256 });
+  assert.deepEqual(Object.values(state.windowRetries), [marker()]);
   assert.equal(f.bodies[1].buckets.length, 0);
   assert.equal(f.bodies[1].windowGuard.scopes[0].action, 'enroll');
   const doctor = () => collectDoctorReport({ probe: async () => ({ ok: true, latencyMs: 1 }),
     daemon: () => ({ installed: false, platform: 'test' }) });
   const report = await doctor();
   assert.deepEqual(report.tools.find(tool => tool.id === ag).lastSync.windowGuard, history().tools[ag].windowGuard);
-  assert.match(renderDoctorText(report), /Antigravity.*云端保留了 1 个半小时的原有模型归属/);
+  assert.equal(report.tools.find(tool => tool.id === ag).uploaded.buckets, 2);
+  assert.match(renderDoctorText(report), /Antigravity.*云端沿用原有模型归属的时间段 1 个/);
   assert.doesNotMatch(renderDoctorText(report), /暂未更新|部分完成|upload_withheld/);
   assert.ok(f.queries.every(q => q === '?hostname=machine&windowGuard=1'));
   assert.equal(await f.sync(), 0);
   assert.equal(history().result, 'success');
+  assert.equal(history().tools[ag].windowGuard, undefined);
+  assert.deepEqual(loadState().buckets, uploaded);
   assert.equal(f.bodies.length, 2);
 
   // A late token in this half hour cannot land while the attribution conflicts.
@@ -220,13 +225,17 @@ for (const [before, after, code] of [
   assert.deepEqual(f.bodies[2].windowGuard.windows.map(w => w.bucketStart), [start]);
   assert.deepEqual(decisions, [code, code]);
   assert.equal(f.total(), before, 'the extra token is missing from the retained cloud total');
-  assert.deepEqual(loadState().buckets, localHashes());
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.deepEqual(Object.values(loadState().windowRetries), [marker()]);
+  assert.notDeepEqual(loadState().windowRetries, state.windowRetries);
   assert.equal(history().result, 'success');
   assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
   await f.sync();
   assert.equal(f.bodies.length, 3);
   f.modify = null;
   await resetLocal();
+  assert.equal(loadState().windowRetries, undefined);
+  assert.deepEqual(loadState().buckets, hashes(f.rows));
   assert.deepEqual([...f.table.get(ag + start).values()].map(row => row[1]), after.map(([model]) => model));
   assert.equal(f.total(), before + 1);
   assert.equal(f.total(ag, next), 33);
@@ -234,6 +243,7 @@ for (const [before, after, code] of [
 
 test('a permanent Antigravity split exits cleanly on upgrade and three more CLI syncs', async t => {
   const f = await fixture(t);
+  mkdirSync(join(home, '.gemini', ag), { recursive: true });
   delete f.settings.windowGuard;
   // Each invocation starts a new CLI process. Only the synthetic calls are visible.
   const command = `
@@ -257,24 +267,112 @@ test('a permanent Antigravity split exits cleanly on upgrade and three more CLI 
   assert.doesNotMatch(stderr, /暂未更新|部分完成|同步未完成/);
   assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
   const { stdout } = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
-  assert.match(stdout, /Antigravity.*云端保留了 1 个半小时的原有模型归属/);
+  assert.match(stdout, /Antigravity.*云端沿用原有模型归属的时间段 1 个/);
+  assert.match(stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
+  assert.equal(history().uploaded.buckets, 0);
   assert.doesNotMatch(stdout, /暂未更新|! .*Antigravity/);
   for (let i = 0; i < 3; i++) {
     await sync();
     assert.equal(history().result, 'success');
+    assert.equal(history().tools[ag].windowGuard, undefined);
     assert.equal(f.bodies.length, 2);
     assert.equal(f.total(), 100);
   }
+  const status = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
+  assert.doesNotMatch(status.stdout, /云端沿用/);
+  assert.match(status.stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
+});
+
+for (const scenario of ['split', 'split and rename', 'split and Cursor progress']) {
+  test('0.15.18 daemon and current CLI share retained history: ' + scenario, async t => {
+    const f = await fixture(t);
+    const rename = scenario === 'split and rename';
+    const cursor = scenario === 'split and Cursor progress';
+    const original = [bucket('High', 100)];
+    const target = [bucket('High', 60), bucket('unknown', 40)];
+    if (rename) {
+      original.push(bucket('Medium', 23, next));
+      target.push(bucket('unknown', 23, next));
+    }
+    // Optional real 0.15.18 checkout. Otherwise use the legacy sync path
+    // and emulate the fields its state writer drops on an unrelated save.
+    const older = process.env.VIBE_USAGE_AG_OLDER_CHECKOUT;
+    async function sync(legacy, round) {
+      if (legacy) delete f.settings.windowGuard;
+      else f.settings.windowGuard = f.guard;
+      const command = `
+        import { parsers } from './src/parsers/index.js';
+        import { runSync } from './src/sync.js';
+        for (const id of Object.keys(parsers)) delete parsers[id];
+        parsers.antigravity = async () => ${JSON.stringify(legacy ? original : target)};
+        if (${round > 0}) parsers.hermes = async () => Array.from({ length: 103 }, (_, i) => ({
+          source: 'hermes', project: 'p', model: 'm' + i, bucketStart: '${start}', inputTokens: 1, totalTokens: 1,
+        }));
+        if (${legacy && cursor}) parsers.cursor = async () => ({ buckets: [], info: { revision: ${round} } });
+        await runSync({ quiet: true, surface: '${legacy ? 'daemon' : 'cli'}' });
+      `;
+      await execFileAsync(process.execPath, ['--input-type=module', '-e', command], {
+        cwd: legacy && older ? older : process.cwd(),
+      });
+      if (legacy && !older && (round === 1 || cursor)) {
+        const state = loadState();
+        delete state.windowRetries;
+        saveState(state, stateIdentity(loadConfig()));
+      }
+      assert.equal(history().result, 'success');
+    }
+    await sync(true, 0);
+    await sync(false, 0);
+    assert.equal(history().tools[ag].windowGuard.retainedHistory, original.length);
+    for (let round = 1; round <= 4; round++) {
+      const offset = f.bodies.length;
+      await sync(true, round);
+      const batches = f.bodies.slice(offset);
+      assert.deepEqual(batches.map(b => b.buckets.length), round === 1 ? [100, 3] : []);
+      assert.ok(batches.every(b => b.buckets.every(row => row.source === 'hermes')));
+      assert.equal(f.total('hermes'), 103);
+      const rewritten = round === 1 || cursor;
+      assert.equal(loadState().windowRetries === undefined, rewritten);
+      await sync(false, round);
+      assert.equal(f.bodies.length, offset + batches.length + Number(rewritten));
+      assert.equal(history().tools[ag].windowGuard?.retainedHistory, rewritten ? original.length : undefined);
+      assert.equal(history().uploaded.buckets, 0);
+      for (const b of original) {
+        assert.equal(f.total(ag, b.bucketStart), b.totalTokens);
+        assert.deepEqual([...f.table.get(ag + b.bucketStart).values()].map(row => row[1]), [b.model]);
+      }
+    }
+  });
+}
+
+test('growth in a split half hour is rechecked against the original cloud rows', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  const uploaded = loadState().buckets;
+  for (const tokens of [40, 41]) {
+    f.rows = [bucket('High', 60), bucket('unknown', tokens)];
+    assert.equal(await f.sync(), 0);
+    assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+    assert.deepEqual(loadState().buckets, uploaded);
+    assert.equal(f.total(), 100);
+  }
+  f.rows[0] = bucket('High', 120);
+  assert.equal(await f.sync(), 2);
+  assert.equal(f.total(), 161);
+  assert.equal(loadState().windowRetries, undefined);
+  await f.sync();
+  assert.equal(f.bodies.length, 4);
 });
 
 test('a retained half hour and a retryable delta in the same batch stay separate', async t => {
   const f = await fixture(t);
-  f.rows = [bucket('High', 100), bucket('High', 100, next)];
-  await f.sync();
   f.rows = [bucket('High', 100), bucket('High', 60, next), bucket('unknown', 40, next)];
   await f.sync();
-  // Only unknown grew in the second half hour. The delta omits High, so
-  // the server sees a digest mismatch until the full retry reveals the regression.
+  // A separate writer grew High. Only unknown changed locally, so the
+  // server detects the regression on the full retry after a digest mismatch.
+  const cloud = f.table.get(ag + next);
+  cloud.get(rowKey(['project', 'High']))[2] = 100;
   f.rows[0] = bucket('unknown', 100);
   f.rows[2] = bucket('unknown', 41, next);
   f.revision++;
@@ -284,7 +382,8 @@ test('a retained half hour and a retryable delta in the same batch stay separate
   });
   assert.equal(history().tools[ag].warnings.upload_withheld, 1);
   assert.equal(loadState().parserMeta[ag].revision, 1);
-  assert.equal(Object.values(loadState().windowRetries)[0].mode, 'full');
+  const modes = () => Object.values(loadState().windowRetries).map(hint => hint.mode).sort();
+  assert.deepEqual(modes(), ['full', 'retained']);
   assert.match(f.stderr, /暂未更新的时间段 1 个/);
   assert.equal(await f.sync(), 0);
   const { windows } = f.bodies.at(-1).windowGuard;
@@ -293,10 +392,10 @@ test('a retained half hour and a retryable delta in the same batch stay separate
   assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
   assert.equal(history().result, 'success');
   assert.equal(loadState().parserMeta[ag].revision, 2);
-  assert.equal(loadState().windowRetries, undefined);
-  assert.equal(f.total(ag, next), 100);
+  assert.deepEqual(modes(), ['retained', 'retained']);
+  assert.equal(f.total(ag, next), 140);
   await f.sync();
-  assert.equal(f.bodies.length, 4);
+  assert.equal(f.bodies.length, 3);
 });
 
 test('a competing enrollment after settings changes the cut, rebind re-reads it before retry', async t => {
@@ -359,19 +458,25 @@ test('lost response, replay, missing base and full retry, then removal only', as
   await f.sync();
   assert.equal(f.bodies.at(-1).windowGuard.windows[0].changed.length, 2);
   assert.equal(loadState().windowRetries, undefined);
+  const uploaded = loadState().buckets;
   f.rows.pop();
   await f.sync();
   assert.deepEqual(f.bodies.at(-1).windowGuard.windows[0].changed, []);
   assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
-  assert.equal(Object.keys(loadState().buckets).length, 1);
+  assert.deepEqual(loadState().buckets, uploaded);
   assert.equal(f.total(), 123);
+  await f.sync();
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(history().tools[ag].windowGuard, undefined);
   f.extra = { skipped: true };
   f.rows = [];
   await f.fail();
-  assert.equal(Object.keys(loadState().buckets).length, 1);
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(Object.values(loadState().windowRetries)[0].mode, 'retained');
   f.extra = {};
   await f.sync();
   assert.deepEqual(loadState().buckets, {});
+  assert.equal(loadState().windowRetries, undefined);
 });
 
 for (const fault of ['legacy', 'T3', 'Orca', 'extra', 'missing', 'official']) {
@@ -485,6 +590,82 @@ test('a confirmed legacy response can still get 409 after enrollment, other data
   f.rows[0] = bucket('High', 103);
   await f.sync();
   assert.equal(f.total(), 103);
+});
+
+for (const uploadProject of [true, false]) {
+  test('cached privacy counts changed windows only, uploadProject=' + uploadProject, async t => {
+    const f = await fixture(t);
+    f.settings.uploadProject = uploadProject;
+    f.rows = [bucket('High', 60, start, 'a'), bucket('High', 40, start, 'b'), bucket('Medium', 25, next)];
+    f.sessions = [{ source: ag, sessionHash: 'one', project: 'a', activeSeconds: 1 }];
+    await f.sync();
+    const before = loadState();
+    f.settingsStatus = 400;
+    f.revision++;
+    f.sessions = [{ ...f.sessions[0], activeSeconds: 2 }];
+    assert.equal(await f.sync(), 0);
+    assert.equal(history().result, 'success');
+    assert.equal(history().tools[ag].windowGuard, undefined);
+    assert.equal(history().tools[ag].warnings, undefined);
+    assert.deepEqual(loadState(), before);
+    assert.equal(f.bodies.length, 1);
+
+    f.rows[0] = bucket('High', 61, start, 'a');
+    f.rows[1] = bucket('High', 41, start, 'b');
+    await f.fail();
+    assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 1 });
+    assert.match(f.stderr, /暂未更新的时间段 1 个（上传设置不可用 1）/);
+    assert.deepEqual(loadState(), before);
+    assert.equal(f.bodies.length, 1);
+
+    f.settingsStatus = 200;
+    await f.sync();
+    assert.deepEqual(f.bodies[1].windowGuard.windows.map(w => w.bucketStart), [start]);
+    assert.equal(f.total(), 102);
+    assert.equal(f.bodies[1].sessions[0].activeSeconds, 2);
+    assert.equal(loadState().parserMeta[ag].revision, 2);
+    await f.sync();
+    assert.equal(f.bodies.length, 2);
+  });
+}
+
+test('a settled target stays quiet during a settings outage until it changes', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  f.rows = [bucket('High', 60), bucket('unknown', 40)];
+  await f.sync();
+  const before = loadState();
+  f.settingsStatus = 400;
+  await f.sync();
+  assert.equal(history().tools[ag].windowGuard, undefined);
+  assert.deepEqual(loadState(), before);
+  f.rows[1] = bucket('unknown', 41);
+  await f.fail();
+  assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 1 });
+  assert.equal(f.bodies.length, 2);
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  assert.equal(f.total(), 100);
+});
+
+test('cached privacy defers session-only changes without failing or advancing progress', async t => {
+  const f = await fixture(t);
+  await f.sync();
+  const before = loadState();
+  f.settingsStatus = 400;
+  f.revision++;
+  f.sessions = [{ source: ag, sessionHash: 'one', activeSeconds: 3 }];
+  assert.equal(await f.sync(), 0);
+  assert.equal(history().result, 'success');
+  assert.equal(f.bodies.length, 0);
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.equal(f.bodies[0].sessions[0].activeSeconds, 3);
+  assert.equal(loadState().parserMeta[ag].revision, 2);
 });
 
 for (const failIngest of [false, true]) {

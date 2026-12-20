@@ -24,7 +24,7 @@ import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
 import {
-  commitWindow, guardSource, isRetainedHistory, localWindowSources, planWindows, readWindowSettings, receipts, windowKey,
+  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
 } from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
@@ -781,20 +781,27 @@ async function runSyncPasses({
         parserResults.push({ source, buckets: buckets.length, sessions: sessions.length });
       }
     }
+    // Compare the same keys and sums even when only cached privacy is
+    // available. Cloud parsers such as Cursor supply their own hostname.
+    for (const b of allBuckets) if (!b.hostname) b.hostname = host;
+    for (const s of allSessions) if (!s.hostname) s.hostname = host;
+    if (!uploadProject) {
+      for (const b of allBuckets) b.project = 'unknown';
+      for (const s of allSessions) s.project = 'unknown';
+      allBuckets = reaggregateHiddenProjectBuckets(allBuckets);
+    }
+
     // Cached privacy says nothing about enrollment. Exclude these sources
     // before either pruning path, even when the parser returned no rows.
     const hasWindowSources = [...okSources].some(guardSource);
     if (!confirmedSettings && hasWindowSources) {
-      const held = localWindowSources(allBuckets, Object.keys(state.buckets), host, magpie);
+      const { sources: held, ordinary, changed } = deferWindowSources(allBuckets, state, host, magpie);
       for (const source of held) {
         okSources.delete(source);
         completeSources.delete(source);
       }
-      allBuckets = allBuckets.filter(b => {
-        if (!held.has(b.source)) return true;
-        noteWindow({ source: b.source, key: windowKey(b) }, { code: 'invalid_settings' });
-        return false;
-      });
+      allBuckets = ordinary;
+      for (const unit of changed) noteWindow(unit, { code: 'invalid_settings' });
       allSessions = allSessions.filter(s => !held.has(s.source));
       parserInfos = parserInfos.filter(info => !held.has(info.source));
       magpie.pending = magpie.pending.filter(b => !held.has(b.source));
@@ -860,11 +867,6 @@ async function runSyncPasses({
       }
     }
 
-    // Cloud-sourced parsers (e.g. cursor) pre-set their own hostname sentinel so
-    // the same account data isn't stored as separate rows per machine.
-    for (const b of allBuckets) if (!b.hostname) b.hostname = host;
-    for (const s of allSessions) if (!s.hostname) s.hostname = host;
-
     if (!quiet && !projectNoticeShown) {
       projectNoticeShown = true;
       if (uploadProject) {
@@ -872,11 +874,6 @@ async function runSyncPasses({
       } else {
         console.log(dim('  项目名: 已隐藏'));
       }
-    }
-    if (!uploadProject) {
-      for (const b of allBuckets) b.project = 'unknown';
-      for (const s of allSessions) s.project = 'unknown';
-      allBuckets = reaggregateHiddenProjectBuckets(allBuckets);
     }
 
     // Incremental upload diff: parsers above emit a complete view of live local
