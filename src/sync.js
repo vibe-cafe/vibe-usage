@@ -539,7 +539,7 @@ async function runSyncPasses({
     // The ledger itself is optional. Wait for complete parsers and
     // confirmation of every affected window, including legacy holds.
     if (rebuildMagpie && confirmedSettings && (!guard || guard.valid)
-      && !rebuildIncomplete && !codexHeld
+      && !ledger.incomplete && !rebuildIncomplete && !codexHeld
       && ![...windowIssues.keys()].some(source => MAGPIE_SOURCES.has(source))) {
       delete state.rebuildMagpie;
       saveState(state, identity);
@@ -868,12 +868,12 @@ async function runSyncPasses({
     // incremental forever after.
     announceIdentityChange();
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
-    // Cached privacy is not an answer about enrollment. Do not let a
-    // settings outage during a reset write unverified group names.
-    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || magpie.incomplete)) {
+    // Cached privacy cannot confirm the tier cut, even for known models.
+    const holdMagpieSources = !confirmedSettings || magpie.incomplete;
+    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || holdMagpieSources)) {
       allBuckets = allBuckets.filter(b => {
         const key = windowKey(b);
-        if (!magpie.ledgerWindows.has(key) && !(magpie.incomplete && magpie.sources.has(b.source))) return true;
+        if (!magpie.ledgerWindows.has(key) && !(holdMagpieSources && magpie.sources.has(b.source))) return true;
         noteWindow({ source: b.source, key }, { code: confirmedSettings ? 'ledger_unavailable' : 'invalid_settings' });
         completeSources.delete(b.source);
         return false;

@@ -829,18 +829,120 @@ function claudeFiles(t) {
   }) + '\n');
 }
 
-test('Pi rebuilds and keeps syncing concrete response models without a ledger', async t => {
-  const f = await fixture(t);
+function piFiles(t) {
   const dir = mkdtempSync(join(home, 'pi-reset-'));
   isolate(t, { VIBE_USAGE_PI_SESSION_DIRS: dir, VIBE_USAGE_CINDY_DIRS: join(dir, 'absent') });
-  const source = 'pi-coding-agent';
-  parsers[source] = originals[source];
-  saveConfig({ ...loadConfig(), magpieStartAt: undefined });
-  const write = (id, timestamp) => writeFileSync(join(dir, id + '.jsonl'), [
+  parsers['pi-coding-agent'] = originals['pi-coding-agent'];
+  return (id, timestamp, responseId, responseModel = 'openai/actual') => writeFileSync(join(dir, id + '.jsonl'), [
     { type: 'session', id, timestamp, cwd: '/fixture/project' },
     { type: 'message', id, timestamp, message: { role: 'assistant', provider: 'magpie', model: 'group/lab',
-      responseModel: 'openai/actual', usage: { input: 100, output: 18 } } },
+      responseId, responseModel, usage: { input: 100, output: 18 } } },
   ].map(JSON.stringify).join('\n') + '\n');
+}
+
+function priorityLedger(agent, model = 'actual') {
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, JSON.stringify({
+    t: start, agent, response_id: 'call', status: 200, provider: 'openai',
+    model, tier_served: 'priority', in: 100, out: 18, cache_read: 0, cache_write: 0,
+  }) + '\n');
+}
+
+for (const [source, model] of [
+  ['claude-code', 'claude-sonnet-4-5'],
+  ['claude-code', 'gemini-3-pro'],
+  ['pi-coding-agent', 'anthropic/sonnet'],
+  ['pi-coding-agent', 'google/flash'],
+]) {
+  test(source + ' uploads ' + model + ' on the first sync without waiting for a tier', async t => {
+    const f = await fixture(t);
+    f.guard.magpie.sources[source].startAt = start;
+    t.mock.method(Date, 'now', () => Date.parse(start) + 1);
+    writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '');
+    const pi = source === 'pi-coding-agent';
+    if (pi) piFiles(t)('call', start, 'call', model);
+    else claudeFiles(t)('call', start, model);
+    await f.sync();
+    assert.equal(history().tools[source].windowGuard.reasons.ledger_pending, undefined);
+    assert.deepEqual([...f.table.get(source + start).values()].map(row => row[1]), [pi ? 'magpie/' + model : model]);
+    assert.equal(f.total(source), 118);
+  });
+}
+
+for (const [source, model, expected] of [
+  ['pi-coding-agent', 'openai/actual', 'magpie/openai/actual-priority'],
+  ['claude-code', 'actual', 'actual-priority'],
+  ['claude-code', 'gpt-6.2-astra', 'gpt-6.2-astra-priority'],
+  ['claude-code', undefined, 'magpie/openai/actual-priority'],
+]) {
+  test(source + ' waits for a late Priority row (' + (model ?? 'missing model') + ')', async t => {
+    const f = await fixture(t);
+    f.guard.magpie.sources[source].startAt = start;
+    t.mock.method(Date, 'now', () => Date.parse(start) + 600_000);
+    const pi = source === 'pi-coding-agent';
+    if (pi) piFiles(t)('call', start, 'call', model);
+    else claudeFiles(t)('call', start, model);
+    writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '');
+    await f.sync();
+    assert.equal(f.table.size, 0);
+    assert.equal(history().tools[source].windowGuard.reasons.ledger_pending, 1);
+    priorityLedger(pi ? 'pi' : 'claude', model?.split('/').at(-1));
+    await f.sync();
+    assert.deepEqual([...f.table.get(source + start).values()].map(row => row[1]), [expected]);
+    assert.equal(f.total(source), 118);
+    await f.sync();
+    assert.equal(history().uploaded.buckets, 0);
+  });
+}
+
+test('Pi does not wait before the tier cut or beyond ten minutes', async t => {
+  const f = await fixture(t);
+  const write = piFiles(t);
+  const source = 'pi-coding-agent';
+  f.guard.magpie.sources[source].startAt = next;
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '');
+  let now = Date.parse(start) + 1;
+  t.mock.method(Date, 'now', () => now);
+  write('before', start, 'before');
+  await f.sync();
+  assert.equal(f.total(source), 118);
+  now = Date.parse(next) + 600_001;
+  write('expired', next, 'expired');
+  await f.sync();
+  assert.equal(f.total(source, next), 118);
+});
+
+test('reset keeps the rebuild marker for an incomplete ledger even without a guarded window', async t => {
+  await fixture(t);
+  claudeFiles(t)('native', start, 'claude-sonnet-4-5');
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '{');
+  await resetLocal();
+  assert.equal(loadState().rebuildMagpie, true);
+});
+
+test('reset with only cached settings holds concrete Pi models until the tier cut is known', async t => {
+  const f = await fixture(t);
+  const source = 'pi-coding-agent';
+  await f.sync();
+  piFiles(t)('call', start, 'call');
+  priorityLedger('pi');
+  f.rows = [bucket('High', 2)];
+  f.settingsStatus = 400;
+  await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
+  assert.equal(history().tools[source].windowGuard.reasons.invalid_settings, 1);
+  assert.equal(f.table.has(source + start), false);
+  assert.equal(f.total(), 2);
+  assert.equal(loadState().rebuildMagpie, true);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.equal([...f.table.get(source + start).values()][0][1], 'magpie/openai/actual-priority');
+  assert.equal(loadState().rebuildMagpie, undefined);
+});
+
+test('Pi rebuilds and keeps syncing concrete response models without a ledger', async t => {
+  const f = await fixture(t);
+  const write = piFiles(t);
+  const source = 'pi-coding-agent';
+  saveConfig({ ...loadConfig(), magpieStartAt: undefined });
   write('one', start);
   await f.sync();
   assert.equal(loadConfig().magpieStartAt, 'none');
@@ -849,7 +951,8 @@ test('Pi rebuilds and keeps syncing concrete response models without a ledger', 
   assert.equal(loadState().rebuildMagpie, undefined);
   await f.sync();
   assert.equal(history().uploaded.buckets, 0);
-  write('two', next);
+  t.mock.method(Date, 'now', () => Date.parse(next) + 1);
+  write('two', next, 'two');
   await f.sync();
   assert.equal(f.total(source, next), 118);
   for (const rows of f.table.values()) assert.equal([...rows.values()][0][1], 'magpie/openai/actual');
@@ -917,14 +1020,10 @@ for (const outage of ['ledger', 'settings']) {
   test('unenrolled Claude group waits across reset and retries without ' + outage, async t => {
     const f = await fixture(t);
     const write = claudeFiles(t);
-    const ledger = () => writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, JSON.stringify({
-      t: start, agent: 'claude', response_id: 'call', status: 200, provider: 'openai',
-      model: 'actual', tier_served: 'priority', in: 100, out: 18, cache_read: 0, cache_write: 0,
-    }) + '\n');
     await f.sync(); // cache the privacy choice for a settings outage
     write('call', start, 'group/lab');
     if (outage === 'settings') {
-      ledger();
+      priorityLedger('claude');
       f.settingsStatus = 400;
     } else {
       // A no-ledger whole-source snapshot from before reset lacks call evidence.
@@ -944,7 +1043,7 @@ for (const outage of ['ledger', 'settings']) {
       assert.equal(f.total('claude-code', next), 118);
       assert.equal(f.table.has('claude-code' + start), false);
       assert.equal(history().tools['claude-code'].windowGuard.reasons.ledger_unavailable, 1);
-      ledger();
+      priorityLedger('claude');
     } else f.settingsStatus = 200;
     await f.sync();
     assert.equal(f.total('claude-code'), outage === 'ledger' ? 138 : 118);

@@ -46,6 +46,15 @@ function servedTier({ provider, host, tier_served: tier }) {
   return api && tier === 'default' ? '' : null;
 }
 
+// Claude Code also tags direct calls for matching. Only skip the wait for
+// known families that keep tool speed. "claude-unknown" is a parser fallback.
+function mayOverrideTier(model) {
+  if (!concrete(model)) return true;
+  if (model.includes('/')) return !/^(?:anthropic|claude|google|gemini)\//i.test(model);
+  const id = bareModel(model).toLowerCase();
+  return id === 'claude-unknown' || !/^(?:claude|gemini)-/.test(id);
+}
+
 const reasoning = /:(?:none|minimal|low|medium|high|xhigh|max)(?:\+(?:none|minimal|low|medium|high|xhigh|max))*$/;
 const baseId = model => model.split('/').at(-1).replace(/\[1m\]/gi, '').replace(reasoning, '');
 
@@ -231,29 +240,34 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
         if (kind === 'opencode') for (const row of rows) claims.set(row, (claims.get(row) || 0) + 1);
       }
       return entries.map(e => {
-        if (!e.magpie || new Date(e.timestamp).getTime() < cut) return e;
+        if (!e.magpie) return e;
+        const time = new Date(e.timestamp).getTime();
+        if (time < cut) return e;
         const m = e.magpie;
         const piModel = kind === 'pi' && concrete(m.responseModel);
         const possible = matches.get(e);
         const rows = conflictingResponses.size ? possible.filter(row => !conflictingResponses.has(row.responseId)) : possible;
         const unique = rows.length === 1 && (kind !== 'opencode' || claims.get(rows[0]) === 1);
         const actual = piModel ? `magpie/${m.responseModel}` : unique ? ledgerModel(rows[0]) : null;
-        if (!actual && (kind !== 'claude' || isGroup(e.model))
-          && now - new Date(e.timestamp).getTime() <= 600_000) {
-          const window = tierCuts.has(e.source) ? roundToHalfHour(e.timestamp)
-            : new Date(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS);
-          this.pending.push({ source: e.source, project: e.project, bucketStart: window.toISOString() });
+        const tierCut = tierCuts.get(e.source);
+        const raw = tierCut == null ? null : roundToHalfHour(e.timestamp).getTime();
+        const useTier = raw !== null && Math.floor(raw / HALF_HOUR_MS) * HALF_HOUR_MS >= tierCut;
+        if (now - time <= 600_000) {
+          const waitForModel = !actual && (kind !== 'claude' || isGroup(e.model));
+          // A concrete model can arrive before the ledger records its served tier.
+          const waitForTier = useTier && !unique && ctx.ledgerExists && !ctx.incomplete
+            && mayOverrideTier(piModel ? m.responseModel : e.model);
+          if (waitForModel || waitForTier) {
+            const window = raw ?? Math.floor(time / HALF_HOUR_MS) * HALF_HOUR_MS;
+            this.pending.push({ source: e.source, project: e.project, bucketStart: new Date(window).toISOString() });
+          }
         }
         const legacy = attributedModel(e, actual, kind);
         let model = legacy;
-        const tierCut = tierCuts.get(e.source);
-        if (tierCut != null) {
-          const raw = roundToHalfHour(e.timestamp).getTime();
-          if (Math.floor(raw / HALF_HOUR_MS) * HALF_HOUR_MS >= tierCut) {
-            const match = unique && possible.length === 1 && !tierConflicts.has(rows[0]) ? rows[0] : null;
-            model = tierModel(e, kind, match, raw, nativeStart, legacy);
-            if (model.length > 100) this.tooLong.push({ source: e.source, bucketStart: new Date(raw).toISOString() });
-          }
+        if (useTier) {
+          const match = unique && possible.length === 1 && !tierConflicts.has(rows[0]) ? rows[0] : null;
+          model = tierModel(e, kind, match, raw, nativeStart, legacy);
+          if (model.length > 100) this.tooLong.push({ source: e.source, bucketStart: new Date(raw).toISOString() });
         }
         if (onArchiveMove && loaded.size && !piModel && possible.some(involvesArchive)) {
           if (model !== e.model) onArchiveMove(e, e.model, model);
