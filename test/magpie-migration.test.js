@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -387,7 +387,7 @@ for (const source of ['claude-code', 'omp']) {
   }
 }
 
-test('a skipped parser with rows delays only its own previously uploaded post-cut windows', async t => {
+test('a skipped parser delays its own uploaded post-cut windows, a warning alone does not', async t => {
   const f = fixture(t);
   const { apiUrl, received } = await server(t, f, { uploadProject: true });
   f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: NEXT });
@@ -402,6 +402,7 @@ test('a skipped parser with rows delays only its own previously uploaded post-cu
     for (const source of Object.keys(parsers)) parsers[source] = async () => ({
       buckets: ${JSON.stringify(rows)}.filter(b => b.source === source), sessions: [],
       skipped: source === 'omp' && ${skipped},
+      warnings: ['fixture: informational warning'],
     });
     const { runSync } = await import('./src/sync.js');
     await runSync({ quiet: true, surface: 'daemon', throws: true });
@@ -440,7 +441,7 @@ async function codexUpgrade(t, { merge = false, direct = false, totals = [120, 1
   }
   const first = rollout('first', T, totals[0]);
   const second = rollout('second', T, totals[1]);
-  const ledger = (id, total) => JSON.stringify({ t: T, agent: 'codex', provider: 'deepseek', model: 'deepseek-flash',
+  const ledger = (id, total, t = T) => JSON.stringify({ t, agent: 'codex', provider: 'deepseek', model: 'deepseek-flash',
     response_id: id, status: 200, in: total - 2, out: 2, cache_read: 0, cache_write: 0 }) + '\n';
   if (!direct) writeFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, merge ? ledger('second', totals[1]) : '');
   const sync = (setup = '') => f.run(setup + restrict(['codex']) + `
@@ -470,7 +471,7 @@ async function codexUpgrade(t, { merge = false, direct = false, totals = [120, 1
     writeFileSync(archive, ledger('first', totals[0]));
     await checkUpgrade();
   }
-  return { f, first, second, rollout, sync, checkUpgrade, received, history, hashes, before };
+  return { f, first, second, rollout, ledger, sync, checkUpgrade, received, stored, history, hashes, before };
 }
 
 for (const direct of [false, true]) {
@@ -514,18 +515,24 @@ test('Codex archive merge stays at 240 across complete reads', async t => {
   await checkUpgrade();
 });
 
+const denyStat = file => `
+  import fs from 'node:fs';
+  import { syncBuiltinESMExports } from 'node:module';
+  const stat = fs.statSync;
+  fs.statSync = (path, ...args) => {
+    if (path === ${JSON.stringify(file)}) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+    return stat(path, ...args);
+  };
+  syncBuiltinESMExports();
+`;
+const noDecoder = `
+  import zlib from 'node:zlib';
+  Object.defineProperty(zlib, 'createZstdDecompress', { value: undefined });
+`;
+
 test('Codex keeps the archive split protected when a listed rollout cannot be read', async t => {
   const { first, sync, checkUpgrade, history, hashes, before } = await codexUpgrade(t);
-  await sync(`
-    import fs from 'node:fs';
-    import { syncBuiltinESMExports } from 'node:module';
-    const stat = fs.statSync;
-    fs.statSync = (path, ...args) => {
-      if (path === ${JSON.stringify(first)}) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
-      return stat(path, ...args);
-    };
-    syncBuiltinESMExports();
-  `);
+  await sync(denyStat(first));
   assert.deepEqual(hashes(), before);
   assert.equal(history().warnings.read_failed, 1);
   await checkUpgrade();
@@ -540,10 +547,7 @@ test('Codex archive merge stays at 2,976 when zstd is unavailable and plain roll
     // On Node 20 the decoder is already absent and the file is never opened.
     writeFileSync(file + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
     rmSync(file);
-    await sync(`
-      import zlib from 'node:zlib';
-      Object.defineProperty(zlib, 'createZstdDecompress', { value: undefined });
-    `);
+    await sync(noDecoder);
     assert.equal(history().warnings.decoder_unavailable, 1);
     assert.equal(history().skipped, undefined);
     assert.equal(history().buckets, file === first ? 1 : 0, 'also exercise the empty sync fast path');
@@ -554,6 +558,72 @@ test('Codex archive merge stays at 2,976 when zstd is unavailable and plain roll
     rmSync(file + '.zst');
   }
   await checkUpgrade();
+});
+
+const cannotDenyOpen = process.platform === 'win32' || process.getuid?.() === 0;
+for (const [failure, direct] of [['decoder', false], ['stat', false], ['open', false], ['decoder', true]]) {
+  test(`Codex updates today's half hour every run despite a week-old ${failure} failure${direct ? ' without Magpie' : ''}`, async t => {
+    if (failure === 'open' && cannotDenyOpen) {
+      return t.skip('requires POSIX file permissions and a non-root user');
+    }
+    const { f, first, rollout, ledger, sync, stored, history, hashes, before, checkUpgrade } = await codexUpgrade(t, { direct });
+    const today = '2026-11-12T09:00:00.000Z';
+    const plain = readFileSync(first);
+    const compressed = failure === 'decoder';
+    if (compressed) {
+      // Compression happens today. Its mtime is not the last call's time.
+      writeFileSync(first + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
+      utimesSync(first + '.zst', new Date(today), new Date(today));
+      rmSync(first);
+    } else {
+      utimesSync(first, new Date(T), new Date(T));
+      if (failure === 'open') {
+        f.env.VIBE_USAGE_CODEX_CACHE = '0';
+        chmodSync(first, 0o000);
+      }
+    }
+    const setup = compressed ? noDecoder : failure === 'stat' ? denyStat(first) : '';
+    for (const [minute, delta, total] of [[5, 20, 20], [15, 40, 60], [25, 40, 100]]) {
+      const now = Date.parse(today) + minute * 60_000;
+      const at = new Date(now).toISOString();
+      const id = `today-${minute}`;
+      rollout(id, at, delta);
+      if (!direct) appendFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, ledger(id, delta, at));
+      const result = await sync(setup + `Date.now = () => ${now};`);
+      const rows = [...stored.values()].filter(b => b.bucketStart === today);
+      assert.deepEqual(rows.map(b => [b.model, b.totalTokens]), [[direct ? 'gpt-5' : 'magpie/deepseek/deepseek-flash', total]]);
+      assert.equal(history().skipped, undefined);
+      assert.equal(history().warnings[compressed ? 'decoder_unavailable' : 'read_failed'], 1);
+      assert.equal(history().warnings.upload_withheld, direct ? undefined : 1);
+      if (!direct) assert.deepEqual(hashes(), before);
+      if (compressed) {
+        assert.match(result.stderr, /请升级到 Node 22\.15 或更高版本/);
+        assert.doesNotMatch(result.stderr, /下次同步会重新核对/);
+      }
+    }
+    if (compressed) {
+      rmSync(first + '.zst');
+      writeFileSync(first, plain);
+    } else {
+      chmodSync(first, 0o600);
+    }
+    if (!direct) await checkUpgrade();
+  });
+}
+
+test('a denied old header may belong to a fork’s missing parent, so its replay must not upload', { skip: cannotDenyOpen }, async t => {
+  const { f, first, sync, received, history, hashes, before } = await codexUpgrade(t);
+  const fork = readFileSync(first, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  fork[0].payload = { ...fork[0].payload, id: 'fork', forked_from_id: 'first' };
+  for (const line of fork) line.timestamp = '2026-11-12T09:00:00.000Z';
+  writeFileSync(join(dirname(first), 'rollout-fork.jsonl'), fork.map(JSON.stringify).join('\n') + '\n');
+  f.env.VIBE_USAGE_CODEX_CACHE = '0';
+  utimesSync(first, new Date(T), new Date(T));
+  chmodSync(first, 0o000);
+  await sync();
+  assert.deepEqual(received.flatMap(p => p.buckets ?? []), []);
+  assert.equal(history().skipped, true);
+  assert.deepEqual(hashes(), before);
 });
 
 test('sync automatically chooses none on first use and current half-hour end after a Key rebound', async t => {

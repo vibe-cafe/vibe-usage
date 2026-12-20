@@ -43,10 +43,14 @@ function archiveFlip(oldKeys, current, uploaded, moves) {
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
 export function planMagpieMigration(buckets, state, {
-  startAt, failed = false, pending = [], archiveMoves, incompleteSources,
+  startAt, failed = false, pending = [], archiveMoves, incompleteThrough,
 } = {}) {
   const start = magpieStartTime(startAt);
-  const afterCut = coord => start !== null && Date.parse(coord.slice(coord.lastIndexOf('|') + 1)) >= start;
+  const afterCut = (coord, throughMs = Infinity) => {
+    if (start === null) return false;
+    const time = Date.parse(coord.slice(coord.lastIndexOf('|') + 1));
+    return time >= start && time <= throughMs;
+  };
   const current = new Map();
   const previous = new Map();
   for (const b of buckets) {
@@ -70,10 +74,11 @@ export function planMagpieMigration(buckets, state, {
     // The missing rollout may be the only evidence of an archive move.
     // Keep even vanished keys, and never commit a partial sum over an old
     // hash. New windows (including today's first upload) have no old keys.
-    if (incompleteSources?.size && incompleteSources.has(coord.slice(0, coord.indexOf('|'))) && afterCut(coord)) {
+    const throughMs = incompleteThrough?.get(coord.slice(0, coord.indexOf('|')));
+    if (throughMs != null && afterCut(coord, throughMs)) {
       for (const key of oldKeys) preserveBuckets.add(key);
       if (rows && [...rows].some(([key, b]) => bucketHash(b) !== state.buckets[key])) {
-        held.set(coord, '本次用量读取不完整；下次同步会重新核对归档');
+        held.set(coord, '本次用量读取不完整；用量读全后再核对归档');
       }
       continue;
     }

@@ -2,6 +2,7 @@ import { normalizeUsageRecord } from './codex-usage-record.js';
 import {
   closeSync,
   createReadStream,
+  lstatSync,
   openSync,
   readSync,
   readdirSync,
@@ -131,7 +132,8 @@ function findRolloutFiles(dir, strict, discovery, root = true) {
     // just listed disappearing, or a permission error, leaves a partial view.
     if (root && err?.code === 'ENOENT') return results;
     if (strict && err?.code !== 'ENOENT') throw err;
-    discovery.readFailed = true;
+    // A directory's mtime says nothing about appends to its children.
+    discovery.readFailedThroughMs = Infinity;
   }
   return results;
 }
@@ -887,6 +889,9 @@ const BACKLOG_SHARE = 2 / 3;
 // Codex writes it when it compresses an old conversation, so its mtime is that
 // day, not the conversation's.
 const RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+// Codex Desktop's MIN_ROLLOUT_AGE. A .zst written today can only contain
+// calls from a rollout that was already idle for a week.
+const COMPRESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * The order in which a run reads sessions. `recent`: the keys of sessions with
@@ -1489,25 +1494,19 @@ function undecodableRollout(err, cacheStats) {
 }
 
 async function parseNativeCodex(options = {}) {
-  const discovery = { undecodable: 0, readFailed: false };
+  const discovery = { undecodable: 0, compressedThroughMs: -Infinity, readFailedThroughMs: -Infinity };
   const result = await parseCodexHomes(options, discovery);
-  // Best-effort reads still return the other rollouts. Tell sync that their
-  // sums cannot replace the hashes used by the Magpie migration guard.
-  if (discovery.readFailed) {
-    result.warnings ??= [];
+  const throughMs = Math.max(discovery.readFailedThroughMs, discovery.compressedThroughMs);
+  if (throughMs === -Infinity) return result;
+  result.incompleteThroughMs = throughMs;
+  result.warnings ??= [];
+  if (discovery.readFailedThroughMs !== -Infinity) {
     result.warnings.push('codex: 部分会话读取失败，本次统计可能不完整，请检查文件权限后重试');
   }
-  if (discovery.undecodable === 0) return result;
-  // Node without node:zlib zstd (before 22.15): these rollouts stay unread as
-  // in every earlier release, and the rest of Codex still syncs. Said on every
-  // run, since the usage they hold is missing from the upload.
-  return {
-    ...result,
-    warnings: [
-      ...(result.warnings || []),
-      `codex: ${discovery.undecodable} 个压缩的旧对话（.jsonl.zst）没有统计：当前 Node ${process.version} 没有 zstd 解压，需要 Node 22.15 或更高版本`,
-    ],
-  };
+  if (discovery.undecodable) {
+    result.warnings.push(`codex: ${discovery.undecodable} 个压缩的旧对话（.jsonl.zst）没有统计：当前 Node ${process.version} 没有 zstd 解压，请升级到 Node 22.15 或更高版本`);
+  }
+  return result;
 }
 
 /**
@@ -1671,6 +1670,21 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       && magpie.ledgerExists === false && !magpie.failed),
   };
   const startedAt = Date.now();
+  const compressionCutoff = startedAt - COMPRESSION_AGE_MS;
+  const latestUsage = (compressed, mtimeMs) => compressed ? Math.min(mtimeMs, compressionCutoff) : mtimeMs;
+  const noteReadFailure = throughMs => {
+    discovery.readFailedThroughMs = Math.max(discovery.readFailedThroughMs, throughMs);
+  };
+  // Apply the same bound whether access to a cold rollout fails at its
+  // header or at its usage (a cached header). Keep the existing full skip
+  // for configured roots, recent files and unreadable continuation groups.
+  const omitColdRollout = (file, err) => {
+    if (err?.code !== 'EACCES' || file.strict || file.members || magpie?.startAt === undefined) return false;
+    const throughMs = latestUsage(file.compressed, file.signature.mtimeMs);
+    if (throughMs > compressionCutoff) return false;
+    noteReadFailure(throughMs);
+    return true;
+  };
   const budget = workBudgetMs();
   const overBudget = () => Date.now() - startedAt >= budget;
   const cacheStats = {
@@ -1685,7 +1699,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // One manifest per home, read once (see codex-cache.js); written back at the
   // end of the run when what it should hold changed (writeCodexManifests()).
   const manifests = new Map(codexHomes.map(codexHome => [codexHome, loadCodexManifest(codexHome)]));
-  const files = [];
+  let files = [];
   const canDecompress = zstdDecoderAvailable();
   for (const { codexHome, dir, strict } of dirs) {
     let filePaths;
@@ -1706,9 +1720,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         if (stat.size <= 0) continue;
         const compressed = isCompressedRollout(filePath);
         if (compressed && !canDecompress) {
-          // Exactly what every release before this one did with these files.
-          // Reported on every run (see parseNativeCodex()).
           discovery.undecodable++;
+          discovery.compressedThroughMs = Math.max(discovery.compressedThroughMs, latestUsage(compressed, stat.mtimeMs));
           continue;
         }
         const signature = fileSignature(stat);
@@ -1736,7 +1749,16 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${codexHome}`],
           };
         }
-        discovery.readFailed = true;
+        // A denied stat may still leave metadata for the directory entry.
+        // Never use a symlink's own mtime to bound the target's usage.
+        let throughMs = Infinity;
+        if (err?.code === 'EACCES') {
+          try {
+            const stat = lstatSync(listedPath);
+            if (stat.isFile()) throughMs = latestUsage(isCompressedRollout(listedPath), stat.mtimeMs);
+          } catch { /* unknown time range */ }
+        }
+        noteReadFailure(throughMs);
       }
     }
   }
@@ -1759,6 +1781,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // read only through the first session_meta so ordinary sessions can avoid
   // the former all-files replay-index pass.
   const candidatesById = new Map();
+  let deniedHeader = false;
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const reusableHeader = file.cache?.header || (file.appendTail ? file.priorCache?.header : null);
@@ -1773,6 +1796,10 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         updateFileCache(file, { header: file.header });
       } catch (err) {
         if (isZstdDecodeError(err)) return undecodableRollout(err);
+        if (omitColdRollout(file, err)) {
+          deniedHeader = true;
+          continue;
+        }
         // An unreadable header may hide another segment of a known session.
         // Never upload the remaining readable segment as its complete total.
         return {
@@ -1794,6 +1821,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     }
   }
 
+  if (deniedHeader) files = files.filter(file => file.header);
   const duplicateIds = new Set(
     [...candidatesById].filter(([, candidates]) => candidates.length > 1).map(([id]) => id)
   );
@@ -1802,6 +1830,11 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     const parentId = file.header?.forkedFromId
       || (file.header?.isSubagent ? file.header.parentThreadId : null);
     if (parentId) referencedParentIds.add(parentId);
+  }
+  // An unreadable parent can affect a much newer window: forks replay the
+  // parent's usage at fork time. Retain the original skip in that case.
+  if (deniedHeader && [...referencedParentIds].some(id => !candidatesById.has(id))) {
+    return { buckets: [], sessions: [], skipped: true };
   }
 
   // From here on running out of budget no longer skips the source. What is
@@ -2034,7 +2067,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
               warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${file.codexHome}`],
             };
           }
-          discovery.readFailed = true;
+          noteReadFailure(latestUsage(file.compressed, file.signature.mtimeMs));
           indexDone.add(file.filePath);
           continue;
         }
@@ -2295,6 +2328,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
           });
         } catch (err) {
           if (isZstdDecodeError(err)) return undecodableRollout(err, cacheStats);
+          if (omitColdRollout(file, err)) continue;
           throw err;
         }
         if (!file.members) cacheStats.filesRead++;
