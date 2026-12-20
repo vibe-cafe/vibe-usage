@@ -1447,7 +1447,7 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (header || index) file.cache = { ...own, header, index, ...(copyOf ? { copyOf } : {}) };
 }
 
-function mergeFileResults(results, magpie, ultrafastStartMs = null) {
+async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
   const entries = [];
   const magpieEntries = [];
   const sessions = [];
@@ -1472,7 +1472,7 @@ function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  for (const entry of magpie ? magpie.attribute(magpieEntries, 'codex') : magpieEntries) entries.push(entry);
+  for (const entry of magpie ? await magpie.attribute(magpieEntries, 'codex') : magpieEntries) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
 
@@ -2318,7 +2318,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   for (const id of duplicateIds) if (groups.has(id)) files.push(groups.get(id));
   // In the order one pass over every file produces them.
   const results = files.filter(file => resultByFile.has(file)).map(file => resultByFile.get(file));
-  const merged = { ...mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
   try {
     writeCodexManifests(manifests, files, pendingPaths.size === 0, referencedParentIds);
   } catch {

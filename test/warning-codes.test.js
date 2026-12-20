@@ -27,6 +27,7 @@ const CASES = [
   ['cursor: CSV 最新 token 事件停在 2026-11-22T00:00:00.000Z，Billing V2 补回 2 个更新的 token 事件。', 'fallback_used'],
   ['cursor: Billing V2 本次读取失败，已尝试仪表盘事件接口；下次重试 Billing V2。', 'export_unusable'],
   // Claude Code / Claude Desktop
+  ['Claude Code: Magpie 账本读取失败或末行不完整，暂缓上传无法核对桥接的会话，请检查账本和归档后重试。', 'upload_withheld'],
   [`Claude Code: cannot read directory ${PROJECT_DIR}: EACCES: permission denied, scandir '${PROJECT_DIR}'`, 'dir_unreadable'],
   [`Claude Code: cannot read directory ${HOME}/.claude: not a directory`, 'dir_unreadable'],
   [`Claude Code: cannot stat ${FILE}: EACCES: permission denied, stat '${FILE}'`, 'read_failed'],

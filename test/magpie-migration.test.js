@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { promisify } from 'node:util';
-import { gunzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 
 const home = mkdtempSync(join(tmpdir(), 'vibe-magpie-migration-'));
 const oldEnv = { ...process.env };
@@ -137,10 +137,10 @@ function fixture(t) {
     read(name) { return JSON.parse(readFileSync(join(root, name))); },
   };
 }
-async function server(t, f) {
+async function server(t, f, settings = {}) {
   const received = [];
   const http = createServer((req, res) => {
-    if (req.url.split('?')[0] === '/api/usage/settings') { res.end(JSON.stringify({ uploadProject: false })); return; }
+    if (req.url.split('?')[0] === '/api/usage/settings') { res.end(JSON.stringify({ uploadProject: false, ...settings })); return; }
     if (req.url === '/api/usage/account') { res.end('{}'); return; }
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -225,6 +225,61 @@ test('quiet sync guards live windows after privacy mapping and prunes entirely v
   assert.doesNotMatch(vanished.stderr, /暂停上传/);
   assert.deepEqual(f.read('state.json').buckets, {});
   assert.deepEqual(f.read('state.json').sessions, {}, 'ordinary session pruning is unchanged');
+});
+
+test('quiet sync after rotation neither flips a tier nor uploads a bridge, even after rebuilding caches', async t => {
+  const f = fixture(t);
+  const { apiUrl, received } = await server(t, f, { activity: true });
+  f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: 'none' });
+  seedOmp(f);
+  seedLedger(f);
+  const live = f.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  const call = { ...JSON.parse(readFileSync(live)), tier_served: 'priority', provider: 'claude',
+    model: 'claude-sonnet-4-6', rid: 'bridge' };
+  writeFileSync(live, JSON.stringify(call) + '\n');
+  const dir = join(f.env.VIBE_USAGE_CLAUDE_DIRS, 'projects', 'fixture');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'bridge.jsonl'), [
+    { type: 'user', timestamp: T },
+    { type: 'assistant', timestamp: '2026-11-05T09:00:05Z', requestId: 'bridge',
+      message: { id: 'different', model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 20 } } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const command = restrict(['omp', 'claude-code']) + `
+    const { runSync } = await import('./src/sync.js');
+    await runSync({ quiet: true, surface: 'daemon', throws: true });
+  `;
+  await f.run(command);
+  const before = f.read('state.json');
+  assert.deepEqual(received.flatMap(p => p.buckets.map(b => b.model)), ['magpie/claude/claude-sonnet-4-6-priority']);
+  const timing = received.flatMap(p => [...(p.sessions ?? []), ...(p.activity ?? [])]);
+  assert.ok(timing.every(r => r.source !== 'claude-code'));
+  const archive = join(f.root, 'usage-archive', 'usage-000001.jsonl');
+  mkdirSync(dirname(archive));
+  writeFileSync(archive, readFileSync(live));
+  writeFileSync(live, '');
+  const quiet = async () => {
+    const result = await f.run(command);
+    assert.doesNotMatch(result.stderr, /暂停上传|翻转|读取失败|暂缓上传/);
+    assert.deepEqual(f.read('state.json'), before);
+    assert.equal(received.length, 1);
+  };
+  await quiet();
+  const compressed = gzipSync(readFileSync(archive));
+  writeFileSync(archive + '.gz', compressed);
+  rmSync(archive);
+  f.env.VIBE_USAGE_CACHE_DIR = join(f.root, 'rebuilt');
+  await quiet();
+  writeFileSync(archive + '.gz', compressed.subarray(0, -4));
+  const broken = await f.run(command);
+  assert.match(broken.stderr, /本机账本读取失败.*暂停上传/);
+  const { tools } = f.read('sync-history.json').entries.at(-1);
+  assert.equal(tools.omp.warnings.upload_withheld, 1);
+  assert.equal(tools['claude-code'].skipped, true);
+  assert.equal(tools['claude-code'].warnings.upload_withheld, 1);
+  assert.deepEqual(f.read('state.json'), before);
+  assert.equal(received.length, 1);
+  writeFileSync(archive + '.gz', compressed);
+  await quiet();
 });
 
 test('sync automatically chooses none on first use and current half-hour end after a Key rebound', async t => {

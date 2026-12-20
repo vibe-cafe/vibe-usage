@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 
 const suiteHome = mkdtempSync(join(tmpdir(), 'vibe-magpie-suite-'));
 const originalEnv = { ...process.env };
@@ -20,6 +21,7 @@ function restoreEnv(env) {
 }
 test.after(() => { restoreEnv(originalEnv); rmSync(suiteHome, { recursive: true, force: true }); });
 const { createMagpieContext } = await import('../src/parsers/magpie.js');
+const { magpieManifestToken } = await import('../src/parsers/parser-cache.js');
 const { parse: claude } = await import('../src/parsers/claude-code.js');
 const { parse: codex } = await import('../src/parsers/codex.js');
 const { parse: pi } = await import('../src/parsers/pi-coding-agent.js');
@@ -63,6 +65,14 @@ function row(extra = {}) {
   return { t: T, ms: 100, agent: 'pi', provider: 'deepseek', model: 'deepseek-flash',
     req: 'group/lab', response_id: 'response-1', session: 'ses_fixture',
     in: 100, out: 20, cache_read: 30, cache_write: 10, status: 200, ...extra };
+}
+
+function archive(f, name, rows) {
+  const file = join(dirname(f.file), 'usage-archive', name);
+  mkdirSync(dirname(file), { recursive: true });
+  const data = rows.map(JSON.stringify).join('\n') + '\n';
+  writeFileSync(file, name.endsWith('.gz') ? gzipSync(data) : data);
+  return file;
 }
 
 function synthetic(f, tool, { model = 'group/lab', provider = 'magpie', responseModel,
@@ -232,6 +242,185 @@ test('Codex cache hits and append tails keep raw ids/models and reapply attribut
   assert.deepEqual(copied.buckets, appended.buckets);
 });
 
+test('rotation preserves all five tools across plain archives, compression, copies and a cold rebuild', async t => {
+  const f = fixture(t);
+  const calls = Object.keys(parsers).map(agent => {
+    synthetic(f, agent, { responseId: agent });
+    return row({ agent, response_id: agent, rid: 'req-' + agent, tier_served: 'flex' });
+  });
+  const scan = async (warm = false) => {
+    const magpie = context();
+    const results = await Promise.all(Object.entries(parsers).map(async ([tool, parse]) => {
+      const { buckets, sessions, cache } = await parse({ magpie });
+      if (tool === 'codex' && warm) assert.equal(cache.filesRead, 0);
+      assert.deepEqual(buckets.map(b => b.model), ['magpie/deepseek/deepseek-flash-flex'], tool);
+      return { buckets, sessions };
+    }));
+    assert.equal(magpie.failed, false);
+    return results;
+  };
+  f.ledger(calls);
+  const baseline = await scan();
+  archive(f, 'usage-000002.jsonl', calls.slice(2, 4));
+  const first = archive(f, 'usage-000001.jsonl', calls.slice(0, 2));
+  f.ledger(calls.slice(4));
+  for (const name of ['usage-2.jsonl', 'usage-000003.jsonl.tmp', 'other-000003.jsonl', 'usage-000003.jsonl.gz.part']) {
+    archive(f, name, [row({ response_id: 'claude', model: 'conflict' })]);
+  }
+  assert.deepEqual(await scan(true), baseline);
+  writeFileSync(first + '.gz', 'compression in progress');
+  assert.deepEqual(await scan(true), baseline, 'the plain sibling wins');
+  writeFileSync(first + '.gz', gzipSync(readFileSync(first)));
+  rmSync(first);
+  archive(f, 'usage-000003.jsonl.gz', [calls[1], calls[4]]);
+  assert.deepEqual(await scan(true), baseline, 'archive/archive and archive/live copies');
+  process.env.VIBE_USAGE_CACHE_DIR = join(f.root, 'cold');
+  assert.deepEqual(await scan(), baseline);
+});
+
+test('archive-only XDG discovery bypasses a no-ledger snapshot and checks bridges even without a cut', async t => {
+  const f = fixture(t);
+  synthetic(f, 'claude', { requestId: 'bridge' });
+  delete process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  process.env.XDG_CONFIG_HOME = join(f.root, 'xdg');
+  const absent = createMagpieContext();
+  assert.equal((await claude({ magpie: absent })).sessions.length, 1);
+  assert.ok(magpieManifestToken(absent));
+  const file = join(process.env.XDG_CONFIG_HOME, 'magpie', 'usage.jsonl');
+  archive({ file }, 'usage-000001.jsonl.gz', [row({ rid: 'bridge', provider: 'claude', response_id: 'elsewhere' })]);
+  let checks = 0;
+  const magpie = createMagpieContext({ onPossible: () => { checks++; } });
+  const result = await claude({ magpie });
+  assert.equal(magpie.ledgerExists, true);
+  assert.equal(magpieManifestToken(magpie), null);
+  assert.equal(checks, 1);
+  assert.deepEqual(result.buckets, []);
+  assert.deepEqual(result.sessions, []);
+  assert.equal(result.skipped, undefined);
+});
+
+test('one shared archive scan, including a split UTF-8 line, and a new live offset after rotation', async t => {
+  const f = fixture(t);
+  synthetic(f, 'omp');
+  const large = row({ provider: 'claude', rid: '跨块'.repeat(15000), response_id: 'old' });
+  const archived = [large, row()];
+  archive(f, 'usage-000001.jsonl.gz', archived);
+  f.ledger([row({ response_id: 'previous', model: 'previous-model' })]);
+  const shared = context();
+  const results = await Promise.all([omp({ magpie: shared }), omp({ magpie: shared })]);
+  for (const r of results) assert.equal(r.buckets[0].model, 'magpie/deepseek/deepseek-flash');
+  assert.equal(shared.isBridge([large.rid]), true);
+  assert.equal(shared.bytesRead, Buffer.byteLength(archived.map(JSON.stringify).join('\n') + '\n') + readFileSync(f.file).length);
+  archive(f, 'usage-000002.jsonl', [JSON.parse(readFileSync(f.file))]);
+  f.ledger([row({ response_id: 'new' })]);
+  synthetic(f, 'omp', { responseId: 'new' });
+  assert.equal((await omp({ magpie: shared })).buckets[0].model, 'magpie/deepseek/deepseek-flash');
+});
+
+test('copies do not hide conflicting responses or merge distinct OpenCode calls', async t => {
+  const f = fixture(t);
+  synthetic(f, 'opencode');
+  const call = row({ agent: 'opencode', rid: 'one' });
+  archive(f, 'usage-000001.jsonl', [call]);
+  for (const extra of [{ rid: 'two' }, { model: 'another', out: 999 }, { tier_served: 'priority' }]) {
+    f.ledger([{ ...call, ...extra }]);
+    assert.equal((await opencode({ magpie: context() })).buckets[0].model, 'group/lab');
+  }
+  const noResponse = { ...call, response_id: undefined };
+  archive(f, 'usage-000001.jsonl', [noResponse]);
+  f.ledger([noResponse]);
+  assert.equal((await opencode({ magpie: context() })).buckets[0].model, 'magpie/deepseek/deepseek-flash');
+  f.ledger([{ ...noResponse, rid: 'two' }]);
+  assert.equal((await opencode({ magpie: context() })).buckets[0].model, 'group/lab');
+});
+
+test('a damaged archive or unreadable archive directory cannot confirm a non-bridge', async t => {
+  const f = fixture(t);
+  synthetic(f, 'claude', { requestId: 'maybe' });
+  f.ledger([row()]);
+  const gz = archive(f, 'usage-000001.jsonl.gz', [row()]);
+  const broken = async () => {
+    const magpie = createMagpieContext();
+    const result = await claude({ magpie });
+    assert.equal(magpie.failed, true);
+    assert.equal(result.skipped, true);
+    assert.deepEqual(result.buckets, []);
+    assert.deepEqual(result.sessions, []);
+    assert.match(result.warnings.join(' '), /Magpie/);
+    assert.equal(magpieManifestToken(magpie), null);
+  };
+  writeFileSync(gz, readFileSync(gz).subarray(0, -5));
+  await broken();
+  writeFileSync(gz, gzipSync('{"rid":"maybe"'));
+  await broken();
+  rmSync(gz);
+  writeFileSync(gz.slice(0, -3), '{"rid":"maybe"');
+  await broken();
+  rmSync(dirname(gz), { recursive: true });
+  writeFileSync(dirname(gz), 'not a directory');
+  await broken();
+});
+
+test('a segment disappearing after discovery is not an empty ledger', async t => {
+  const f = fixture(t);
+  synthetic(f, 'claude', { requestId: 'bridge' });
+  f.ledger([]);
+  const path = archive(f, 'usage-000001.jsonl', [row({ rid: 'bridge', provider: 'claude' })]);
+  const magpie = context();
+  magpie.discover();
+  rmSync(path);
+  const result = await claude({ magpie });
+  assert.equal(magpie.failed, true);
+  assert.equal(result.skipped, true);
+  assert.deepEqual(result.sessions, []);
+});
+
+test('an archive open failure stops the ordered scan before the live file and protects earlier matches', async t => {
+  const f = fixture(t);
+  synthetic(f, 'omp');
+  f.ledger([row({ response_id: 'live' })]);
+  const denied = archive(f, 'usage-000002.jsonl.gz', [row({ response_id: 'later' })]);
+  const first = archive(f, 'usage-000001.jsonl', [row()]);
+  const original = fs.createReadStream;
+  fs.createReadStream = (path, options) => {
+    if (path !== denied) return original(path, options);
+    return original(path, { ...options, fs: {
+      ...fs,
+      open(_path, _flags, _mode, done) {
+        process.nextTick(done, Object.assign(new Error('synthetic denial'), { code: 'EACCES' }));
+      },
+    } });
+  };
+  syncBuiltinESMExports();
+  try {
+    const magpie = context();
+    const result = await omp({ magpie });
+    assert.equal(magpie.bytesRead, readFileSync(first).length);
+    assert.equal(magpie.failed, true);
+    assert.equal(result.buckets[0].model, 'group/lab');
+  } finally {
+    fs.createReadStream = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test('an unfinished live bridge row waits for the tail and protects both tracks before the cut', async t => {
+  const f = fixture(t);
+  synthetic(f, 'claude', { requestId: 'bridge' });
+  f.ledger([]);
+  const line = JSON.stringify(row({ provider: 'claude', rid: 'bridge' }));
+  appendFileSync(f.file, line.slice(0, -5));
+  const magpie = context('2026-11-05T09:30:00Z');
+  const partial = await claude({ magpie });
+  assert.equal(magpie.failed, false);
+  assert.equal(partial.skipped, true);
+  assert.deepEqual(partial.buckets, []);
+  assert.deepEqual(partial.sessions, []);
+  appendFileSync(f.file, line.slice(-5) + '\n');
+  const complete = await claude({ magpie });
+  assert.deepEqual(complete, { buckets: [], sessions: [] });
+});
+
 test('ledger tolerates malformed lines, retries partial tails and never reads usage-others', async t => {
   const f = fixture(t);
   synthetic(f, 'omp');
@@ -264,7 +453,7 @@ test('ledger filters failed, handed-on, reported and other-computer rows indepen
   assert.equal((await omp({ magpie: context() })).buckets[0].model, 'magpie/deepseek/deepseek-flash');
 });
 
-test('cut eligibility is checked once per context even when the cut remains undefined', t => {
+test('cut eligibility is checked once per context even when the cut remains undefined', async t => {
   const f = fixture(t);
   for (const result of [undefined, 'none']) {
     let calls = 0;
@@ -273,7 +462,7 @@ test('cut eligibility is checked once per context even when the cut remains unde
     assert.equal(calls, 0, 'no ledger or response model yet');
     magpie.discover(true);
     f.ledger([row()]);
-    magpie.prepare();
+    await magpie.prepare();
     magpie.discover(true);
     assert.equal(calls, 1);
     assert.equal(magpie.startAt, result);
@@ -415,10 +604,10 @@ test('a mid-read IO failure discards partial matching decisions', async t => {
   try {
     const failed = context();
     // Read the ledger directly so unrelated parser file IO is not intercepted.
-    failed.prepare();
+    await failed.prepare();
     assert.equal(failed.failed, true);
     assert.ok(failed.bytesRead > 0);
-    assert.equal(failed.attribute([{ source: 'omp', model: 'group/lab', timestamp: T,
-      magpie: { responseId: 'response-1', counts: [100, 20, 30, 10] } }], 'omp')[0].model, 'group/lab');
+    assert.equal((await failed.attribute([{ source: 'omp', model: 'group/lab', timestamp: T,
+      magpie: { responseId: 'response-1', counts: [100, 20, 30, 10] } }], 'omp'))[0].model, 'group/lab');
   } finally { fs.readSync = original; syncBuiltinESMExports(); }
 });

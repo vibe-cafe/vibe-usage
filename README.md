@@ -283,6 +283,12 @@ unambiguous match. Correct concrete names, including reasoning suffixes such
 as `:high`, stay unchanged. Missing or conflicting matches keep the original
 name. Magpie is not a separate usage source.
 
+When Magpie rotates the ledger at 32 MiB, Vibe Usage also reads the
+`usage-archive/` directory beside `usage.jsonl`. It reads numbered files such
+as `usage-000001.jsonl` and `usage-000002.jsonl.gz` in order, then the current
+ledger. If both forms exist during compression, it reads only the plain file.
+Rotation alone requires no reset or change to `magpieStartAt`.
+
 The reader uses only timing, caller/provider/model, served model/tier, token
 counts, status, response/request/session identifiers, and the exclusion fields
 `handed_on`, `source`, and `computer`. It excludes handed-on attempts
@@ -345,8 +351,10 @@ For windows that still contain at least one current row, if a previously
 uploaded `magpie/` row disappears, or a new one would replace a missing original
 row, the whole tool/project/device/half-hour window is held at its last uploaded
 value. Entirely vanished windows follow normal local-state pruning. Recent
-unmatched Magpie requests wait up to ten minutes; ledger read failures hold
-post-cut windows until a later sync.
+unmatched Magpie requests wait up to ten minutes. A read failure in the
+current ledger or an archive holds post-cut windows until a later sync.
+If a read failure or an unfinished line prevents checking a Claude Code
+session for bridging, its tokens and timing also wait, even before the cut.
 One summary per reason reports the window count, tools, earliest/latest window
 starts, and recovery steps on stderr, including in daemon logs.
 Restore the ledger, upgrade all collectors, and check its location. In

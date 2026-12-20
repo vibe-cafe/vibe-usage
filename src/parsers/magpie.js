@@ -1,6 +1,9 @@
-import { openSync, closeSync, readSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { createGunzip } from 'node:zlib';
 import { HALF_HOUR_MS, magpieStartTime } from '../magpie-migration.js';
 
 const CHUNK_SIZE = 64 * 1024;
@@ -15,6 +18,32 @@ const countsEqual = (a, b) => a.length === b.length && a.every((n, i) => n === b
 
 function parseLine(line) {
   try { return JSON.parse(line); } catch { return null; }
+}
+
+function ledgerModel(row) {
+  const actual = row.model === 'auto' ? row.served : row.model;
+  const tier = ['priority', 'fast', 'flex'].includes(row.tier_served) ? `-${row.tier_served}` : '';
+  return concrete(actual) && typeof row.provider === 'string' && row.provider
+    ? `magpie/${row.provider}/${actual}${tier}` : null;
+}
+
+function archiveFiles(dir) {
+  const files = new Map();
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); }
+  catch (err) {
+    if (err.code === 'ENOENT') return files;
+    throw err;
+  }
+  for (const entry of entries) {
+    const match = /^usage-(\d{6})\.jsonl(\.gz)?$/.exec(entry.name);
+    if (!match || match[1] === '000000') continue;
+    if (!entry.isFile()) throw new Error('Invalid ledger archive');
+    const number = Number(match[1]);
+    // Magpie may still be writing the compressed sibling.
+    if (!match[2] || !files.has(number)) files.set(number, join(dir, entry.name));
+  }
+  return files;
 }
 
 // The append-only ledger is chronological. Scan backwards to the cut minus a
@@ -41,78 +70,74 @@ function recentOffset(fd, size, since) {
   return 0;
 }
 
-/** One context per sync, shared by the five parsers. prepare() is called only
- * after a tool has captured/read its snapshot, and reads only the ledger tail
- * on later calls. Only allow-listed accounting metadata survives each line.
+/** One context per sync. Serialize the five parsers' reads after each tool
+ * has captured its snapshot. Each sealed segment is read once, followed by
+ * the live tail. Only allow-listed accounting metadata survives each line.
  */
 export function createMagpieContext({ startAt, onPossible, now = Date.now() } = {}) {
   const file = process.env.VIBE_USAGE_MAGPIE_TEST_FILE
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl');
+  const archiveDir = join(dirname(file), 'usage-archive');
+  const loaded = new Set();
+  const anonymousOpenCode = new Set();
   const responses = new Map();
   const conflictingResponses = new Set();
   const sessions = new Map();
   const bridgeRequests = new Set();
+  let lastSnapshot;
   let offset = null;
+  let partial = false;
+  let queue = Promise.resolve();
   let possibleChecked = false;
   const ctx = {
     startAt, failed: false, pending: [], bytesRead: 0, ledgerExists: undefined,
     discover(hasResponseModel = false) {
-      let snapshot;
-      try { snapshot = statSync(file); }
+      let live;
+      let archives = new Map();
+      try { live = statSync(file); }
       catch (err) { if (err.code !== 'ENOENT') ctx.failed = true; }
-      ctx.ledgerExists ??= !!snapshot;
-      if (snapshot || ctx.failed || hasResponseModel) {
+      try { archives = archiveFiles(archiveDir); }
+      catch { ctx.failed = true; }
+      // Between discovery and a parser's read a segment can change from
+      // plain to gzip, but losing its number leaves a gap in bridge evidence.
+      if (lastSnapshot) {
+        const previous = lastSnapshot.live;
+        for (const number of lastSnapshot.archives.keys()) if (!archives.has(number)) ctx.failed = true;
+        if (previous && archives.size === lastSnapshot.archives.size
+          && (!live || live.ino !== previous.ino || live.size < previous.size)) ctx.failed = true;
+      }
+      lastSnapshot = { live, archives };
+      const present = !!live || archives.size > 0;
+      ctx.ledgerExists ??= present || ctx.failed;
+      if (present || ctx.failed || hasResponseModel) {
         if (ctx.startAt === undefined && onPossible && !possibleChecked) {
           possibleChecked = true;
           ctx.startAt = onPossible();
         }
       }
-      return snapshot;
+      return lastSnapshot;
     },
     prepare(hasResponseModel = false) {
-      const snapshot = ctx.discover(hasResponseModel);
-      if (!snapshot || ctx.failed) return;
-      let fd;
-      try {
-        if (!snapshot.isFile()) throw new Error('Not a ledger');
-        fd = openSync(file, 'r');
-        const cut = magpieStartTime(ctx.startAt);
-        const since = cut === null ? -Infinity : cut - 86_400_000;
-        offset ??= recentOffset(fd, snapshot.size, since);
-        let position = offset;
-        let pending = Buffer.alloc(0);
-        while (position < snapshot.size) {
-          const chunk = Buffer.alloc(Math.min(CHUNK_SIZE, snapshot.size - position));
-          if (readSync(fd, chunk, 0, chunk.length, position) !== chunk.length) throw new Error('Short ledger read');
-          ctx.bytesRead += chunk.length;
-          position += chunk.length;
-          const data = Buffer.concat([pending, chunk]);
-          let start = 0;
-          for (let i = 0; i < data.length; i++) {
-            if (data[i] !== 10) continue;
-            const row = parseLine(data.subarray(start, i).toString('utf8'));
-            if (row && Date.parse(row.t) >= since) addRow(row);
-            start = i + 1;
-          }
-          pending = data.subarray(start);
-          offset = position - pending.length;
-        }
-        // A final line without a newline is retried by the next prepare/sync.
-      } catch {
-        ctx.failed = true;
-      } finally {
-        if (fd !== undefined) closeSync(fd);
-      }
+      queue = queue.then(() => readSnapshot(hasResponseModel));
+      return queue;
     },
     isBridge(requestIds) {
-      if (ctx.failed) return false;
-      for (const id of requestIds) if (id && bridgeRequests.has(id)) return true;
-      return false;
+      // null means the session could be a bridge. Even before the model
+      // cut, neither its tokens nor its timing can be sent in that case.
+      let unknown = false;
+      for (const id of requestIds) {
+        if (!id) continue;
+        if (ctx.failed) return null;
+        if (bridgeRequests.has(id)) return true;
+        if (partial) unknown = true;
+      }
+      return unknown ? null : false;
     },
-    attribute(entries, kind) {
+    async attribute(entries, kind) {
       const candidates = entries.filter(e => e.magpie);
       if (!candidates.length) return entries;
-      ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
+      // Claude already prepared this snapshot for bridge exclusion.
+      if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
       const cut = magpieStartTime(ctx.startAt);
       if (cut === null || ctx.failed) return entries;
       // OpenCode has no response id: require a one-to-one match in both
@@ -144,7 +169,7 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
         } else {
           const rows = matches.get(e);
           if (rows.length === 1 && (kind !== 'opencode' || claims.get(rows[0]) === 1)) {
-            actual = rows[0].model;
+            actual = ledgerModel(rows[0]);
             matched = !!actual;
           }
         }
@@ -161,7 +186,73 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
     },
   };
 
-  function addRow(row) {
+  async function readSnapshot(hasResponseModel) {
+    const { live, archives } = ctx.discover(hasResponseModel);
+    if (ctx.failed) return;
+    try {
+      const cut = magpieStartTime(ctx.startAt);
+      const since = cut === null ? -Infinity : cut - 86_400_000;
+      for (const [number, path] of [...archives].sort(([a], [b]) => a - b)) {
+        if (loaded.has(number)) continue;
+        let pending = Buffer.alloc(0);
+        const transforms = path.endsWith('.gz') ? [createGunzip()] : [];
+        await pipeline(createReadStream(path), ...transforms, async chunks => {
+          for await (const chunk of chunks) pending = consume(chunk, pending, since);
+        });
+        // A sealed segment cannot finish a torn record on a later append.
+        if (pending.length) throw new Error('Incomplete ledger archive');
+        loaded.add(number);
+        // Rotation between parsers moves the old live prefix into this
+        // segment. The new live file must start at its own offset.
+        offset = null;
+        partial = false;
+      }
+      if (live) readLive(live, since);
+    } catch {
+      ctx.failed = true;
+    }
+  }
+
+  function readLive(snapshot, since) {
+    if (!snapshot.isFile()) throw new Error('Not a ledger');
+    const fd = openSync(file, 'r');
+    try {
+      // The live file may have rotated while the archives were streaming.
+      const opened = fstatSync(fd);
+      if (opened.ino !== snapshot.ino || opened.dev !== snapshot.dev || opened.size < snapshot.size) {
+        throw new Error('Ledger changed while reading');
+      }
+      offset ??= recentOffset(fd, snapshot.size, since);
+      let position = offset;
+      let pending = Buffer.alloc(0);
+      while (position < snapshot.size) {
+        const chunk = Buffer.alloc(Math.min(CHUNK_SIZE, snapshot.size - position));
+        if (readSync(fd, chunk, 0, chunk.length, position) !== chunk.length) throw new Error('Short ledger read');
+        position += chunk.length;
+        pending = consume(chunk, pending, since);
+      }
+      // Retry an unfinished live line on the next prepare/sync.
+      offset = position - pending.length;
+      partial = pending.length > 0;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  function consume(chunk, pending, since) {
+    ctx.bytesRead += chunk.length;
+    const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    let start = 0;
+    for (let end; (end = data.indexOf(10, start)) !== -1; start = end + 1) {
+      const row = parseLine(data.toString('utf8', start, end));
+      if (!row) continue;
+      const time = Date.parse(row.t);
+      if (time >= since) addRow(row, time);
+    }
+    return data.subarray(start);
+  }
+
+  function addRow(row, time) {
     if (!Number.isInteger(row.status) || row.status < 200 || row.status >= 300
       || row.handed_on === true || row.source === 'reported'
       || (typeof row.computer === 'string' && row.computer.length > 0)) return;
@@ -169,19 +260,29 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
       && BRIDGE_AGENTS.has(row.agent)) bridgeRequests.add(row.rid);
     const counts = [row.in, row.out, row.cache_read, row.cache_write];
     if (!counts.every(n => Number.isSafeInteger(n) && n >= 0)) return;
-    const actual = row.model === 'auto' ? row.served : row.model;
-    const tier = ['priority', 'fast', 'flex'].includes(row.tier_served) ? `-${row.tier_served}` : '';
+    if (!row.response_id && !(row.agent === 'opencode' && row.session)) return;
     const record = {
-      responseId: row.response_id,
-      model: concrete(actual) && typeof row.provider === 'string' && row.provider
-        ? `magpie/${row.provider}/${actual}${tier}` : null,
+      responseId: row.response_id, rid: row.rid, session: row.session, agent: row.agent,
+      t: row.t, ms: row.ms, status: row.status, provider: row.provider,
+      model: row.model, served: row.served, tier_served: row.tier_served,
       input: row.in, output: row.out, cached: row.cache_read, written: row.cache_write,
-      completed: Date.parse(row.t) + (row.ms || 0),
+      completed: time + (row.ms || 0),
     };
+    // Use the response index itself for copy checks. One id can have
+    // conflicting candidates, so only identical accounting records collapse.
     if (row.response_id) {
-      if (!responses.has(row.response_id)) responses.set(row.response_id, []);
-      if (responses.get(row.response_id).some(previous => previous.model !== record.model)) conflictingResponses.add(row.response_id);
-      responses.get(row.response_id).push(record);
+      const pool = responses.get(row.response_id);
+      if (!pool) responses.set(row.response_id, [record]);
+      else {
+        if (pool.some(r => isDeepStrictEqual(r, record))) return;
+        if (ledgerModel(pool[0]) !== ledgerModel(record)) conflictingResponses.add(row.response_id);
+        pool.push(record);
+      }
+    } else {
+      // OpenCode can still match by session, completion time and usage.
+      const key = JSON.stringify(record);
+      if (anonymousOpenCode.has(key)) return;
+      anonymousOpenCode.add(key);
     }
     if (row.agent === 'opencode' && row.session) {
       if (!sessions.has(row.session)) sessions.set(row.session, []);
