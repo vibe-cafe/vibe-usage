@@ -623,6 +623,9 @@ async function runSyncPasses({
     // state and force a full re-upload next run.
     const okSources = new Set();
     const incompleteThrough = new Map();
+    const replayWindows = [];
+    const replaySessions = new Set();
+    const replayActivity = new Set();
 
     for (const { source, result, error } of parserOutcomes) {
       if (error) {
@@ -641,6 +644,20 @@ async function runSyncPasses({
       }
       const { sessions, skipped, warnings, indexing, incompleteThroughMs, info } = normalized;
       let buckets = normalized.buckets;
+      // A fork can replay calls later than the unreadable parent's mtime.
+      // Map its windows exactly as for upload, including hidden projects.
+      if (source === 'codex' && result.unresolvedReplays) {
+        for (const replay of result.unresolvedReplays) {
+          const project = uploadProject ? replay.project : 'unknown';
+          for (const bucketStart of replay.bucketStarts) {
+            replayWindows.push({ source, project: bucketProject(project), hostname: host, bucketStart });
+          }
+          if (replay.sessionHash) replaySessions.add(sessionKey({ source, sessionHash: replay.sessionHash }));
+          for (const bucketStart of replay.activityStarts) {
+            replayActivity.add(activityKey({ source, project, hostname: host, bucketStart }));
+          }
+        }
+      }
       if (source === 'cursor' && buckets.length) {
         cursorWindowSources = result.windowSources ?? cursorWindowSources;
         buckets = cursorBucketsForUpload(buckets, cursorWindowSources, state.buckets);
@@ -699,7 +716,7 @@ async function runSyncPasses({
     // the same withheld windows a second time.
     const magpieInPass = parserOutcomes.some(({ source }) => MAGPIE_SOURCES.has(source));
     const planMagpie = (buckets, options) => (magpieInPass
-      ? planMagpieMigration(buckets, state, { ...options, incompleteThrough })
+      ? planMagpieMigration(buckets, state, { ...options, incompleteThrough, replayWindows })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
     if (allBuckets.length === 0 && allSessions.length === 0) {
@@ -712,7 +729,7 @@ async function runSyncPasses({
       const before = size();
       const magpiePlan = planMagpie([], magpie);
       noteHeld(reportMagpieWithheld(magpiePlan));
-      pruneState(state, magpiePlan.preserveBuckets, new Set(), okSources, activityEnabled ? new Set() : undefined);
+      pruneState(state, magpiePlan.preserveBuckets, replaySessions, okSources, activityEnabled ? replayActivity : undefined);
       const pruned = before - size();
       for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
       const metaChanged = recordParserInfos(state, parserInfos);
@@ -829,8 +846,8 @@ async function runSyncPasses({
     const changedSessions = [];
     const changedActivity = [];
     const liveBucketKeys = new Set([...magpiePlan.preserveBuckets, ...migration.preserveBuckets]);
-    const liveSessionKeys = new Set(migration.preserveSessions);
-    const liveActivityKeys = activityEnabled ? new Set() : undefined;
+    const liveSessionKeys = new Set([...migration.preserveSessions, ...replaySessions]);
+    const liveActivityKeys = activityEnabled ? new Set(replayActivity) : undefined;
     // key -> hash, committed to state only after the owning batch's upload
     // succeeds (a failed batch re-sends next sync — no silent gap).
     const pendingBucketState = new Map();
@@ -860,7 +877,7 @@ async function runSyncPasses({
       const key = activityKey(a);
       const h = activityHash(a);
       liveActivityKeys.add(key);
-      if (state.activity[key] === h) continue;
+      if (replayActivity.has(key) || state.activity[key] === h) continue;
       changedActivity.push(a);
       pendingActivityState.set(key, h);
     }

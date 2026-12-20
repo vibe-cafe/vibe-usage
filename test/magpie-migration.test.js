@@ -178,7 +178,8 @@ async function server(t, f, settings = {}) {
           const key = bucketKey(b);
           if (!stored.has(key) || stored.get(key).totalTokens < b.totalTokens) stored.set(key, b);
         }
-        res.end(JSON.stringify({ ingested: payload.buckets?.length || 0, sessions: payload.sessions?.length || 0 }));
+        res.end(JSON.stringify({ ingested: payload.buckets?.length || 0, sessions: payload.sessions?.length || 0,
+          ...(settings.activity ? { activity: payload.activity?.length ?? 0 } : {}) }));
       } else res.end('{}');
     });
   });
@@ -419,9 +420,9 @@ test('a skipped parser delays its own uploaded post-cut windows, a warning alone
   assert.equal(f.read('state.json').buckets[bucketKey(old)], bucketHash(grown[0]));
 });
 
-async function codexFixture(t, { uploadProject = false, direct = false } = {}) {
+async function codexFixture(t, { uploadProject = false, direct = false, activity = false } = {}) {
   const f = fixture(t);
-  const { apiUrl, received, stored } = await server(t, f, { codexUltrafast: { startAt: T }, uploadProject });
+  const { apiUrl, received, stored } = await server(t, f, { codexUltrafast: { startAt: T }, uploadProject, activity });
   f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: direct ? undefined : 'none' });
   const dir = join(f.env.CODEX_HOME, 'sessions');
   mkdirSync(dir, { recursive: true });
@@ -431,10 +432,11 @@ async function codexFixture(t, { uploadProject = false, direct = false } = {}) {
     const usage = { input_tokens: total - 2, output_tokens: 2, total_tokens: total };
     return { type: 'token_usage_record', timestamp, payload: { response_id: id, usage, thread_token_usage: usage } };
   }
-  function rollout(id, timestamp, total, parent) {
+  function rollout(id, timestamp, total, parent, meta = {}) {
     const file = join(dir, `rollout-${id}.jsonl`);
     writeFileSync(file, [
-      { type: 'session_meta', timestamp, payload: { id, cwd: '/fixture', model_provider: direct ? 'openai' : 'magpie', forked_from_id: parent?.id } },
+      { type: 'session_meta', timestamp, payload: { id, cwd: '/fixture', model_provider: direct ? 'openai' : 'magpie',
+        forked_from_id: parent?.id, ...meta } },
       { type: 'turn_context', timestamp, payload: { model } },
       ...(parent ? [record(parent.id, parent.timestamp ?? timestamp, parent.total)] : []),
       record(id, timestamp, total),
@@ -448,7 +450,7 @@ async function codexFixture(t, { uploadProject = false, direct = false } = {}) {
     await runSync({ quiet: true, surface: 'daemon', throws: true });
   `);
   const history = () => f.read('sync-history.json').entries.at(-1).tools.codex;
-  return { f, rollout, ledger, sync, received, stored, history, model, restored };
+  return { f, rollout, record, ledger, sync, received, stored, history, model, restored };
 }
 
 // Two rollouts contribute to the same half hour. Only the first call needs
@@ -677,6 +679,7 @@ for (const failure of ['decoder', 'stat', 'replay-index']) {
     const rows = () => [...stored.values()].map(b => [b.bucketStart, b.model, b.totalTokens]).sort();
     assert.deepEqual(rows(), [[T, restored, 3000], [forkAt, restored, 15]]);
     const before = f.read('state.json').buckets;
+    const forkSession = received.flatMap(p => p.sessions ?? []).find(s => s.firstMessageAt === forkAt);
     received.length = 0;
 
     mkdirSync(join(f.root, 'usage-archive'));
@@ -700,12 +703,16 @@ for (const failure of ['decoder', 'stat', 'replay-index']) {
     await sync();
     assert.equal([...stored.values()].reduce((sum, b) => sum + b.totalTokens, 0), 3015);
     assert.deepEqual(rows(), [[T, restored, 3000], [forkAt, restored, 15]]);
-    assert.equal(failed.skipped, true);
+    assert.equal(failed.skipped, undefined);
+    assert.equal(failed.buckets, 0);
+    assert.equal(failed.sessions, 0);
+    assert.equal(failed.warnings.upload_withheld, 1);
     assert.equal(failed.warnings[failure === 'decoder' ? 'decoder_unavailable' : 'read_failed'], 1);
     assert.deepEqual(during, before);
     assert.equal(history().skipped, undefined);
     assert.equal(history().buckets, 2);
     assert.deepEqual(received.flatMap(p => p.buckets ?? []), []);
+    assert.ok(received.flatMap(p => p.sessions ?? []).every(s => s.sessionHash !== forkSession.sessionHash));
   });
 }
 
@@ -720,8 +727,130 @@ test('a denied old header may belong to a fork’s missing parent, so its replay
   chmodSync(first, 0o000);
   await sync();
   assert.deepEqual(received.flatMap(p => p.buckets ?? []), []);
-  assert.equal(history().skipped, true);
+  assert.equal(history().skipped, undefined);
+  assert.equal(history().buckets, 1); // The other rollout is still parsed.
+  assert.equal(history().warnings.read_failed, 1);
   assert.deepEqual(hashes(), before);
+});
+
+test('30 days without zstd: independent Codex usage uploads daily while a growing fork waits for its parent', async t => {
+  const { f, rollout, record, ledger, sync, received, stored, history, restored } = await codexFixture(t);
+  const forkAt = '2026-11-11T09:00:00.000Z';
+  const parent = rollout('parent', T, 3000);
+  const fork = rollout('fork', forkAt, 15, { id: 'parent', total: 3000 });
+  const live = f.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  writeFileSync(live, ledger('parent', 3000) + ledger('fork', 15, forkAt));
+  await sync();
+  const before = f.read('state.json').buckets;
+  assert.equal(Object.keys(before).length, 2);
+  received.length = 0;
+  mkdirSync(join(f.root, 'usage-archive'));
+  writeFileSync(join(f.root, 'usage-archive', 'usage-000001.jsonl'), ledger('parent', 3000));
+  writeFileSync(live, ledger('fork', 15, forkAt));
+  const plain = readFileSync(parent);
+  writeFileSync(parent + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
+  const compressedAt = new Date(Date.parse(forkAt) + 86_400_000);
+  utimesSync(parent + '.zst', compressedAt, compressedAt);
+  rmSync(parent);
+  const delayed = [];
+  for (let day = 1; day <= 30; day++) {
+    const now = Date.parse(forkAt) + day * 86_400_000;
+    const today = new Date(now).toISOString();
+    const later = new Date(now + 1_800_000).toISOString();
+    rollout('independent-' + day, today, 42);
+    appendFileSync(fork, JSON.stringify(record('fork-' + day, later, 100 + day)) + '\n');
+    delayed.push([later, 100 + day]);
+    appendFileSync(live, ledger('independent-' + day, 42, today) + ledger('fork-' + day, 100 + day, later));
+    await sync(noDecoder + `Date.now = () => ${now + 3_600_000};`);
+    assert.equal(history().skipped, undefined, 'day ' + day);
+    assert.equal(history().warnings.decoder_unavailable, 1);
+    assert.equal(history().warnings.upload_withheld, 1);
+    const sent = received.splice(0);
+    assert.deepEqual(sent.flatMap(p => p.buckets).map(b => [b.bucketStart, b.model, b.totalTokens]), [[today, restored, 42]]);
+    assert.deepEqual(sent.flatMap(p => p.sessions).map(s => s.firstMessageAt), [today]);
+    const hashes = f.read('state.json').buckets;
+    for (const [key, hash] of Object.entries(before)) assert.equal(hashes[key], hash);
+  }
+  const original = b => b.bucketStart === T || b.bucketStart === forkAt;
+  const total = matches => [...stored.values()].filter(matches).reduce((sum, b) => sum + b.totalTokens, 0);
+  assert.equal(total(original), 3015);
+  assert.equal(total(b => !original(b)), 1260);
+  writeFileSync(parent, plain);
+  rmSync(parent + '.zst');
+  await sync();
+  assert.deepEqual(received.splice(0).flatMap(p => p.buckets).map(b => [b.bucketStart, b.totalTokens]).sort(), delayed);
+  assert.equal(total(original), 3015);
+  await sync();
+  assert.deepEqual(received, []);
+});
+
+for (const uploadProject of [true, false]) {
+  test(`a missing parent holds only the sub-agent's mapped windows (uploadProject=${uploadProject})`, async t => {
+    const { f, rollout, record, sync, received, history } = await codexFixture(t, { uploadProject, activity: true });
+    f.write('config.json', { ...f.read('config.json'), magpieStartAt: T });
+    const at = '2026-11-12T09:00:00.000Z';
+    const next = '2026-11-12T09:30:00.000Z';
+    const plain = { model_provider: 'openai' };
+    const other = { ...plain, cwd: '/other' };
+    const parent = rollout('parent', T, 3000, null, plain);
+    utimesSync(parent, new Date(T), new Date(T));
+    rollout('readable', NEXT, 100, null, other);
+    const child = rollout('child', at, 15, { id: 'parent', total: 3000 }, {
+      ...plain, forked_from_id: undefined, source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } },
+    });
+    const more = (file, id, start, seconds) => {
+      const end = new Date(Date.parse(start) + seconds * 1000).toISOString();
+      appendFileSync(file, JSON.stringify(record(id, end, 5)) + '\n');
+    };
+    more(child, 'child-more', at, 10);
+    await sync();
+    const before = f.read('state.json');
+    const rows = () => received.splice(0).flatMap(p => p.buckets ?? []).map(b => [b.project, b.bucketStart, b.totalTokens]).sort();
+    const project = uploadProject ? 'fixture' : 'unknown';
+    assert.ok(rows().some(([p, time, total]) => p === project && time === at && total === 20));
+    assert.equal(Object.keys(before.activity).length, 1);
+
+    // A partial total of 40 would overwrite the old 20. The other fork has
+    // a readable parent and shares this window only with hidden projects.
+    more(rollout('same', at, 35, null, plain), 'same-more', at, 5);
+    rollout('other', at, 7, { id: 'readable', total: 100 }, other);
+    more(rollout('new', next, 37, null, plain), 'new-more', next, 7);
+    await sync(denyStat(parent));
+    assert.equal(history().skipped, undefined);
+    assert.equal(history().warnings.upload_withheld, 1);
+    assert.deepEqual(received.flatMap(p => p.activity ?? []).map(a => a.bucketStart), [next]);
+    assert.deepEqual(rows(), [[project, next, 42], ...(uploadProject ? [['other', at, 7]] : [])].sort());
+    const during = f.read('state.json');
+    for (const part of ['activity', 'buckets']) {
+      for (const [key, hash] of Object.entries(before[part])) assert.equal(during[part][key], hash);
+    }
+    await sync();
+    assert.deepEqual(rows(), [[project, at, uploadProject ? 60 : 67]]);
+  });
+}
+
+test('an unreadable parent index rebuilt from a slim manifest holds only its own fork', async t => {
+  const { rollout, sync, received, history } = await codexFixture(t);
+  const parent = rollout('parent', T, 3000);
+  utimesSync(parent, new Date(T), new Date(T));
+  const replay = { id: 'parent', total: 3000 };
+  rollout('old', NEXT, 15, replay);
+  await sync();
+  received.length = 0;
+  const at = '2026-11-12T09:00:00.000Z';
+  rollout('new-fork', at, 18, replay);
+  // This different parent has genuinely gone, with no unreadable header.
+  rollout('unrelated', '2026-11-12T09:30:00.000Z', 42, null, { forked_from_id: 'gone' });
+  await sync(denyRead(parent, 'createReadStream') + `
+    Date.now = () => Date.parse('2026-11-13T00:00:00Z');
+    const { removeCodexFileCache } = await import('./src/parsers/codex-cache.js');
+    removeCodexFileCache(process.env.CODEX_HOME, ${JSON.stringify(parent)});
+  `);
+  assert.equal(history().warnings?.read_failed, 1);
+  assert.equal(history().warnings.upload_withheld, 1);
+  assert.deepEqual(received.splice(0).flatMap(p => p.buckets ?? []).map(b => b.totalTokens), [42]);
+  await sync();
+  assert.deepEqual(received.flatMap(p => p.buckets ?? []).map(b => b.totalTokens), [18]);
 });
 
 test('sync automatically chooses none on first use and current half-hour end after a Key rebound', async t => {

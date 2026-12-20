@@ -43,7 +43,7 @@ function archiveFlip(oldKeys, current, uploaded, moves) {
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
 export function planMagpieMigration(buckets, state, {
-  startAt, failed = false, pending = [], archiveMoves, incompleteThrough,
+  startAt, failed = false, pending = [], archiveMoves, incompleteThrough, replayWindows = [],
 } = {}) {
   const start = magpieStartTime(startAt);
   const afterCut = (coord, throughMs = Infinity) => {
@@ -92,6 +92,9 @@ export function planMagpieMigration(buckets, state, {
     }
   }
   for (const b of pending) held.set(coordinate(b), '最近 10 分钟的请求尚未与账本配对；请等待下次同步');
+  for (const b of replayWindows) {
+    held.set(coordinate(b), 'Codex 分支或子代理无法核对父会话；父会话可读后再同步');
+  }
   if (failed && start !== null) {
     for (const coord of new Set([...current.keys(), ...previous.keys()])) {
       if (afterCut(coord)) {

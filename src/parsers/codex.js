@@ -23,6 +23,7 @@ import {
   modelTimeFields,
   replySpan,
   restoreModelTime,
+  roundToHalfHour,
   serializeModelTime,
 } from './aggregate.js';
 import { mergeCindyHarnessUsage, readCindyHarnessUsage } from './cindy-ledger.js';
@@ -1452,6 +1453,19 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (header || index) file.cache = { ...own, header, index, ...(copyOf ? { copyOf } : {}) };
 }
 
+// Without the parent's index, even a recent token can be copied history.
+// Use the unfiltered summary only to locate the affected windows. Index
+// tokenTimes are monotonic and can move a copied timestamp to the fork day.
+function unresolvedReplay(project, result) {
+  const bucketStarts = new Set();
+  for (const b of result.buckets) bucketStarts.add(b.bucketStart);
+  for (const b of result.ultrafastBuckets || []) bucketStarts.add(b.bucketStart);
+  for (const e of result.magpieEntries || []) bucketStarts.add(roundToHalfHour(e.timestamp).toISOString());
+  const session = result.sessions[0];
+  return { project, bucketStarts, sessionHash: session?.sessionHash,
+    activityStarts: (session?.activity || []).map(([start]) => start) };
+}
+
 async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
   const entries = [];
   const magpieEntries = [];
@@ -1828,18 +1842,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       || (file.header?.isSubagent ? file.header.parentThreadId : null);
     if (parentId) referencedParentIds.add(parentId);
   }
-  // A fork can replay usage after the parent's mtime, beyond the windows
-  // protected by incompleteThroughMs. Without a Magpie cut, no model can
-  // be reassigned, so keep syncing the readable files.
-  const shouldSkipForParent = header => {
-    if (magpie?.startAt === undefined) return false;
-    if (header?.sessionId) return referencedParentIds.has(header.sessionId);
-    // Without a header the missing file could be any unresolved parent.
-    return [...referencedParentIds].some(id => !candidatesById.has(id));
-  };
-  if (missingHeaders && shouldSkipForParent()) {
-    return { buckets: [], sessions: [], skipped: true };
-  }
 
   // From here on running out of budget no longer skips the source. What is
   // not read yet is left for the next run, and every session that depends on
@@ -1956,6 +1958,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   const groups = new Map();
   const groupLookups = new Map();
   const resultByFile = new Map();
+  const unresolvedReplays = new Map();
   const filesByPath = new Map(files.map(file => [file.filePath, file]));
   let auditGroupId = null;
   let pendingPaths = new Set();
@@ -2072,7 +2075,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             };
           }
           noteReadFailure(latestUsage(file.compressed, file.signature.mtimeMs));
-          if (shouldSkipForParent(header)) return { buckets: [], sessions: [], skipped: true };
           indexDone.add(file.filePath);
           continue;
         }
@@ -2244,17 +2246,23 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     };
     const usagePlace = file => (file.members ? physicalFiles.length + groupPosition(file.header.sessionId) : position(file));
     for (const file of first ? usageFiles : [...usageFiles].sort(byPriority(sessionKey, usagePlace))) {
-      if (resultByFile.has(file)) continue;
+      if (resultByFile.has(file) || unresolvedReplays.has(file)) continue;
       const fm = metaOf(file);
       if (fm.sessionId && sessionById.get(fm.sessionId)?.filePath !== file.filePath) continue;
 
-      if (needsIndex.has(file.filePath)) {
-        const parentId = fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null);
-        if (parentId && pendingIds.has(parentId)) {
-          leftOut(file);
-          continue;
-        }
+      const parentId = needsIndex.has(file.filePath)
+        ? (fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null))
+        : null;
+      if (parentId && pendingIds.has(parentId)) {
+        leftOut(file);
+        continue;
       }
+      const parent = parentId ? sessionById.get(parentId) : null;
+      // After pending parents are handled, a known header without an index
+      // means that parent's read failed. An unidentified file can only hide
+      // an unresolved parent. A genuinely absent parent alone is not a failure.
+      let holdReplay = magpie?.startAt !== undefined && parentId && !parent
+        && (missingHeaders || candidatesById.has(parentId));
       // The replay boundary of a fork or sub-agent whose parent session is known
       // needs both full indexes. Not when the manifest record (for exactly this
       // file state) says its summary was checked against exactly this parent
@@ -2264,10 +2272,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       // state: kept as written while it still matches under the current device
       // number (an older collector running alongside reads it too), recorded in
       // the current form once it matches only under an earlier one.
-      const parentId = needsIndex.has(file.filePath)
-        ? (fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null))
-        : null;
-      const parent = parentId ? sessionById.get(parentId) : null;
       let parentState = parent ? replayParentState(parent) : null;
       let recordedState = null;
       const recorded = file.manifestRecord?.boundaryParent;
@@ -2296,12 +2300,18 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             continue;
           }
           await ensureFullIndex(fm, file, cacheStats);
-          await ensureFullIndex(parent, parentFile, cacheStats);
-          // The state of the index actually used, which its entry may have
-          // changed since the manifest recorded it.
-          parentState = replayParentState(parent);
+          try {
+            await ensureFullIndex(parent, parentFile, cacheStats);
+            // The entry may have changed since the manifest recorded it.
+            parentState = replayParentState(parent);
+          } catch (err) {
+            if (!omitColdRollout(parentFile, err)) throw err;
+            holdReplay = true;
+            // Never stamp an unverified summary with the manifest's digest.
+            parentState = null;
+          }
         }
-        boundary = needsIndex.has(file.filePath)
+        boundary = !holdReplay && needsIndex.has(file.filePath)
           ? replayBoundary(fm, sessionById)
           : { rawTokenCount: 0, recordIndex: null };
         key = boundaryKey(boundary);
@@ -2357,7 +2367,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       // Only now is the summary known to belong to this parent state: one left
       // for the next run above keeps the parent state its record already had.
       file.boundaryParent = parentState;
-      resultByFile.set(file, result);
+      if (holdReplay) unresolvedReplays.set(file, unresolvedReplay(fm.sessionProject, result));
+      else resultByFile.set(file, result);
     }
   }
 
@@ -2365,6 +2376,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // In the order one pass over every file produces them.
   const results = files.filter(file => resultByFile.has(file)).map(file => resultByFile.get(file));
   const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  if (unresolvedReplays.size) merged.unresolvedReplays = [...unresolvedReplays.values()];
   try {
     writeCodexManifests(manifests, files, pendingPaths.size === 0, referencedParentIds);
   } catch {
