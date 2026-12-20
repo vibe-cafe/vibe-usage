@@ -979,7 +979,7 @@ test('reset deletes remotely before clearing state/cut and resyncing; cancellati
         order.push('sync');
         assert.equal(loadConfig().magpieStartAt, undefined);
         assert.equal(loadConfig().kikiStartAt, NEXT);
-        assert.deepEqual(loadState(), stateOf());
+        assert.deepEqual(loadState(), { ...stateOf(), rebuildMagpie: true });
       },
     });
     assert.deepEqual(order, ['delete', 'sync']);

@@ -205,6 +205,12 @@ test('OpenCode snapshot keeps Magpie participation without a local ledger', { sk
   warm.attribute = () => assert.fail('expected a snapshot hit');
   assert.deepEqual(await parse({ magpie: warm }), cold);
   assert.equal(warm.sources.has('opencode'), true);
+  for (const cut of [0, 1800000000000, undefined]) {
+    const changed = context();
+    changed.tierCuts = new Map(cut === undefined ? [] : [['opencode', cut]]);
+    changed.attribute = rows => rows.map(row => ({ ...row, model: cut === 0 ? 'served' : 'legacy' }));
+    assert.equal((await parse({ magpie: changed })).buckets[0].model, cut === 0 ? 'served' : 'legacy');
+  }
 });
 
 test('the cache database and its -wal / -shm are owner-only', { skip: !hasNodeSqlite || process.platform === 'win32' }, (t) => {

@@ -205,21 +205,67 @@ test('a group with a compressed copy not compared yet waits; the other sessions 
   assert.deepEqual(view(second.result), view(before.result));
 });
 
-test('no claim of complete windows from a pending file mtime even if it looks a month old', async () => {
+for (const large of [false, true]) test('a stale mtime never clears a pending current token, large=' + large, async () => {
   const m = machine();
   const old = m.file('codex', 'rollout-b-old.jsonl');
   const now = '2026-07-18T10:05:00.000Z';
   writeFileSync(m.file('codex', 'rollout-a-active.jsonl'), active([tokenCount(now, 40, 41)]));
-  writeFileSync(old, jsonl([sessionMeta(now, 'other'), tokenCount(now, 60, 61)]));
+  const earlier = '2026-06-18T10:05:00.000Z';
+  writeFileSync(old, jsonl([sessionMeta(earlier, 'other'), tokenCount(now, 60, 61),
+    { type: 'event_msg', timestamp: earlier, payload: { pad: 'x'.repeat(large ? 70000 : 0) } }]));
   const monthAgo = (clock.now - 30 * 24 * 3600e3) / 1000;
   fs.utimesSync(old, monthAgo, monthAgo);
   const magpie = { tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
   const { result } = await m.run(30, { magpie });
   assert.equal(input(result), 40);
-  assert.equal(result.windowCoverage.completeAfterMs, Infinity);
+  // Small files were fully read during discovery. A larger one at the
+  // deadline still lacks proof. Neither clears the overlapping window.
+  assert.equal(result.windowCoverage.completeAfterMs, large ? Infinity : Date.parse(now));
   const ready = await m.run(100, { magpie });
   assert.equal(input(ready.result), 100);
   assert.equal(ready.result.windowCoverage, undefined);
+});
+
+test('cold coverage for small compressed and empty sessions survives another indexing run', needsZstd, async () => {
+  const m = machine();
+  const magpie = { tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const old = '2026-06-01T10:00:00.000Z';
+  writeFileSync(m.file('codex', 'active.jsonl'), active([tokenCount('2026-07-18T10:05:00.000Z', 40, 41)]));
+  for (let i = 0; i < 4; i++) {
+    const rows = [sessionMeta(old, 'other-' + i)];
+    if (i === 0) rows.push(tokenCount(old, 60, 61));
+    writeFileSync(m.file('codex', 'old-' + i + '.jsonl.zst'), zlib.zstdCompressSync(Buffer.from(jsonl(rows))));
+  }
+  // Five header reads and one active usage read. The next run has time
+  // for just one additional session and must reuse all remaining bounds.
+  for (const ms of [60, 10]) {
+    const { result } = await m.run(ms, { magpie });
+    assert.ok(result.indexing);
+    assert.ok(result.windowCoverage.completeAfterMs <= Date.parse(old));
+    assert.ok(input(result) >= 40);
+  }
+});
+
+test('full time scan of large pending rollouts includes escaped event names and unsorted times', async () => {
+  const m = machine();
+  const magpie = { tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const old = '2026-06-01T10:00:00.000Z';
+  const recent = '2026-07-18T10:05:00.000Z';
+  writeFileSync(m.file('codex', 'active.jsonl'), active([tokenCount(recent, 40, 41)]));
+  for (let i = 0; i < 6; i++) {
+    const path = m.file('codex', 'old-' + i + '.jsonl');
+    const records = [sessionMeta(old, 'other-' + i), tokenCount(i === 0 ? recent : old, 60, 61),
+      { type: 'event_msg', timestamp: old, payload: { pad: 'x'.repeat(i === 0 ? 70000 : 0) } }];
+    writeFileSync(path, jsonl(records).replace('token_count', 'token_\\u0063ount'));
+    const mtime = new Date(Date.parse(old) + i * 60000);
+    fs.utimesSync(path, mtime, mtime);
+  }
+  // 70 ms of discovery, 10 for active usage, 10 for the large file's
+  // timestamps, 30 for newer files. The oldest file still awaits usage.
+  const { result } = await m.run(120, { magpie });
+  assert.ok(result.indexing);
+  assert.equal(result.windowCoverage.completeAfterMs, Date.parse(recent));
+  assert.equal(input((await m.run(300, { magpie })).result), 400);
 });
 
 test('a run that cannot read every header is still skipped', async () => {

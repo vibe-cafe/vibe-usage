@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { clientHostname } from './client-meta.js';
 import { HALF_HOUR_MS, splitBucketKey } from './cut-start.js';
 import { MAGPIE_SOURCES, magpieStartTime } from './magpie-migration.js';
 import { bucketHash, bucketKey } from './state.js';
@@ -19,7 +20,7 @@ export const windowKey = b => b.source + '|' + windowTime(b.bucketStart);
 export function readWindowSettings(settings, host) {
   const raw = settings?.windowGuard;
   if (raw == null) return null;
-  const hostname = String(host || 'unknown').slice(0, 200);
+  const hostname = clientHostname(host);
   const valid = raw.version === 1 && raw.hostname === hostname && validText(hostname)
     && count(raw.resetGeneration) && typeof raw.enrollmentEnabled === 'boolean';
   const scopes = new Map();
@@ -81,7 +82,7 @@ function prepareWindow(unit, guard, state) {
   const parts = new Map();
   const complete = new Map();
   for (const b of rows) {
-    if (!iso(b.bucketStart, HALF_HOUR_MS / 2) || String(b.hostname).slice(0, 200) !== guard.hostname) return 'invalid_window';
+    if (!iso(b.bucketStart, HALF_HOUR_MS / 2) || clientHostname(b.hostname) !== guard.hostname) return 'invalid_window';
     const row = wireRow(b);
     if (!row) return 'invalid_window';
     if (!parts.has(b.bucketStart)) parts.set(b.bucketStart, new Map());
@@ -113,11 +114,11 @@ function prepareWindow(unit, guard, state) {
 
 // Partition *before* the local migration guard. A server comparison replaces
 // guesses about redistribution, never the requirement of a complete read.
-export function planWindows(buckets, state, guard, { host, magpie, incomplete, replayWindows, rebuildMagpie }) {
+export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows, rebuildMagpie }) {
   const plan = { ordinary: buckets, sources: new Set(), preserve: new Set(), send: [], held: [], retriesPruned: false };
   if (!guard) return plan;
   const candidates = new Set(magpie.sources);
-  const priorKeys = Object.keys(state.buckets);
+  const priorKeys = Object.keys(state.buckets).filter(k => okSources.has(k.slice(0, k.indexOf('|'))));
   for (const key of priorKeys) {
     if (!key.includes('|magpie/')) continue;
     const b = splitBucketKey(key);
@@ -125,6 +126,7 @@ export function planWindows(buckets, state, guard, { host, magpie, incomplete, r
   }
   for (const b of buckets) if (typeof b.model === 'string' && b.model.startsWith('magpie/')) candidates.add(b.source);
   for (const source of ['antigravity', ...MAGPIE_SOURCES]) {
+    if (!okSources.has(source)) continue;
     if (source === 'antigravity' || guard.scopes.get(source)?.action === 'check' || candidates.has(source)
       || guard.blocked.get(source) === 'invalid_settings') plan.sources.add(source);
   }
@@ -158,13 +160,14 @@ export function planWindows(buckets, state, guard, { host, magpie, incomplete, r
     const needsLedger = source !== 'antigravity' && localStart !== null && time + HALF_HOUR_MS > localStart;
     const missing = rebuildMagpie && !magpie.ledgerExists;
     let code = unit.code;
-    if (coverage && !(time > coverage.completeAfterMs)) code = coverage.code;
+    if (!code && coverage?.indexThrough != null && !(time > coverage.indexThrough)) code = 'indexing';
+    if (coverage?.readThrough != null && !(time > coverage.readThrough)) code = 'incomplete_read';
     const ledgerBlocked = needsLedger && (magpie.incomplete || missing);
     if (ledgerBlocked) code = 'ledger_unavailable';
     if (!rows.length && !code) {
       // Fully vanished, ordinary liveness pruning. A digest is a hint
       // only and should not outlive the corresponding local hashes.
-      if (state.windowRetries) {
+      if (!coverage?.retainMissing && state.windowRetries) {
         const retryKey = sha([guard.hostname, source, time]);
         if (Object.hasOwn(state.windowRetries, retryKey)) {
           delete state.windowRetries[retryKey];

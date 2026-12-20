@@ -31,7 +31,7 @@ const row = (model, inputTokens, project = 'unknown', bucketStart = time) => ({
 });
 function plan(rows, old = []) {
   return planWindows(rows, { buckets: Object.fromEntries(old.map(b => [bucketKey(b), bucketHash(b)])) }, guard,
-    { magpie: createMagpieContext(), host: hostname, incomplete: new Map(), replayWindows: [] });
+    { okSources: new Set([source]), magpie: createMagpieContext(), host: hostname, incomplete: new Map(), replayWindows: [] });
 }
 test('billing markers, quarters coalesced, all projects in proof and only changed rows sent', () => {
   const a = row('High#billing=api', 100);

@@ -767,8 +767,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   // because Claude Desktop Cowork adds a root per session and a key per root
   // combination would keep a full copy of the result for each of them.
   const snapshotKey = 'claude-code';
-  const magpieToken = magpieManifestToken(magpie);
-  const magpiePendingBefore = magpie?.pending?.length ?? 0;
+  const magpieToken = magpieManifestToken(magpie, snapshotKey);
   let manifestParts = null;
   if (
     parserCacheEnabled()
@@ -795,7 +794,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
     const manifest = hashManifest([...parts, `l2|${dirJsonStatToken(claudeCacheDir())}`]);
     const snap = loadSourceSnapshot(snapshotKey, CLAUDE_SNAPSHOT_ALGO, manifest);
     if (snap && Date.now() < snap.nextAuditAt
-      && magpieManifestToken(magpie) === magpieToken
+      && magpieManifestToken(magpie, snapshotKey) === magpieToken
       && Array.isArray(snap.buckets) && Array.isArray(snap.sessions)) {
       return { buckets: snap.buckets, sessions: snap.sessions };
     }
@@ -855,8 +854,8 @@ export async function parse({ extraRoots = [], magpie } = {}) {
     ...(ctx.incomplete ? { skipped: true } : {}),
     ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),
   };
-  const magpieStable = !magpie || (!magpie.failed && (magpie.pending?.length ?? 0) === magpiePendingBefore);
-  if (manifestParts && magpieStable && !ctx.incomplete && ctx.warnings.length === 0) {
+  if (manifestParts && magpieManifestToken(magpie, snapshotKey) === magpieToken
+    && !ctx.incomplete && ctx.warnings.length === 0) {
     const finalManifest = hashManifest([...manifestParts, `l2|${dirJsonStatToken(claudeCacheDir())}`]);
     saveSourceSnapshot(snapshotKey, CLAUDE_SNAPSHOT_ALGO, finalManifest, {
       nextAuditAt: ctx.nextAuditAt,

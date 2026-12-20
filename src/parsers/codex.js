@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
 import {
-  isZstdDecodeError, zstdDecoderAvailable, zstdFileChunks, zstdFileCopyOf, zstdFileHeadChunks,
+  isZstdDecodeError, zstdDecoderAvailable, zstdFileChunks, zstdFileCopyOf, zstdFileHeadChunks, zstdFrames,
 } from './zstd-file.js';
 import {
   codexSegmentSignature, legacyCodexSegmentSignature, mergeCodexSegments, planCodexSegments,
@@ -188,6 +188,8 @@ function readLines(filePath, snapshotSize, start = 0, { head = false } = {}) {
   }
   const lines = jsonlLines(input);
   lines.close = () => input.destroy();
+  // Only checked after EOF. The full zstd reader validates every frame.
+  lines.complete = () => !!decoded || input.bytesRead === snapshotSize;
   if (decoded) lines.decodedBytes = () => decoded.bytes;
   return lines;
 }
@@ -277,16 +279,19 @@ function extractParentThreadId(meta) {
  * discovery pass lets ordinary sessions skip the old full-file index pass;
  * only forks, sub-agents, and parents referenced by them need replay indexes.
  */
-async function readSessionHeader(filePath, snapshotSize) {
-  const lines = readLines(filePath, snapshotSize, 0, { head: true });
+async function readSessionHeader(filePath, snapshotSize, coverage = null) {
+  const lines = readLines(filePath, snapshotSize, 0, { head: !coverage });
+  let header;
+  let latest = NO_TOKEN_TIME;
   try {
     for await (const line of lines) {
-      if (!line.trim()) continue;
+      if (header && !possibleTokenLine(line)) continue;
       try {
         const obj = normalizeUsageRecord(JSON.parse(line));
-        if (obj.type !== 'session_meta' || !obj.payload) continue;
+        if (coverage) latest = Math.max(latest, tokenTime(obj));
+        if (header || obj.type !== 'session_meta' || !obj.payload) continue;
         const meta = obj.payload;
-        return {
+        header = {
           sessionId: meta.id || null,
           forkedFromId: meta.forked_from_id || null,
           parentThreadId: extractParentThreadId(meta),
@@ -295,14 +300,16 @@ async function readSessionHeader(filePath, snapshotSize) {
           sessionStartedAtMs: timestampMs(meta.timestamp) ?? timestampMs(obj.timestamp),
           isSubagent: isSubagentMeta(meta),
         };
+        if (!coverage) return header;
       } catch {
         continue;
       }
     }
+    if (coverage && lines.complete()) coverage.tokenThroughMs = latest;
   } finally {
     lines.close();
   }
-  return {
+  return header ?? {
     sessionId: null,
     forkedFromId: null,
     parentThreadId: null,
@@ -312,15 +319,70 @@ async function readSessionHeader(filePath, snapshotSize) {
   };
 }
 
+// An escaped JSON string can spell either token kind. Include every raw
+// token event, even one that the final replay/dedup pass may discard.
+function possibleTokenLine(line) {
+  return line.includes('token_count') || line.includes('token_usage_record') || line.includes('\\u');
+}
+
+function tokenTime(obj) {
+  return obj?.type === 'event_msg' && obj.payload?.type === 'token_count'
+    ? timestampMs(obj.timestamp) ?? -Infinity : -Infinity;
+}
+
+// A cold header read can cover a whole small rollout with one stream. A
+// compressed prefix alone is never proof, even on a one-frame decoder.
+const COVERAGE_BYTES = 64 * 1024;
+// Earlier than every valid Date. Unlike -Infinity, this survives JSON so
+// an empty pending file stays proven empty on the next indexing pass.
+const NO_TOKEN_TIME = Number.MIN_SAFE_INTEGER;
+function smallSnapshot(file) {
+  if (file.snapshotSize > COVERAGE_BYTES) return false;
+  if (!file.compressed) return true;
+  const frames = zstdFrames(file.filePath, file.snapshotSize);
+  return frames.length === 1 && frames[0].contentSize != null && frames[0].contentSize <= COVERAGE_BYTES;
+}
+
+// After active sessions have run, spend at most part of the remaining
+// budget on large unindexed files. Only an entire bounded snapshot proves
+// the upper bound: timestamps can go backwards in the middle of a file.
+async function scanTokenTimes(file, deadline) {
+  let latest = NO_TOKEN_TIME;
+  const lines = readLines(file.filePath, file.snapshotSize);
+  for await (const line of lines) {
+    if (Date.now() >= deadline) return;
+    if (!possibleTokenLine(line)) continue;
+    try {
+      latest = Math.max(latest, tokenTime(normalizeUsageRecord(JSON.parse(line))));
+    } catch { /* The usage parser skips the same malformed lines. */ }
+  }
+  if (lines.complete()) return latest;
+}
+
+function tokenBound(file, index, needsIndex) {
+  if (Number.isFinite(file.cache?.tokenThroughMs)) return file.cache.tokenThroughMs;
+  if (file.tokenThroughMs != null) return file.tokenThroughMs;
+  if (!needsIndex && file.magpieThroughMs != null) return file.magpieThroughMs;
+  if (!fillFullIndex(index) || !Array.isArray(index?.tokenTimes)
+    || index.rawTokenCount !== index.tokenTimes.length) return Infinity;
+  if (!index.rawTokenCount) return -Infinity;
+  // Replay timestamps advance monotonically, so the last bounds even
+  // copied events that were moved forward to the fork time.
+  const last = index.tokenTimes.at(-1);
+  return Number.isFinite(last) ? last : Infinity;
+}
+
 function cacheData(cache, changes = {}) {
   // A compressed rollout's proven plain twin (see indexFromCompressedCopy()).
   const copyOf = changes.copyOf ?? cache?.copyOf ?? null;
+  const through = changes.tokenThroughMs ?? cache?.tokenThroughMs;
   return {
     header: changes.header ?? cache?.header ?? null,
     index: changes.index ?? cache?.index ?? null,
     result: changes.result ?? cache?.result ?? null,
     lastAuditedAt: changes.lastAuditedAt ?? cache?.lastAuditedAt ?? null,
     ...(copyOf ? { copyOf } : {}),
+    ...(Number.isFinite(through) && !changes.result && !changes.index ? { tokenThroughMs: through } : {}),
   };
 }
 
@@ -1361,6 +1423,7 @@ function olderEntryFor(codexHome, filePath, signature, cacheOptions, ultrafastSt
   return {
     // Its summary may stand in only when it is exact under the cut.
     summary: older.entry?.result && summaryMatchesCut(older.entry.result, ultrafastStartMs) ? older.entry : null,
+    magpieThroughMs: older.magpieThroughMs,
     header: older.header,
     index: older.index,
     copyOf: older.copyOf,
@@ -1442,6 +1505,7 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (!older) return;
   // Its signature carries the device number it was written under (see storedDevs()).
   file.olderEntry = { signature: older.signature };
+  file.magpieThroughMs = older.magpieThroughMs;
   if (older.summary) {
     file.cache = older.summary;
     file.cacheSource = older.summary.algorithmVersion;
@@ -1701,6 +1765,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     return true;
   };
   const budget = workBudgetMs();
+  const needCoverage = Number.isFinite(budget) && magpie?.tierCuts?.has('codex');
   const overBudget = () => Date.now() - startedAt >= budget;
   const cacheStats = {
     headerHits: 0,
@@ -1792,9 +1857,9 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     if (candidate) auditPaths.add(candidate.filePath);
   }
 
-  // Cheap discovery: cached headers require no rollout read. On a cold build,
-  // read only through the first session_meta so ordinary sessions can avoid
-  // the former all-files replay-index pass.
+  // Cached headers require no rollout read. On a cold build stop at the
+  // first session_meta, except for small snapshots that can supply a
+  // complete time bound on the same read.
   const candidatesById = new Map();
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -1805,9 +1870,10 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       cacheStats.headerHits++;
     } else {
       try {
-        file.header = await readSessionHeader(file.filePath, file.snapshotSize);
+        const coverage = needCoverage && smallSnapshot(file) ? file : null;
+        file.header = await readSessionHeader(file.filePath, file.snapshotSize, coverage);
         cacheStats.filesRead++;
-        updateFileCache(file, { header: file.header });
+        updateFileCache(file, { header: file.header, tokenThroughMs: file.tokenThroughMs });
       } catch (err) {
         if (isZstdDecodeError(err)) return undecodableRollout(err);
         if (omitColdRollout(file, err)) continue;
@@ -1998,6 +2064,23 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
 
   for (const { mayRead, usage = mayRead, limited } of passes) {
     const first = mayRead === passes[0].mayRead;
+    if (limited && needCoverage && pendingPaths.size && resultByFile.size && !overBudget()) {
+      const now = Date.now();
+      const deadline = now + (startedAt + budget - now) / 3;
+      for (const file of physicalFiles) {
+        if (Date.now() >= deadline) break;
+        if (!pendingPaths.has(file.filePath) || (file.compressed && Date.now() - startedAt >= backlogBudget)) continue;
+        const bound = tokenBound(file, indexMeta.get(file.filePath), needsIndex.has(file.filePath));
+        if (bound !== Infinity) continue;
+        try {
+          cacheStats.filesRead++;
+          file.tokenThroughMs = await scanTokenTimes(file, deadline);
+          if (Number.isFinite(file.tokenThroughMs) && !file.cache?.index && !file.cache?.result) {
+            updateFileCache(file, { tokenThroughMs: file.tokenThroughMs });
+          }
+        } catch { /* No proof. Normal index/usage reads handle errors. */ }
+      }
+    }
     // A pass that left nothing for later is the last: a warm sync makes one.
     if (pendingPhase !== null || pendingPaths.size > 0 || pendingIds.size > 0) {
       pendingPaths = new Set();
@@ -2389,21 +2472,12 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   const physical = files.filter(file => !file.members);
   const waiting = physical.filter(file => pendingPaths.has(file.filePath)
     || (file.header?.sessionId && pendingIds.has(file.header.sessionId)));
-  // A replay index runs on a monotonic timeline. Its last token time
-  // bounds the original times from above, even if copied records moved
-  // forward. A header, slim index, or file mtime cannot prove that bound.
   // Check every physical member, including pending groups and children.
-  if (magpie?.tierCuts?.has('codex')) {
+  if (needCoverage) {
     let latest = -Infinity;
     for (const file of waiting) {
-      const index = indexMeta.get(file.filePath);
-      if (!Array.isArray(index?.tokenTimes) || index.rawTokenCount !== index.tokenTimes.length) {
-        latest = Infinity;
-        break;
-      }
-      if (!index.rawTokenCount) continue;
-      const last = index.tokenTimes.at(-1);
-      latest = Number.isFinite(last) ? Math.max(latest, last) : Infinity;
+      latest = Math.max(latest, tokenBound(file, indexMeta.get(file.filePath), needsIndex.has(file.filePath)));
+      if (latest === Infinity) break;
     }
     merged.windowCoverage = { completeAfterMs: waiting.length ? latest : Infinity };
   }

@@ -43,7 +43,7 @@ function archiveFlip(oldKeys, current, uploaded, moves) {
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
 export function planMagpieMigration(buckets, state, {
-  startAt, failed = false, pending = [], archiveMoves, incompleteThrough, replayWindows = [], guardedSources,
+  startAt, failed = false, pending = [], archiveMoves, incompleteThrough, replayWindows = [], guardedSources, okSources,
 } = {}) {
   const start = magpieStartTime(startAt);
   const afterCut = (coord, throughMs = Infinity) => {
@@ -61,7 +61,7 @@ export function planMagpieMigration(buckets, state, {
   }
   for (const key of Object.keys(state.buckets)) {
     const b = splitKey(key);
-    if (!MAGPIE_SOURCES.has(b.source) || guardedSources?.has(b.source)) continue;
+    if (!MAGPIE_SOURCES.has(b.source) || guardedSources?.has(b.source) || (okSources && !okSources.has(b.source))) continue;
     const coord = coordinate(b);
     if (!previous.has(coord)) previous.set(coord, new Set());
     previous.get(coord).add(key);

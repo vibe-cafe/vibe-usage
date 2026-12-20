@@ -284,14 +284,20 @@ If the totals would decrease for a row or the resulting distribution differs,
 the server keeps the original half hour. New usage in that interval may be
 missing. Other intervals, tools, sessions and activity can still update.
 
-The existing settings request adds `windowGuard=1`. The same ingest request
-carries changed token totals, the complete row count and a SHA-256 digest of
-the aggregate rows. It includes the device name, project-name setting, reset
-generation, rule, registration or check, applicable start time, window format,
-time and request-local number. No extra service is contacted. Conversations,
-call identifiers, upstream addresses and ledger records stay on this computer.
-Only failed comparisons may leave a disposable digest and retry mode in
-`state.json`. Local diagnostics keep counts and fixed reasons.
+The settings request adds `windowGuard=1`. The existing upload carries the
+protocol version, device name, project-name setting and reset generation.
+For each participating tool it includes the rule, whether to enroll or check
+the device, and any applicable cut time. Each window has a number local to
+that request, the tool, start time, format, changed project and model totals,
+the complete row count and a SHA-256 digest of the aggregate rows.
+The request uses the existing Vibe Usage key for authentication. The proof
+contains no credentials, conversations, call identifiers, upstream addresses
+or original ledger records. No extra service is contacted.
+
+Failed comparisons can leave a disposable digest and retry mode in
+`state.json`. After an explicit reset, a local flag keeps the Magpie rebuild
+pending across syncs if the ledger is missing or the rebuild is unfinished.
+Local diagnostics keep counts and fixed reasons.
 
 With this protection, Antigravity assigns each database call its own display
 name, response model, matching step model or recognized numeric ID, in that

@@ -201,6 +201,38 @@ for (const tool of Object.keys(parsers)) {
   });
 }
 
+test('Claude snapshots separate tier cuts and live attribution changes without a transcript edit', async t => {
+  const f = fixture(t);
+  synthetic(f, 'claude');
+  const later = '2026-11-06T00:00:00.000Z';
+  const contexts = [guarded('claude'), guarded('claude', later)];
+  for (const magpie of contexts) magpie.discover();
+  assert.notEqual(...contexts.map(m => magpieManifestToken(m, 'claude-code')));
+  await claude({ magpie: contexts[0] });
+  f.ledger([row({ agent: 'claude', provider: 'openai', model: 'actual', tier_served: 'ultrafast' })]);
+  const model = async cut => (await claude({ magpie: guarded('claude', cut) })).buckets[0].model;
+  assert.equal(await model(later), 'magpie/openai/actual');
+  assert.equal(await model(epoch), 'magpie/openai/actual-ultrafast');
+});
+
+test('v2 matches each OpenCode message without response ids, even with equal counts in one session', async t => {
+  const f = fixture(t);
+  synthetic(f, 'opencode');
+  const dir = join(f.paths.opencode, 'storage', 'message', 'ses_fixture');
+  const second = JSON.parse(readFileSync(join(dir, 'reply.json')));
+  second.id = 'second';
+  second.time.created += 5000;
+  second.time.completed += 5000;
+  writeFileSync(join(dir, 'second.json'), JSON.stringify(second));
+  const call = { agent: 'opencode', response_id: undefined, provider: 'openai', host: 'api.openai.com' };
+  f.ledger([row({ ...call, model: 'alpha', tier_served: 'priority' }),
+    row({ ...call, t: new Date(second.time.created).toISOString(), model: 'beta', tier_served: 'flex' })]);
+  const models = async () => (await opencode({ magpie: guarded('opencode') })).buckets.map(b => b.model).sort();
+  assert.deepEqual(await models(), ['magpie/openai/alpha-priority', 'magpie/openai/beta-flex']);
+  writeFileSync(join(dir, 'third.json'), JSON.stringify({ ...second, id: 'third' }));
+  assert.deepEqual(await models(), ['group/lab', 'magpie/openai/alpha-priority']);
+});
+
 test('v2 distinguishes API default, subscription, relay and unknown evidence, preserves tool speed', async t => {
   const f = fixture(t);
   const model = 'gpt-6.2-astra';

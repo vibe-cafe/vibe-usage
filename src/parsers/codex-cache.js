@@ -198,6 +198,24 @@ function readSummary(path, filePath, acceptsAlgorithm) {
   }
 }
 
+// v9 lacks the raw tier but records every counted Magpie call's timestamp.
+// Only an unfiltered, all-Magpie summary can supply a time bound. The
+// caller also excludes groups and replay participants. Never reuse the
+// attribution, amounts or tail from these summaries.
+function magpieThroughMs({ header, result }) {
+  if (header?.modelProvider !== 'magpie' || result?.boundaryKey !== '0:'
+    || !Array.isArray(result.buckets) || result.buckets.length
+    || !Array.isArray(result.ultrafastBuckets) || result.ultrafastBuckets.length
+    || !Array.isArray(result.magpieEntries) || !result.magpieEntries.length) return;
+  let latest = -Infinity;
+  for (const entry of result.magpieEntries) {
+    const time = typeof entry?.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    if (!Number.isFinite(time)) return;
+    latest = Math.max(latest, time);
+  }
+  return latest;
+}
+
 /**
  * This version's own summary for a rollout. With a signature (or several, see
  * signatureMatches()), only the entry for exactly that file state; without
@@ -244,6 +262,7 @@ export function loadOlderCodexFileCache(codexHome, filePath, signature, { magpie
       found.entry = entry;
     }
     if (parts) {
+      if (entry.algorithmVersion === 9) found.magpieThroughMs = magpieThroughMs(entry);
       found.header ??= entry.header || null;
       found.index ??= entry.index || null;
       // The proof that this compressed file holds exactly a plain copy's bytes

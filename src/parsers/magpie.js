@@ -140,9 +140,13 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
   let partial = false;
   let queue = Promise.resolve();
   let possibleChecked = false;
+  const signals = () => ({ sources: new Set(), pending: [], tooLong: [] });
   const ctx = {
-    startAt, failed: false, pending: [], bytesRead: 0, ledgerExists: undefined,
-    sources: new Set(), tooLong: [], tierCuts, get incomplete() { return partial || ctx.failed; },
+    startAt, failed: false, bytesRead: 0, ledgerExists: undefined, tierCuts, ...signals(),
+    get incomplete() { return partial || this.failed; },
+    // All parsers observe the same ledger and cut, including changes made
+    // by discover(). Each writes only its own attribution decisions.
+    forParser() { return Object.assign(Object.create(ctx), signals()); },
     discover(hasResponseModel = false) {
       let live;
       let archives = new Map();
@@ -191,7 +195,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
       // Claude already prepared this snapshot for bridge exclusion.
       if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
       const cut = magpieStartTime(ctx.startAt);
-      if (kind !== 'claude' || candidates.some(e => isGroup(e.model))) ctx.sources.add(candidates[0].source);
+      if (kind !== 'claude' || candidates.some(e => isGroup(e.model))) this.sources.add(candidates[0].source);
       if (cut === null || ctx.failed) return entries;
       // OpenCode has no response id: require a one-to-one match in both
       // directions, including two local messages competing for one ledger row.
@@ -208,7 +212,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
             || Math.abs(m.completed - row.completed) <= 2000);
         });
         matches.set(e, rows);
-        if (rows.length) ctx.sources.add(e.source);
+        if (rows.length) this.sources.add(e.source);
         if (kind === 'opencode') for (const row of rows) claims.set(row, (claims.get(row) || 0) + 1);
       }
       return entries.map(e => {
@@ -223,7 +227,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
           && now - new Date(e.timestamp).getTime() <= 600_000) {
           const window = tierCuts.has(e.source) ? roundToHalfHour(e.timestamp)
             : new Date(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS);
-          ctx.pending.push({ source: e.source, project: e.project, bucketStart: window.toISOString() });
+          this.pending.push({ source: e.source, project: e.project, bucketStart: window.toISOString() });
         }
         const legacy = attributedModel(e, actual, kind);
         let model = legacy;
@@ -233,7 +237,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
           if (Math.floor(raw / HALF_HOUR_MS) * HALF_HOUR_MS >= tierCut) {
             const match = unique && possible.length === 1 && !tierConflicts.has(rows[0]) ? rows[0] : null;
             model = tierModel(e, kind, match, raw, nativeStart, legacy);
-            if (model.length > 100) ctx.tooLong.push({ source: e.source, bucketStart: new Date(raw).toISOString() });
+            if (model.length > 100) this.tooLong.push({ source: e.source, bucketStart: new Date(raw).toISOString() });
           }
         }
         if (onArchiveMove && loaded.size && !piModel && possible.some(involvesArchive)) {

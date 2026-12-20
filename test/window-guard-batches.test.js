@@ -11,7 +11,7 @@ function prepare(sizes, options = {}) {
   const rows = sizes.flatMap((n, i) => Array.from({ length: n }, (_, j) => ({ hostname, source: 'antigravity',
     bucketStart: new Date(1800000 * i).toISOString(), inputTokens: 1, project: 'x', model: 'm' + j })));
   const plan = planWindows(rows, { buckets: {} }, guard, { host: hostname, magpie: createMagpieContext(),
-    incomplete: new Map(), replayWindows: [] });
+    okSources: new Set(['antigravity']), incomplete: new Map(), replayWindows: [] });
   const batches = buildBatches({ buckets: [], sessions: [], activity: [], guard, plan, client: { hostname }, ...options });
   return { batches, plan };
 }

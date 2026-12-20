@@ -524,9 +524,11 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
     ? fixtureDirs.split(delimiter).filter(Boolean)
     : antigravityConversationDirs(home);
   const additional = additionalAntigravityDbDirs(extraRoots);
-  if (additional.warnings.length) {
+  if (additional.warnings.length && !callModels) {
     return { buckets: [], sessions: [], skipped: true, warnings: additional.warnings };
   }
+  warnings.push(...additional.warnings);
+  let officialReadFailed = false;
   // Keep the original paths first. An existing symlink wins a same-size
   // cascade tie, including its cache key and the session identity it uploaded.
   const strictDirs = new Set(additional.dirs);
@@ -553,6 +555,10 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
         autoWarnings.push(warning);
         continue;
       }
+      if (strict && callModels) {
+        warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}`);
+        continue;
+      }
       return {
         buckets: [], sessions: [], skipped: true,
         warnings: [strict ? `antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}` : warning],
@@ -562,7 +568,7 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
   const dedupIds = new Set(
     candidates.filter(candidate => dedupDirs.has(candidate.dir)).map(candidate => candidate.cascadeId),
   );
-  const selectedCopies = new Map();
+  const copies = new Map();
   for (const candidate of candidates) {
     if (!dedupIds.has(candidate.cascadeId)) continue;
     let size = 0;
@@ -572,9 +578,11 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
       // The DB may move between discovery and stat; the read below will fail
       // open in the existing offline reader.
     }
-    const previous = selectedCopies.get(candidate.cascadeId);
-    if (!previous || size > previous.size) selectedCopies.set(candidate.cascadeId, { ...candidate, size });
+    if (!copies.has(candidate.cascadeId)) copies.set(candidate.cascadeId, []);
+    candidate.size = size;
+    copies.get(candidate.cascadeId).push(candidate);
   }
+  for (const group of copies.values()) group.sort((a, b) => b.size - a.size);
 
   const cachedEntries = loadFileEntries(
     SOURCE,
@@ -584,9 +592,16 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
   const cacheUpdates = [];
   const cacheOn = parserCacheEnabled();
 
-  for (const { dir, cascadeId, strict } of candidates) {
-    const selected = selectedCopies.get(cascadeId);
-    if (selected && selected.dir !== dir) continue;
+  // Keep the selected copy's place in discovery order. A larger broken
+  // optional copy must not hide a readable official copy of the same id.
+  const queue = candidates.filter(c => !copies.has(c.cascadeId) || copies.get(c.cascadeId)[0] === c);
+  for (const candidate of queue) {
+    const { dir, cascadeId, strict } = candidate;
+    const tryNextCopy = () => {
+      const group = copies.get(cascadeId);
+      const next = group && group[group.indexOf(candidate) + 1];
+      if (next) queue.push(next);
+    };
     const dbPath = join(dir, `${cascadeId}.db`);
     const sig = cacheOn ? sqliteStatToken(dbPath) : null;
     const cached = sig ? cachedEntries.get(dbPath) : null;
@@ -642,8 +657,15 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
         }
       } catch (err) {
         if (!strict) {
-          const fileWarnings = (t3Dirs.has(dir) || orcaDirs.has(dir)) ? autoWarnings : warnings;
-          fileWarnings.push(`antigravity: cannot read ${dbPath}: ${err.message}`);
+          const optional = t3Dirs.has(dir) || orcaDirs.has(dir);
+          if (!optional) officialReadFailed = true;
+          (optional ? autoWarnings : warnings).push(`antigravity: cannot read ${dbPath}: ${err.message}`);
+          tryNextCopy();
+          continue;
+        }
+        if (callModels) {
+          warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${dir}`);
+          tryNextCopy();
           continue;
         }
         return {
@@ -656,8 +678,9 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
     const { project, hasRecords, records: compactRecords, events: compactEvents } = parsedCascade;
     // A zero-byte file is an empty shell (creation interrupted); official stores skip it silently too.
     if ((t3Dirs.has(dir) || orcaDirs.has(dir)) && parsedCascade.missingTables?.length && !hasRecords && !compactEvents.length
-      && statSync(dbPath, { throwIfNoEntry: false })?.size) {
+      && candidate.size) {
       autoWarnings.push(`antigravity: cannot read usage from ${dbPath}: missing ${parsedCascade.missingTables.join(', ')}`);
+      tryNextCopy();
     }
     if (hasRecords) {
       dbHandled.add(cascadeId);
@@ -806,6 +829,9 @@ export async function parse({ extraRoots = [], home = homedir(), callModels = fa
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
     ...(warnings.length > 0 ? { skipped: true } : {}),
+    // Legacy RPC and configured roots still freeze pruning. Only a failed
+    // official DB read leaves the offline token windows themselves unknown.
+    ...(callModels && warnings.length && !officialReadFailed ? { optionalStoresSkipped: true } : {}),
     ...(warnings.length || autoWarnings.length ? { warnings: [...warnings, ...autoWarnings] } : {}),
   };
 }
