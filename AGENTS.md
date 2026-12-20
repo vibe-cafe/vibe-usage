@@ -387,9 +387,11 @@ This supersedes the earlier local flip heuristic only for participating sources
 on v1. Preserve the local migration rules above for legacy servers.
 
 - `fetchSettings` adds `windowGuard=1` alongside the upload hostname. Use only
-  that sync's v1 answer. No local server cuts. Absent capability (including a
-  cached privacy answer) uses the legacy parsers and #282 guards. The existing
-  missing native Ultrafast answer still holds Codex. Invalid v1 settings,
+  that sync's v1 answer. No local server cuts. A confirmed answer without
+  the capability uses the legacy parsers and #282 guards. With only cached
+  privacy, defer Antigravity and locally identified Magpie participants and
+  preserve their upload state. A missing native Ultrafast answer still holds
+  Codex independently. Invalid v1 settings,
   paused enrollment or missing candidates never authorize guessed cuts.
 - Antigravity uses `ag-call-v1` across all history on enrollment or check.
   Merge the same identities as before, retain the richest usage and use all

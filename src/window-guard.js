@@ -112,22 +112,28 @@ function prepareWindow(unit, guard, state) {
   if (unit.size > 1000) return 'window_too_large';
 }
 
-// Partition *before* the local migration guard. A server comparison replaces
-// guesses about redistribution, never the requirement of a complete read.
-export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows }) {
-  const plan = { ordinary: buckets, sources: new Set(), preserve: new Set(), send: [], held: [], retriesPruned: false };
-  if (!guard) return plan;
-  const candidates = new Set(magpie.sources);
-  const priorKeys = Object.keys(state.buckets).filter(k => okSources.has(k.slice(0, k.indexOf('|'))));
+// Local evidence is the same for enrollment and for a settings outage.
+export function localWindowSources(buckets, priorKeys, host, magpie) {
+  const candidates = new Set(['antigravity', ...magpie.sources]);
   for (const key of priorKeys) {
     if (!key.includes('|magpie/')) continue;
     const b = splitBucketKey(key);
     if (b.hostname === host && b.model.startsWith('magpie/')) candidates.add(b.source);
   }
   for (const b of buckets) if (typeof b.model === 'string' && b.model.startsWith('magpie/')) candidates.add(b.source);
+  return new Set([...candidates].filter(guardSource));
+}
+
+// Partition *before* the local migration guard. A server comparison replaces
+// guesses about redistribution, never the requirement of a complete read.
+export function planWindows(buckets, state, guard, { host, magpie, okSources, incomplete, replayWindows }) {
+  const plan = { ordinary: buckets, sources: new Set(), preserve: new Set(), send: [], held: [], retriesPruned: false };
+  if (!guard) return plan;
+  const priorKeys = Object.keys(state.buckets).filter(k => okSources.has(k.slice(0, k.indexOf('|'))));
+  const candidates = localWindowSources(buckets, priorKeys, host, magpie);
   for (const source of ['antigravity', ...MAGPIE_SOURCES]) {
     if (!okSources.has(source)) continue;
-    if (source === 'antigravity' || guard.scopes.get(source)?.action === 'check' || candidates.has(source)
+    if (candidates.has(source) || guard.scopes.get(source)?.action === 'check'
       || guard.blocked.get(source) === 'invalid_settings') plan.sources.add(source);
   }
   const units = new Map();

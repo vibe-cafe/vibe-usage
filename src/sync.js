@@ -24,7 +24,7 @@ import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
 import {
-  commitWindow, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
+  commitWindow, guardSource, isRetainedHistory, localWindowSources, planWindows, readWindowSettings, receipts, windowKey,
 } from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
@@ -663,10 +663,10 @@ async function runSyncPasses({
   // "no new data" and leaves the dashboard link to the last pass.
   async function syncOutcomes(parserOutcomes, { final = true } = {}) {
     let allBuckets = [];
-    const allSessions = [];
+    let allSessions = [];
     const parserResults = [];
     const parserProgress = [];
-    const parserInfos = [];
+    let parserInfos = [];
     let cursorWindowSources = new Map();
     // Valid partial results participate in planning too. Only a complete
     // view may prune old keys or contribute activity.
@@ -781,6 +781,24 @@ async function runSyncPasses({
         parserResults.push({ source, buckets: buckets.length, sessions: sessions.length });
       }
     }
+    // Cached privacy says nothing about enrollment. Exclude these sources
+    // before either pruning path, even when the parser returned no rows.
+    const hasWindowSources = [...okSources].some(guardSource);
+    if (!confirmedSettings && hasWindowSources) {
+      const held = localWindowSources(allBuckets, Object.keys(state.buckets), host, magpie);
+      for (const source of held) {
+        okSources.delete(source);
+        completeSources.delete(source);
+      }
+      allBuckets = allBuckets.filter(b => {
+        if (!held.has(b.source)) return true;
+        noteWindow({ source: b.source, key: windowKey(b) }, { code: 'invalid_settings' });
+        return false;
+      });
+      allSessions = allSessions.filter(s => !held.has(s.source));
+      parserInfos = parserInfos.filter(info => !held.has(info.source));
+      magpie.pending = magpie.pending.filter(b => !held.has(b.source));
+    }
     // Saved before any upload, so a sync a desktop app kills at its 120s
     // timeout still leaves this pass's per-tool counts and index progress.
     record.notePassDone(parserOutcomes.map(({ source }) => source));
@@ -799,7 +817,7 @@ async function runSyncPasses({
       ? planMagpieMigration(buckets, state, { ...options, okSources, incompleteThrough, replayWindows })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
-    const guardInPass = guard && [...okSources].some(guardSource);
+    const guardInPass = guard && hasWindowSources;
     const guardPending = guardInPass && (replayWindows.length || magpie.pending.length
       || magpie.tooLong.length || magpie.incomplete || incomplete.size || rebuildMagpie || state.windowRetries);
     if (!guardPending && allBuckets.length === 0 && allSessions.length === 0) {
@@ -870,13 +888,11 @@ async function runSyncPasses({
     // incremental forever after.
     announceIdentityChange();
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
-    // Cached privacy cannot confirm the tier cut, even for known models.
-    const holdMagpieSources = !confirmedSettings || magpie.incomplete;
-    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || holdMagpieSources)) {
+    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || magpie.incomplete)) {
       allBuckets = allBuckets.filter(b => {
         const key = windowKey(b);
-        if (!magpie.ledgerWindows.has(key) && !(holdMagpieSources && magpie.sources.has(b.source))) return true;
-        noteWindow({ source: b.source, key }, { code: confirmedSettings ? 'ledger_unavailable' : 'invalid_settings' });
+        if (!magpie.ledgerWindows.has(key) && !(magpie.incomplete && magpie.sources.has(b.source))) return true;
+        noteWindow({ source: b.source, key }, { code: 'ledger_unavailable' });
         completeSources.delete(b.source);
         return false;
       });

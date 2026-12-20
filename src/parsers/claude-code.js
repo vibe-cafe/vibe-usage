@@ -8,6 +8,7 @@ import {
   createSessionAccumulator,
   extractSessions,
   finalizeSessionAccumulator,
+  roundToHalfHour,
   sessionAccumulatorIsOrdered,
 } from './aggregate.js';
 import { projectFromCwd, toCount } from './fs-utils.js';
@@ -838,9 +839,17 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   // Bridge exclusion also covers sessions and pre-cut tokens. The upload
   // window guard alone cannot protect those when evidence is incomplete.
   let held = false;
+  const heldStarts = new Set();
   for (const parsed of parsedSessions) {
     const bridge = ctx.collectMagpie && magpie.isBridge(parsed.requestIds);
-    if (bridge === null) held = true;
+    if (bridge === null) {
+      held = true;
+      if (parsed.usageEntries) {
+        for (const entry of iterateUsageEntries(parsed.usageEntries)) {
+          heldStarts.add(roundToHalfHour(entry.timestamp).toISOString());
+        }
+      }
+    }
     if (bridge !== false) continue;
     if (parsed.session) ctx.sessions.push(parsed.session);
     if (parsed.usageEntries) mergeUsageEntries(ctx, parsed.usageEntries);
@@ -854,6 +863,10 @@ export async function parse({ extraRoots = [], magpie } = {}) {
     ...(ctx.incomplete ? { skipped: true } : {}),
     ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),
   };
+  // addWarning marks the read skipped, preventing pruning and partial activity.
+  // A surviving session can still overwrite a shared token hash before the cut,
+  // even across projects when project names are hidden.
+  if (heldStarts.size) result.buckets = result.buckets.filter(b => !heldStarts.has(b.bucketStart));
   if (manifestParts && magpieManifestToken(magpie, snapshotKey) === magpieToken
     && !ctx.incomplete && ctx.warnings.length === 0) {
     const finalManifest = hashManifest([...manifestParts, `l2|${dirJsonStatToken(claudeCacheDir())}`]);

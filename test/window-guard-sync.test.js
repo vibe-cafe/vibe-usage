@@ -466,7 +466,7 @@ test('no participating tools, no change to ordinary uploads or idle runs', async
   assert.equal(f.bodies.length, 1);
 });
 
-test('legacy transport including cached privacy gets 409 after enrollment, other data commits', async t => {
+test('a confirmed legacy response can still get 409 after enrollment, other data commits', async t => {
   const f = await fixture(t);
   f.rows = [bucket('High', 100)];
   await f.sync();
@@ -481,15 +481,110 @@ test('legacy transport including cached privacy gets 409 after enrollment, other
   assert.equal(loadState().buckets[Object.keys(old)[0]], Object.values(old)[0]);
   assert.equal(Object.keys(loadState().sessions).length, 1);
   assert.ok(Object.keys(loadState().buckets).some(k => k.startsWith('grok|')));
-  f.settingsStatus = 400;
-  await f.fail();
-  assert.equal(f.bodies.at(-1).buckets.length, 1);
-  assert.equal(f.bodies.at(-1).sessions, undefined);
-  f.settingsStatus = 200;
   f.settings.windowGuard = f.guard;
   f.rows[0] = bucket('High', 103);
   await f.sync();
   assert.equal(f.total(), 103);
+});
+
+for (const failIngest of [false, true]) {
+  test('cached privacy holds enrolled Antigravity when ingest ' + (failIngest ? 'fails' : 'succeeds'), async t => {
+    const f = await fixture(t);
+    parsers[ag] = async ({ callModels }) => ({
+      buckets: [bucket(callModels ? 'unknown' : 'High', 100), ...f.rows],
+      sessions: [{ source: ag, sessionHash: 'one', activeSeconds: f.revision }],
+      info: { revision: f.revision },
+    });
+    await f.sync();
+    assert.equal(f.guard.antigravity.enabled, true);
+    const before = loadState();
+    assert.deepEqual(Object.keys(before.buckets), [ag + '|unknown|project|machine|' + start]);
+
+    f.settingsStatus = 400;
+    f.rows.push(bucket('Medium', 10, next));
+    f.revision++;
+    parsers.grok = async () => [bucket('grok-4-fast', 17, start, 'x', 'grok')];
+    if (failIngest) {
+      f.error = { status: 400, body: {} };
+      await assert.rejects(f.sync(), /HTTP 400/);
+    } else {
+      await f.fail();
+      assert.equal(history().result, 'partial');
+      assert.equal(history().uploaded.buckets, 1);
+    }
+    assert.equal(f.bodies.length, 2);
+    assert.deepEqual(f.bodies[1].buckets.map(b => b.source), ['grok']);
+    assert.equal(f.bodies[1].windowGuard, undefined);
+    assert.equal(f.bodies[1].sessions, undefined);
+    assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 2 });
+    assert.doesNotMatch(f.stderr, /请升级采集器/);
+    const during = loadState();
+    const keys = Object.entries(during.buckets).filter(([key]) => key.startsWith(ag + '|'));
+    assert.deepEqual(Object.fromEntries(keys), before.buckets);
+    assert.deepEqual(during.sessions, before.sessions);
+    assert.deepEqual(during.parserMeta, before.parserMeta);
+
+    f.settingsStatus = 200;
+    f.error = null;
+    await f.sync();
+    assert.deepEqual(f.bodies[2].windowGuard.windows.map(w => w.bucketStart), [next]);
+    assert.deepEqual(f.bodies[2].buckets.map(b => b.source), failIngest ? ['grok'] : []);
+    assert.equal(f.bodies[2].sessions[0].activeSeconds, 2);
+    assert.equal(loadState().parserMeta[ag].revision, 2);
+    await f.sync();
+    assert.equal(f.bodies.length, 3);
+  });
+}
+
+test('cached privacy holds both a current Magpie match and a previous local Magpie model', async t => {
+  const f = await fixture(t);
+  const write = claudeFiles(t);
+  write('call', start, 'actual');
+  priorityLedger('claude');
+  parsers.omp = async () => [bucket('magpie/openai/actual', 10, start, 'p', 'omp')];
+  await f.sync();
+  const before = loadState();
+  assert.ok(Object.keys(before.buckets).some(k => k.startsWith('claude-code|actual-priority|')));
+
+  f.settingsStatus = 400;
+  parsers.omp = async () => [bucket('native', 20, next, 'p', 'omp')];
+  await f.fail();
+  for (const source of ['claude-code', 'omp']) {
+    assert.deepEqual(history().tools[source].windowGuard.reasons, { invalid_settings: 1 });
+  }
+  assert.deepEqual(loadState(), before);
+  assert.equal(f.bodies.length, 1);
+
+  // No live rows at all must not take the empty-pass pruning shortcut.
+  delete parsers['claude-code'];
+  parsers.omp = async () => [];
+  await f.sync();
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  parsers.omp = async () => [bucket('native', 20, next, 'p', 'omp')];
+  await f.sync();
+  assert.equal(f.total('omp', next), 20);
+});
+
+test('cached privacy leaves native Claude uploads and the separate Codex Ultrafast hold unchanged', async t => {
+  const f = await fixture(t);
+  const write = claudeFiles(t);
+  parsers.codex = async () => [bucket('native', f.revision, start, 'p', 'codex')];
+  await f.sync();
+  assert.equal(f.bodies[0].windowGuard, undefined);
+  f.revision++;
+  write('direct', start, 'claude-sonnet-4-5');
+  f.settingsStatus = 400;
+  await assert.rejects(f.sync(), { code: 'CODEX_HELD' });
+  assert.deepEqual(f.bodies[1].buckets.map(b => b.source), ['claude-code']);
+  assert.equal(f.bodies[1].windowGuard, undefined);
+  assert.equal(history().failure.code, 'codex_held');
+  assert.equal(history().tools.codex.windowGuard, undefined);
+  assert.equal(f.total('codex'), 1);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.deepEqual(f.bodies[2].buckets.map(b => b.source), ['codex']);
+  assert.equal(f.total('codex'), 2);
 });
 
 test('a rejected window does not advance progress or suppress the other window', async t => {
@@ -931,6 +1026,66 @@ function claudeFiles(t) {
   }) + '\n');
 }
 
+test('an unfinished bridge check preserves pre-cut Claude state and shared activity until the ledger resumes', async t => {
+  const f = await fixture(t);
+  f.settings.activity = true;
+  saveConfig({ ...loadConfig(), magpieStartAt: '2026-11-05T10:00:00.000Z' });
+  claudeFiles(t);
+  const dir = join(process.env.VIBE_USAGE_CLAUDE_DIRS, 'projects', 'fixture');
+  const reply = (id, at, seconds, requestId) => {
+    const timestamp = new Date(Date.parse(at) + seconds * 1000).toISOString();
+    fs.appendFileSync(join(dir, id + '.jsonl'), [
+      { type: 'user', timestamp: at },
+      { type: 'assistant', timestamp, requestId, message: { id: id + timestamp, model: 'claude-sonnet-4-5',
+        usage: { input_tokens: 100, output_tokens: 18 } } },
+    ].map(JSON.stringify).join('\n') + '\n');
+  };
+  reply('direct', '2026-11-05T08:31:00Z', 6);
+  reply('direct', start, 7);
+  reply('held', start, 5, 'first');
+  reply('held', next, 4, 'second');
+  await f.sync();
+  const before = loadState();
+  assert.equal(Object.keys(before.sessions).length, 2);
+  assert.equal(Object.keys(before.buckets).length, 3);
+  assert.equal(Object.keys(before.activity).length, 3);
+  assert.equal(f.bodies[0].buckets.find(b => b.bucketStart === start).totalTokens, 236);
+  assert.equal(f.bodies[0].activity.find(a => a.bucketStart === start).outputSeconds[0], 12);
+
+  // The initial no-ledger snapshot must not be replaced by a partial view.
+  const { parserCacheAvailable, parserCachePath } = await import('../src/parsers/parser-cache.js');
+  let snapshot;
+  if (parserCacheAvailable()) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(parserCachePath(), { readOnly: true });
+    t.after(() => db.close());
+    snapshot = db.prepare("SELECT * FROM source_snapshots WHERE source = 'claude-code'");
+  }
+  const baseline = snapshot?.get();
+  if (snapshot) assert.ok(baseline);
+  reply('held', '2026-11-05T09:31:00Z', 3, 'third');
+  const ledger = process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  writeFileSync(ledger, '{"rid":"unrelated"');
+  await f.sync();
+  const tool = history().tools['claude-code'];
+  assert.equal(tool.skipped, true);
+  assert.equal(tool.buckets, 1, 'only the unshared earlier half hour is complete');
+  assert.equal(tool.sessions, 1);
+  assert.equal(tool.warnings.upload_withheld, 1);
+  assert.match(f.stderr, /暂缓上传无法核对桥接的会话/);
+  assert.deepEqual(loadState(), before);
+  assert.equal(f.bodies.length, 1);
+  assert.deepEqual(snapshot?.get(), baseline);
+
+  fs.appendFileSync(ledger, '}\n');
+  await f.sync();
+  assert.deepEqual(f.bodies[1].buckets.map(b => [b.bucketStart, b.totalTokens]), [[next, 236]]);
+  assert.deepEqual(f.bodies[1].sessions.map(s => s.activeSeconds), [12]);
+  assert.deepEqual(f.bodies[1].activity.map(a => [a.bucketStart, a.outputSeconds[0]]), [[next, 7]]);
+  await f.sync();
+  assert.equal(f.bodies.length, 2);
+});
+
 function piFiles(t) {
   const dir = mkdtempSync(join(home, 'pi-reset-'));
   isolate(t, { VIBE_USAGE_PI_SESSION_DIRS: dir, VIBE_USAGE_CINDY_DIRS: join(dir, 'absent') });
@@ -1043,10 +1198,11 @@ test('reset with only cached settings holds concrete Pi models until the tier cu
   await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
   assert.equal(history().tools[source].windowGuard.reasons.invalid_settings, 1);
   assert.equal(f.table.has(source + start), false);
-  assert.equal(f.total(), 2);
+  assert.equal(f.table.has(ag + start), false);
   assert.equal(loadState().rebuildMagpie, true);
   f.settingsStatus = 200;
   await f.sync();
+  assert.equal(f.total(), 2);
   assert.equal([...f.table.get(source + start).values()][0][1], 'magpie/openai/actual-priority');
   assert.equal(loadState().rebuildMagpie, undefined);
 });
