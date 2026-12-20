@@ -19,7 +19,7 @@ test.after(() => {
   rmSync(home, { recursive: true, force: true });
 });
 const { chooseMagpieStartAt, magpieStartTime, planMagpieMigration, MAGPIE_SOURCES } = await import('../src/magpie-migration.js');
-const { bucketKey, pruneState, saveState, loadState } = await import('../src/state.js');
+const { bucketHash, bucketKey, pruneState, saveState, loadState } = await import('../src/state.js');
 const { loadConfig, saveConfig } = await import('../src/config.js');
 const { runReset } = await import('../src/reset.js');
 const exec = promisify(execFile);
@@ -81,7 +81,7 @@ test('vanished windows and old project/hostname coordinates follow ordinary sour
   }
 });
 
-test('flip guard two only freezes a new Magpie row when an old row in that exact window disappears', () => {
+test('without archive matches a new Magpie row only freezes when an old row in that exact window disappears', () => {
   const old = bucket();
   const renamed = bucket({ model: 'magpie/deepseek/deepseek-flash' });
   const others = [bucket({ source: 'pi-coding-agent' }), bucket({ project: 'other' }),
@@ -96,6 +96,28 @@ test('flip guard two only freezes a new Magpie row when an old row in that exact
   assert.equal(live.withheld.length, 0);
   const noMagpie = planMagpieMigration([bucket({ model: 'ordinary' })], stateOf(old));
   assert.equal(noMagpie.withheld.length, 0);
+});
+
+test('archive moves guard the entire window even if both keys survive, but allow independent growth', () => {
+  const original = bucket();
+  const restored = bucket({ model: 'magpie/deepseek/deepseek-flash' });
+  const other = bucket({ model: 'ordinary' });
+  const next = bucket({ bucketStart: NEXT });
+  const twice = b => ({ ...b, inputTokens: 200, outputTokens: 40, cachedInputTokens: 60, totalTokens: 240 });
+  const uploaded = [twice(original), restored, other];
+  const state = { buckets: Object.fromEntries(uploaded.map(b => [bucketKey(b), bucketHash(b)])) };
+  const archiveMoves = new Map([[bucketKey(original), new Set([bucketKey(restored)])]]);
+  const plan = rows => planMagpieMigration(rows, state, { archiveMoves });
+  const held = plan([original, twice(restored), twice(other), next]);
+  assert.deepEqual(held.buckets, [next]);
+  assert.deepEqual(held.preserveBuckets, new Set(uploaded.map(bucketKey)));
+  assert.equal(held.withheld.length, 1);
+  for (const rows of [
+    [twice(original), twice(restored), twice(other)],
+    [bucket({ inputTokens: 300, totalTokens: 320 }), restored, twice(other)],
+  ]) {
+    assert.deepEqual(plan(rows).buckets, rows);
+  }
 });
 
 test('pending and failed reads hold entire affected windows, retain hashes and allow pre-cut/other-tool data', () => {
@@ -139,6 +161,7 @@ function fixture(t) {
 }
 async function server(t, f, settings = {}) {
   const received = [];
+  const stored = new Map();
   const http = createServer((req, res) => {
     if (req.url.split('?')[0] === '/api/usage/settings') { res.end(JSON.stringify({ uploadProject: false, ...settings })); return; }
     if (req.url === '/api/usage/account') { res.end('{}'); return; }
@@ -149,6 +172,12 @@ async function server(t, f, settings = {}) {
       if (body.length) {
         const payload = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body);
         received.push(payload);
+        // Ingest upserts each key independently. Neither omitting a row nor
+        // sending a smaller total retires usage already stored under that key.
+        for (const b of payload.buckets ?? []) {
+          const key = bucketKey(b);
+          if (!stored.has(key) || stored.get(key).totalTokens < b.totalTokens) stored.set(key, b);
+        }
         res.end(JSON.stringify({ ingested: payload.buckets?.length || 0, sessions: payload.sessions?.length || 0 }));
       } else res.end('{}');
     });
@@ -157,7 +186,7 @@ async function server(t, f, settings = {}) {
   t.after(() => new Promise(resolve => http.close(resolve)));
   const apiUrl = `http://127.0.0.1:${http.address().port}`;
   f.env.VIBE_USAGE_API_URL = apiUrl;
-  return { apiUrl, received };
+  return { apiUrl, received, stored };
 }
 const restrict = sources => `
   const { parsers } = await import('./src/parsers/index.js');
@@ -281,6 +310,82 @@ test('quiet sync after rotation neither flips a tier nor uploads a bridge, even 
   writeFileSync(archive + '.gz', compressed);
   await quiet();
 });
+
+for (const source of ['claude-code', 'omp']) {
+  for (const scenario of ['merge', 'split', 'archive conflict', 'archive from first sync', 'uploaded before rotation']) {
+    test(`${source}: ${scenario} keeps 240 tokens across the archive upgrade`, async t => {
+      const f = fixture(t);
+      const { apiUrl, received, stored } = await server(t, f, { uploadProject: source === 'omp' });
+      f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: 'none' });
+      const claude = source === 'claude-code';
+      const transcript = claude ? join(f.env.VIBE_USAGE_CLAUDE_DIRS, 'projects', 'fixture', 'session.jsonl')
+        : join(f.env.VIBE_USAGE_OMP_SESSION_DIRS, 'session.jsonl');
+      const model = 'group/lab';
+      const restored = 'magpie/deepseek/deepseek-flash';
+      const reply = (id, timestamp) => claude
+        ? { type: 'assistant', timestamp, message: { id, model, usage: { input_tokens: 100, output_tokens: 20 } } }
+        : { type: 'message', id, timestamp, message: { role: 'assistant', provider: 'magpie', model,
+          responseId: id, usage: { input: 100, output: 20 } } };
+      const ledger = (id, t) => ({ t, agent: claude ? 'claude' : 'omp', provider: 'deepseek',
+        model: 'deepseek-flash', response_id: id, status: 200, in: 100, out: 20, cache_read: 0, cache_write: 0 });
+      const write = (file, rows) => {
+        mkdirSync(dirname(file), { recursive: true });
+        const data = rows.map(row => JSON.stringify(row) + '\n').join('');
+        writeFileSync(file, file.endsWith('.gz') ? gzipSync(data) : data);
+      };
+      const history = [{ type: claude ? 'user' : 'session', id: 'fixture', timestamp: T, cwd: '/fixture' },
+        reply('first', T), reply('second', T)];
+      write(transcript, history);
+      const live = f.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+      const archive = join(f.root, 'usage-archive', 'usage-000001.jsonl');
+      const first = ledger('first', T);
+      const conflict = scenario === 'archive conflict';
+      const tail = scenario === 'split' ? [] : [ledger('second', T)];
+      if (conflict) tail.unshift(first);
+      // Give the first run exactly the live-only view the old reader had.
+      // For the two controls it already sees both calls, across files or in one.
+      if (scenario === 'archive from first sync') write(archive, [first]);
+      write(live, scenario === 'uploaded before rotation' ? [first, ...tail] : tail);
+      const sync = () => f.run(restrict([source]) + `
+        const { runSync } = await import('./src/sync.js');
+        await runSync({ quiet: true, surface: 'daemon', throws: true });
+      `);
+      const cloud = start => [...stored.values()].filter(b => b.bucketStart === start);
+      const total = () => cloud(T).reduce((n, b) => n + b.totalTokens, 0);
+      const held = scenario === 'merge' || scenario === 'split' || conflict;
+      await sync();
+      assert.equal(total(), 240);
+      assert.deepEqual(Object.fromEntries(cloud(T).map(b => [b.model, b.totalTokens])),
+        scenario === 'merge' ? { [model]: 120, [restored]: 120 }
+          : scenario === 'split' ? { [model]: 240 } : { [restored]: 240 });
+      const before = f.read('state.json').buckets;
+      const initial = received.length;
+      write(archive, [conflict ? { ...first, model: 'other-model' } : first]);
+      write(live, tail);
+      for (const later of [false, true]) {
+        if (later) {
+          write(transcript, [...history, reply('later', NEXT)]);
+          write(join(dirname(archive), 'usage-000002.jsonl.gz'), [...tail, ledger('later', NEXT)]);
+          write(live, []);
+        }
+        const result = await sync();
+        assert.equal(total(), 240);
+        assert.deepEqual(received.slice(initial).flatMap(p => p.buckets ?? []).map(b => [b.bucketStart, b.model, b.totalTokens]),
+          later ? [[NEXT, restored, 120]] : []);
+        const after = f.read('state.json').buckets;
+        assert.deepEqual(Object.fromEntries(Object.entries(after).filter(([key]) => key.endsWith('|' + T))), before);
+        const warnings = f.read('sync-history.json').entries.at(-1).tools[source].warnings;
+        if (held) {
+          assert.match(result.stderr, /模型归属发生翻转.*暂停上传 1 个窗口/);
+          assert.equal(warnings.upload_withheld, 1);
+        } else {
+          assert.doesNotMatch(result.stderr, /暂停上传/);
+          assert.equal(warnings?.upload_withheld, undefined);
+        }
+      }
+    });
+  }
+}
 
 test('sync automatically chooses none on first use and current half-hour end after a Key rebound', async t => {
   const f = fixture(t);

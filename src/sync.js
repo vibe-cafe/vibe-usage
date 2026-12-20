@@ -9,7 +9,7 @@ import {
 import { ingest, fetchSettings, registerCodexUltrafastStart } from './api.js';
 import { createSyncClient, forBatch } from './client-meta.js';
 import { parsers } from './parsers/index.js';
-import { ACTIVITY_CELLS, aggregateToBuckets } from './parsers/aggregate.js';
+import { ACTIVITY_CELLS, aggregateToBuckets, bucketModel, bucketProject, roundToHalfHour } from './parsers/aggregate.js';
 import { normalizeParserResult } from './parsers/contract.js';
 import { extraRootList } from './extra-roots.js';
 import { bucketStartRange, planKikiMigration } from './kiki-migration.js';
@@ -431,8 +431,21 @@ async function runSyncPasses({
   // unset for good. A unit that cannot be read or parsed still counts.
   let daemonInstalledAnswer;
   const daemonInstalled = () => (daemonInstalledAnswer ??= isDaemonInstalled() && !isDaemonLaunchBroken());
+  // Only keep pairs of upload keys, once per window. A live-only collector
+  // could have included the archived call in the original model's total.
+  const archiveMoves = new Map();
   const magpie = createMagpieContext({
     startAt: config.magpieStartAt,
+    onArchiveMove(entry, original, model) {
+      const window = { source: entry.source, hostname: host, project: uploadProject ? bucketProject(entry.project) : 'unknown',
+        bucketStart: roundToHalfHour(entry.timestamp).toISOString() };
+      const from = bucketKey({ ...window, model: bucketModel(original) });
+      if (!(from in state.buckets)) return;
+      const to = bucketKey({ ...window, model: bucketModel(model) });
+      if (from === to) return;
+      if (!archiveMoves.has(from)) archiveMoves.set(from, new Set());
+      archiveMoves.get(from).add(to);
+    },
     onPossible() {
       const startAt = chooseMagpieStartAt(state, { daemonInstalled: daemonInstalled(), surface });
       if (startAt !== undefined) {
@@ -752,6 +765,7 @@ async function runSyncPasses({
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
     const magpiePlan = planMagpie(allBuckets, {
       ...magpie,
+      archiveMoves,
       pending: magpie.pending.map(b => ({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' })),
     });
     allBuckets = magpiePlan.buckets;

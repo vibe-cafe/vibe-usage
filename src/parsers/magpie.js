@@ -27,6 +27,13 @@ function ledgerModel(row) {
     ? `magpie/${row.provider}/${actual}${tier}` : null;
 }
 
+function attributedModel(entry, actual, kind) {
+  if (!actual || (!isGroup(entry.model) && bareModel(actual) === bareModel(entry.model))) return entry.model;
+  // Preserve Claude's existing fast marker without adding it twice.
+  if (kind === 'claude' && entry.magpie.fast && !/-(?:priority|fast|flex)$/.test(actual)) return actual + '-fast';
+  return actual;
+}
+
 function archiveFiles(dir) {
   const files = new Map();
   let entries;
@@ -74,11 +81,13 @@ function recentOffset(fd, size, since) {
  * has captured its snapshot. Each sealed segment is read once, followed by
  * the live tail. Only allow-listed accounting metadata survives each line.
  */
-export function createMagpieContext({ startAt, onPossible, now = Date.now() } = {}) {
+export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = Date.now() } = {}) {
   const file = process.env.VIBE_USAGE_MAGPIE_TEST_FILE
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl');
   const archiveDir = join(dirname(file), 'usage-archive');
   const loaded = new Set();
+  // Track only the live segment, not another index over the entire archive.
+  let liveRows = new WeakSet();
   const anonymousOpenCode = new Set();
   const responses = new Map();
   const conflictingResponses = new Set();
@@ -148,7 +157,6 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
         const m = e.magpie;
         const pool = kind === 'opencode' ? sessions.get(m.sessionId) : responses.get(m.responseId);
         const rows = (pool || []).filter(row => {
-          if (conflictingResponses.has(row.responseId)) return false;
           const counts = kind === 'codex'
             ? [row.input + row.cached + row.written, row.output, row.cached]
             : [row.input, row.output, row.cached, row.written];
@@ -161,30 +169,40 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
       return entries.map(e => {
         if (!e.magpie || new Date(e.timestamp).getTime() < cut) return e;
         const m = e.magpie;
-        let actual;
-        let matched = false;
-        if (kind === 'pi' && concrete(m.responseModel)) {
-          actual = `magpie/${m.responseModel}`;
-          matched = true;
-        } else {
-          const rows = matches.get(e);
-          if (rows.length === 1 && (kind !== 'opencode' || claims.get(rows[0]) === 1)) {
-            actual = ledgerModel(rows[0]);
-            matched = !!actual;
-          }
-        }
-        if (!matched && (kind !== 'claude' || isGroup(e.model))
+        const piModel = kind === 'pi' && concrete(m.responseModel);
+        const possible = matches.get(e);
+        const rows = conflictingResponses.size ? possible.filter(row => !conflictingResponses.has(row.responseId)) : possible;
+        const unique = rows.length === 1 && (kind !== 'opencode' || claims.get(rows[0]) === 1);
+        const actual = piModel ? `magpie/${m.responseModel}` : unique ? ledgerModel(rows[0]) : null;
+        if (!actual && (kind !== 'claude' || isGroup(e.model))
           && now - new Date(e.timestamp).getTime() <= 600_000) {
           ctx.pending.push({ source: e.source, project: e.project,
             bucketStart: new Date(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS).toISOString() });
         }
-        if (!actual || (!isGroup(e.model) && bareModel(actual) === bareModel(e.model))) return e;
-        // Preserve Claude's existing fast marker without adding it twice.
-        if (kind === 'claude' && m.fast && !/-(?:priority|fast|flex)$/.test(actual)) actual += '-fast';
-        return { ...e, model: actual };
+        const model = attributedModel(e, actual, kind);
+        if (onArchiveMove && loaded.size && !piModel && possible.some(involvesArchive)) {
+          if (model !== e.model) onArchiveMove(e, e.model, model);
+          // A conflicting archive can undo a formerly unique match. Keep
+          // possible old names only for the guard, even after the live row
+          // itself rotates. Ambiguous rows never supply the uploaded model.
+          if (!unique || possible.length > 1) {
+            for (const row of possible) {
+              const prior = attributedModel(e, ledgerModel(row), kind);
+              if (prior !== model) onArchiveMove(e, prior, model);
+            }
+          }
+        }
+        return model === e.model ? e : { ...e, model };
       });
     },
   };
+
+  function involvesArchive(row) {
+    // A conflicting response id disqualifies even a row whose counts match
+    // when the archived counterpart has different counts.
+    return !liveRows.has(row) || (conflictingResponses.has(row.responseId)
+      && responses.get(row.responseId).some(other => !liveRows.has(other)));
+  }
 
   async function readSnapshot(hasResponseModel) {
     const { live, archives } = ctx.discover(hasResponseModel);
@@ -197,11 +215,12 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
         let pending = Buffer.alloc(0);
         const transforms = path.endsWith('.gz') ? [createGunzip()] : [];
         await pipeline(createReadStream(path), ...transforms, async chunks => {
-          for await (const chunk of chunks) pending = consume(chunk, pending, since);
+          for await (const chunk of chunks) pending = consume(chunk, pending, since, true);
         });
         // A sealed segment cannot finish a torn record on a later append.
         if (pending.length) throw new Error('Incomplete ledger archive');
         loaded.add(number);
+        liveRows = new WeakSet();
         // Rotation between parsers moves the old live prefix into this
         // segment. The new live file must start at its own offset.
         offset = null;
@@ -239,7 +258,7 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
     }
   }
 
-  function consume(chunk, pending, since) {
+  function consume(chunk, pending, since, fromArchive = false) {
     ctx.bytesRead += chunk.length;
     const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
     let start = 0;
@@ -247,12 +266,12 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
       const row = parseLine(data.toString('utf8', start, end));
       if (!row) continue;
       const time = Date.parse(row.t);
-      if (time >= since) addRow(row, time);
+      if (time >= since) addRow(row, time, fromArchive);
     }
     return data.subarray(start);
   }
 
-  function addRow(row, time) {
+  function addRow(row, time, fromArchive) {
     if (!Number.isInteger(row.status) || row.status < 200 || row.status >= 300
       || row.handed_on === true || row.source === 'reported'
       || (typeof row.computer === 'string' && row.computer.length > 0)) return;
@@ -284,6 +303,7 @@ export function createMagpieContext({ startAt, onPossible, now = Date.now() } = 
       if (anonymousOpenCode.has(key)) return;
       anonymousOpenCode.add(key);
     }
+    if (!fromArchive && loaded.size) liveRows.add(record);
     if (row.agent === 'opencode' && row.session) {
       if (!sessions.has(row.session)) sessions.set(row.session, []);
       sessions.get(row.session).push(record);

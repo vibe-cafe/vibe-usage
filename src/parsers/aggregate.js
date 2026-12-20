@@ -20,6 +20,10 @@ export function roundToHalfHour(date) {
 const MODEL_MAX_LENGTH = 100;
 const PROJECT_MAX_LENGTH = 200;
 
+// The archive migration guard must compare exactly the names we aggregate.
+export const bucketModel = model => String(model || 'unknown').slice(0, MODEL_MAX_LENGTH);
+export const bucketProject = project => String(project || 'unknown').slice(0, PROJECT_MAX_LENGTH);
+
 // Server token columns are bigint — a single fractional/NaN value aborts the
 // whole INSERT chunk with 22P02, taking every other tool's rows in the batch
 // down with it.
@@ -33,8 +37,8 @@ export function aggregateToBuckets(entries) {
   const map = new Map();
 
   for (const e of entries) {
-    const model = String(e.model || 'unknown').slice(0, MODEL_MAX_LENGTH);
-    const project = String(e.project || 'unknown').slice(0, PROJECT_MAX_LENGTH);
+    const model = bucketModel(e.model);
+    const project = bucketProject(e.project);
     const bucketStart = roundToHalfHour(e.timestamp).toISOString();
     const key = `${e.source}|${model}|${project}|${e.hostname || ''}|${bucketStart}`;
 

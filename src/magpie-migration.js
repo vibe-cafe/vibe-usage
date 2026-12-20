@@ -1,4 +1,4 @@
-import { bucketKey } from './state.js';
+import { bucketHash, bucketKey } from './state.js';
 import { HALF_HOUR_MS, chooseCutStartAt, splitBucketKey as splitKey } from './cut-start.js';
 
 export const MAGPIE_SOURCES = new Set(['claude-code', 'codex', 'pi-coding-agent', 'omp', 'opencode']);
@@ -23,17 +23,34 @@ export function chooseMagpieStartAt(state, options) {
 
 const coordinate = b => `${b.source}|${b.project}|${b.hostname}|${b.bucketStart}`;
 
+// Ingest cannot retire the old row or reduce its total. A recovered call
+// can merge into an existing Magpie row, or split off a still-live original.
+// Hashes tell us equality, not the direction of a change. If both ends of
+// an archive match changed, we cannot safely upload the new distribution.
+function archiveFlip(oldKeys, current, uploaded, moves) {
+  if (!moves?.size) return false;
+  const changed = key => !current.has(key) || bucketHash(current.get(key)) !== uploaded[key];
+  for (const from of oldKeys) {
+    const targets = moves.get(from);
+    if (!targets || !changed(from)) continue;
+    for (const to of targets) {
+      if (current.has(to) && changed(to)) return true;
+    }
+  }
+  return false;
+}
+
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
-export function planMagpieMigration(buckets, state, { startAt, failed = false, pending = [] } = {}) {
+export function planMagpieMigration(buckets, state, { startAt, failed = false, pending = [], archiveMoves } = {}) {
   const start = magpieStartTime(startAt);
   const current = new Map();
   const previous = new Map();
   for (const b of buckets) {
     if (!MAGPIE_SOURCES.has(b.source)) continue;
     const coord = coordinate(b);
-    if (!current.has(coord)) current.set(coord, new Set());
-    current.get(coord).add(bucketKey(b));
+    if (!current.has(coord)) current.set(coord, new Map());
+    current.get(coord).set(bucketKey(b), b);
   }
   for (const key of Object.keys(state.buckets)) {
     const b = splitKey(key);
@@ -45,12 +62,13 @@ export function planMagpieMigration(buckets, state, { startAt, failed = false, p
   const held = new Map();
   const isMagpie = key => splitKey(key).model?.startsWith('magpie/');
   for (const [coord, oldKeys] of previous) {
-    const nextKeys = current.get(coord);
+    const rows = current.get(coord);
     // Entirely vanished windows follow ordinary source-scoped pruning.
-    if (!nextKeys) continue;
-    const missing = [...oldKeys].filter(key => !nextKeys.has(key));
+    if (!rows) continue;
+    const missing = [...oldKeys].filter(key => !rows.has(key));
     if (missing.some(isMagpie)
-      || (missing.length && [...nextKeys].some(key => isMagpie(key) && !oldKeys.has(key)))) {
+      || (missing.length && [...rows.keys()].some(key => isMagpie(key) && !oldKeys.has(key)))
+      || archiveFlip(oldKeys, rows, state.buckets, archiveMoves)) {
       held.set(coord, '模型归属发生翻转；请恢复本机账本、检查 XDG_CONFIG_HOME，并升级所有采集器后重启后台服务');
     }
   }
