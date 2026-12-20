@@ -67,6 +67,8 @@ vibe-usage/
 │   ├── workbuddy-roots.js     # WorkBuddy default and fixture/relocation roots
 │   ├── tools.js               # TOOLS[] registry + detectInstalledTools()
 │   ├── sync.js                # Orchestrator: parse all → diff vs state → batch upload only new/changed
+│   ├── window-guard.js        # Server scopes, canonical UTC half hours, proof and receipt validation
+│   ├── window-guard-batches.js # Whole-window packing with row, id and wire-size limits
 │   ├── sync-history.js        # ~/.vibe-usage/sync-history.json: last 10 syncs, whitelist fields + fixed codes only (local diagnostics)
 │   ├── warning-codes.js       # Closed warning-code vocabulary + classifyWarning(): free-text parser warnings → fixed codes
 │   ├── magpie-migration.js     # Magpie half-hour cut selection and whole-window upload guards
@@ -375,6 +377,101 @@ Coverage: `test/quota-system-proxy.test.js` (each of the three in a child proces
 
 Coverage: `test/server-system-proxy.test.js` -- in child processes set up as `run()` sets itself up, against a local HTTPS server reachable only through stand-in CONNECT / SOCKS5 proxies: settings, the Ultrafast registration, ingest, `summary` and `doctor --json`'s two probes through a macOS HTTPS / SOCKS and a Windows one-address system proxy; automatic discovery, unreadable settings, #265's empty answer and a PAC nothing serves sending nothing (`proxy_unresolved`, the stderr line, state untouched, `summary` naming the reason), then the next sync uploading everything once and a quiet sync nothing; a proxy not running failing without a request; `HTTPS_PROXY` winning; on macOS and Windows CI the system's own PAC evaluation (a loopback PAC server answering `PROXY …; DIRECT` and SOCKS-only, a broken script stopping) and a ZCode quota read following the PAC answer; on macOS the real evaluator in process over a `file://` script (proxy, SOCKS, DIRECT, `isPlainHostName`, broken, empty, missing); the evaluator's first-answer rules with an injected system call; `setupSystemProxy()` off for variables, apps and Linux, Bun refusing a proxied route; `status` and `doctor --json` naming the reason; two syncs in one process (settings read again; a failed tunnel kept as the round's trouble); the background loop's delays (1, 2, 5 minutes, then 30, reset by a success, a server error waiting 30); a refused CONNECT as `EPROXY` / `network_failed`; direct connections kept and tunnels not, a new round closing them; each address asked once per round and, on macOS, the script read once; the keyword rewrite (`SOCKS5`, lowercase `socks5`, `HTTPS`, an address named both ways, `https:` untouched) and, on macOS and Windows CI, the system's own evaluation of one shared set of cases (`SOCKS5 a; DIRECT`, `SOCKS5 a; SOCKS a; DIRECT`, `HTTPS a:443; DIRECT`, an address named both ways, `https:` in the script, a script missing, over 1 MiB, or not answered within 3 s), a ZCode quota read under `SOCKS5 <proxy>; DIRECT` going through the proxy, and on Windows the loopback listener closed once the call is over. Disabling the global route fails four of its cases, disabling PAC evaluation three. `test/cli.test.js` pins `VIBE_USAGE_SYSTEM_PROXY=0` (its `status` reaches the configured server). The #218 / #260 PAC cases still stop where the PAC address serves nothing.
 
+**Approved 2026-12-20 by Hogan — Antigravity per-call attribution, Magpie served tiers and windowGuard v1 (vibe-cafe#696).**
+
+Ingest normally retains missing keys and never decreases a row. Renaming a
+call can therefore double-count tokens even when the original row survives.
+For participants, the server now compares the simulated post-upsert distribution
+with the complete local half hour and either confirms it or leaves it unchanged.
+This supersedes the earlier local flip heuristic only for participating sources
+on v1. Preserve the local migration rules above for legacy servers.
+
+- `fetchSettings` adds `windowGuard=1` alongside the upload hostname. Use only
+  that sync's v1 answer. No local server cuts. Absent capability (including a
+  cached privacy answer) uses the legacy parsers and #282 guards. The existing
+  missing native Ultrafast answer still holds Codex. Invalid v1 settings,
+  paused enrollment or missing candidates never authorize guessed cuts.
+- Antigravity uses `ag-call-v1` across all history on enrollment or check.
+  Merge the same identities as before, retain the richest usage and use all
+  model evidence from that call only. Prefer display, response, step, then
+  confirmed numeric IDs. Ignore placeholders. Conflicts at the winning level
+  and unresolved identities produce `unknown` with tokens intact. A separately
+  identified retry has its own evidence. File cache 2 isolates these names
+  from legacy cache 1. The .pb path and session and activity rules stay intact.
+- Enroll `mg-tier-v2:<source>` per device only for a Magpie participant. Use
+  the server's candidate on enroll, registered start on check, including when
+  the ledger disappears. Both sides are guarded. Before the local cut keep tool
+  attribution. Before the server cut use the old Magpie rule (`mg-legacy`).
+  Afterwards, match identity separately from tier. Pi keeps its response model.
+  Only an exact unique compatible match can override the tool tier. OpenAI API
+  allows priority, ultrafast, flex and explicit default (clear acceleration).
+  ChatGPT allows priority and ultrafast. An OpenAI label alone cannot distinguish
+  them, so only those two shared tiers apply without a host. Unconfirmed relays,
+  Claude and Google retain tool speed. Never infer a tier from `tier_sent`.
+  Append a single tier after reasoning. Codex Ultrafast additionally requires
+  the native raw-window cut, otherwise use the entire legacy result. Never
+  silently truncate a new suffix. Leave native Codex and Claude bridge matching alone.
+- Codex algorithm 10 keeps the raw model and tool tier for Magpie, no ledger
+  decision. Read matching v9 headers and indexes and only complete summaries
+  with explicitly empty Magpie entries. No old tails, writes to old caches
+  or reuse of old manifests. Reapply all cuts after assembly. While indexing,
+  bound each pending physical member's token times from its matching full
+  replay index or all token timestamps already read. A matching v9
+  standalone Magpie summary with zero replay boundary and no native rows
+  can supply timestamps only. Never read a rollout again just for timestamps.
+  Otherwise use #282's upper bound for unread usage. Use mtime for plain
+  rollouts, the earlier of mtime and seven days before the scan for compressed
+  rollouts, and Infinity for unknown times or unreadable directories. Neither
+  mtime, a session header nor the last line proves that a file has been read.
+  Keep it pending. Apply #282's separate read-failure bound and unresolved fork
+  windows even during indexing. Preserve the first-sync check below.
+- Group after hostname and project privacy mapping, across all projects and
+  models by source, device and UTC half hour. A pending match, failed ledger,
+  unresolved replay or incomplete read blocks affected windows locally.
+  Each entry in `windowGuard.windows` carries a request-local window ID,
+  source, bucket start, format, cumulative changed tuples, row count and
+  SHA-256 of the complete target sorted by UTF-8 project then model. The six
+  token fields in order are input, output, cached input, reasoning output,
+  cache creation 5m and 1h. Preserve raw quarter-hour starts for native Codex.
+  Keep a DB window together, with at most 100 ids, normally 100 changes,
+  1,000 changes for one large window, 4 MiB compressed and 8 MiB raw.
+- Validate the entire receipt before committing `applied` or `already_current`.
+  Retain every old hash and hold parser progress until confirmation. A removed
+  key in a live window can send an empty delta. Fully vanished windows still
+  prune locally on complete reads. Keys and hashes stay unchanged. Optional
+  `state.windowRetries` maps hashed coordinates to target digest and retry mode
+  for a full resend next sync after missing base or digest mismatch. Old
+  collectors may discard the hints. Never send a second request just to retry
+  a held window. HTTP 409 `window_guard_required` confirms unrelated work only.
+  Fail after both passes for substantive holds or refusals. Waiting for the
+  index or recent ledger entries is progress. Diagnostics use only counts
+  and fixed codes in `docs/doctor-json.md`.
+- A successful explicit reset rewinds registered server cuts and rebuilds
+  an existing local Magpie cut as `none` on v1 even with a working daemon.
+  Optional `state.rebuildMagpie` survives retries until settings are confirmed,
+  all five Magpie parsers finish and no affected window is withheld. During
+  this rebuild a missing ledger holds only windows with calls that need it.
+  Native usage and concrete Pi response models can upload independently.
+  Locate routed calls before aggregation, even without a ledger or a fresh
+  settings answer. Skip Claude and OpenCode whole-source snapshots when
+  locating those calls. No upgrade reset or automatic historical repair.
+  Deploy the server first, then the CLI, then restart collectors.
+  For rollback pause enrollment and ship a corrected guard-aware client.
+  Retain registered cuts and checks. Old writers get 409 for protected rows.
+
+Network privacy 1–6. (1) Same settings and ingest routes and proxy handling.
+(2) Only our server key, no vendor login. (3) No new egress probe. (4) No
+changes to network settings or vendor telemetry. (5) Existing sync only,
+no new endpoint or background job. Settings adds `windowGuard=1`. The ingest
+envelope includes protocol version, hostname, project-name switch, reset
+generation and each source's rule, enroll/check action and applicable cut,
+along with the window fields above. The proof contains no credentials,
+conversations, ledger rows, upstream addresses or call identifiers. Requests
+authenticate to our server with the existing key.
+(6) Other tools, sessions and activity keep syncing. Conflicting history
+remains visible at the old value with a per-tool explanation, including in
+quiet runs. See `test/window-guard*.test.js` and the parser and cache suites.
+
 ## Kiki source proposal
 
 Kiki reports `source: 'kiki'` and displays as `Kiki`; it never falls back to
@@ -526,7 +623,10 @@ The currently supported source ids are `antigravity`, `claude-code`, `codex`, `d
   schemas as the official stores. A read error warns and skips the affected T3
   file or directory without `skipped: true` (zero-byte shells stay silent), so
   that session may be uploaded again later; the server keeps the larger value.
-  Explicitly configured directories keep strict reads.
+  Explicitly configured directories keep strict reads. On windowGuard v1,
+  a failed configured store or unavailable legacy RPC keeps `skipped` for
+  state preservation while healthy databases can still upload. A failed
+  official database read of unknown extent still holds token windows.
   The quota activity fingerprint also covers the automatically discovered T3 stores (#231); its `cli` part and the default legacy `.pb` discovery stay on the official stores, and configured extra roots feed only the offline usage reader.
   Release check (2026-11-30, `0c73082` → `b818f44`): both parsers read the same 96 idle
   Antigravity CLI files from memory and returned byte-identical results: 71 buckets,
@@ -771,7 +871,7 @@ Codex compressed rollouts (`codex.js`, `zstd-file.js`; issue [#168](https://gith
 - Without `node:zlib` zstd (Node before 22.15 — the `engines` floor is 20, both desktop apps bundle newer), compressed rollouts are left unread exactly as before and the parser adds one `decoder_unavailable` warning per run naming how many. Unrelated Codex sessions still sync while forks and sub-agents with unresolved parents follow "Codex replay with a Magpie cut" above. A compressed file that does not decode (bad structure, size mismatch, decoder error) skips the whole Codex source with a warning naming the file (`unsupported_format`) in whichever pass finds it — header, replay index, segment merge or usage — and is never counted in part or dropped silently (dropping a parent would bring back the fork double count). Codex verifies a compressed file before publishing it, so this means damage on disk and repeats every sync until the file is repaired or removed.
 - A rollout that is gone by the time its replay index is read (`ENOENT` after its header was read: Codex compressed, restored or archived it during the sync) skips Codex for that run (`read_failed`). The next run finds it under its new name. It used to be dropped silently, which made a fork of it count the copied parent history again — permanently, since the server keeps the larger value. Found in cross-review (GPT-6.1-Sol, 2026-11-18). It predates compression (archive moves), compression and restore make it routine. Other index read errors on a default home still drop just that file except for the Magpie parent check above. Best-effort directory, rollout stat and index failures emit one `read_failed` warning per run and set `incompleteThroughMs` as above. On `stat` permission denial, use `lstat` only for a regular file. With a Magpie cut, a default-home rollout at least seven days cold that gives `EACCES` on open also follows this rule. An absent optional `sessions` or `archived_sessions` directory is normal.
 - A compressed rollout is summarized only as a whole file: no append tail is captured or resumed (compressed offsets are not text offsets, and Codex never appends to a `.zst`), and its cache entry is keyed by its own path and stat signature like any rollout. Compressing or restoring a file therefore re-reads it once under its new name; no entry changes meaning, so `CODEX_PARSER_ALGORITHM_VERSION` stays 7 and older entries stay valid. The summary records `decodedBytes`, which bounds the rolling audit instead of the file size; a continuation group with a compressed member is not audited. A rollout without a session id keeps its plain path as the session key.
-- Header discovery stops at the first `session_meta` and closes the reader. The earlier `readline` loop could keep consuming a rollout after the caller stopped, and damage later in a compressed rollout could become an uncaught exception. `jsonlLines()` destroys the input and swallows late stream errors when its caller stops.
+- Header discovery normally stops at the first `session_meta` and closes the reader. For a budgeted v1 run, discovery can also use all token timestamps of a plain Magpie rollout of at most 64 KiB already buffered on that read. A candidate cut alone adds no scan to native Codex. The earlier `readline` loop could keep consuming a rollout after the caller stopped, and damage later in a compressed rollout could become an uncaught exception. `jsonlLines()` destroys the input and swallows late stream errors when its caller stops.
 - Copies shared between homes (2026-11-19, before 0.15.1 shipped): Orca keeps one Codex home per account (`~/Library/Application Support/orca/codex-accounts/<id>/home`, configured as `extraRoots.codex`) and hard-links each rollout into them; Codex Desktop, run on `~/.codex`, compresses its own copy to `.jsonl.zst` while the plain links in the Orca homes stay as they were. On the maintainer's Mac 3705 of the 3714 sessions whose `~/.codex` copy is compressed have a plain copy of exactly its decompressed size, and every pair of plain copies is one inode. Reading `.jsonl.zst` added that copy to each such session's continuation group, which changed the group's cache key, so every group was merged again from all its copies, and merged a second time in the usage pass of a later run because the duplicate-id loop kept only the index: 31 non-interactive runs on that machine. Now (all exact, nothing is assumed from sizes or names): (1) a compressed rollout of a duplicated session is compared byte for byte (`zstdFileCopyOf()`) with the plain copy its group sorts first among those of its decompressed size before its replay index is built; equal bytes take that copy's index (plain rollouts are indexed first) and record `copyOf` (the plain copy's path and stat signature) in its own cache entry, trusted only while both signatures are unchanged. A hard link (same stat signature) takes its twin's index without a read. (2) `planCodexSegments()` puts members with the same bytes in one class and merges one member per class, a plain one where possible: a later member of a class adds no record and no order to the merge. The group's cache entry is named by its members without the proven compressed copies whenever that leaves the same sequence of classes (equal sequences merge identically), so the copy leaves the entry where it was: the summary of the plain links stays valid, including one written by an older release. (3) A merge of a single class skips the record graph, which for one file is its records in order. (4) A group that is neither a fork nor a sub-agent is summarized right after its merge (its replay boundary does not depend on any other session). (5) A header read of a compressed rollout decodes only the start (`zstdFileHeadChunks()`) instead of first walking every block header, which on a cold disk reads the whole file; the full read later still walks and checks every frame. Coverage: `test/codex-shared-copies.test.js`.
 - The first sync after an upgrade must upload Codex (2026-11-19, the maintainer's rule: a `skipped` first sync blocks the release). Reading years of compressed history takes several 45 s runs on a heavy user's machine, so once every header is read (discovery still returns `skipped` when it cannot finish: an unknown header could be a copy or a parent of any session) a run that runs out of budget no longer skips the source. It uploads every session it can compute exactly and leaves for a later run each session that depends on what it has not read: a rollout without its replay index or usage yet, a group with such a member or not merged yet, and a fork or sub-agent whose parent session is still waiting (without the parent the copied history would count). The result carries `indexing` (phase, rollouts done / all) and `skipped` stays unset. Leaving a session out only delays it: the server keeps the larger of two values for one key, so a window that is temporarily low changes nothing there, while an excess would be permanent. `sync.js` does not prune the upload state of a source that reports `indexing`, as for `skipped`, so what waits is not re-sent once it is read. Reading compressed history no run has read yet (index, merge or usage involving a `.jsonl.zst` without a cache entry) only starts within `BACKLOG_SHARE` (two thirds) of the budget; the rest stays for the plain rollouts that changed, so the conversations in use are uploaded in the same run. Groups merged from plain files only are processed first. Coverage: `test/codex-partial.test.js` (simulated clock).
 - Recent sessions first (2026-11-25, the maintainer's rule: even when the whole cache has to be rebuilt, the day's usage goes up with the first sync). After discovery a run goes through its three phases (replay indexes, duplicate-session groups, usage) in three passes, each allowed to read only some rollouts; every session takes what the cache has in the first. Pass 1 reads the plain rollouts of sessions with a plain rollout modified in the last 3 days (`RECENT_WINDOW_MS`; a `.jsonl.zst` does not count, its mtime is the day Codex compressed it), in the order a single pass always had; a pass that leaves nothing for later is the last, so a warm sync makes one pass and sorts nothing. Pass 2 reads what those sessions still lack -- the replay index of the direct parent of a fork or sub-agent (its boundary needs that index, not the parent's own usage and no older ancestor: reading a compressed grandparent, or the parent's usage between two of its forks, spent the budget a fork made that day was waiting for; cross-review rounds 2 and 3), a compressed copy -- with the whole budget, and reads usage only for those sessions, so history cannot hold them up. Pass 3 reads the rest, newest sessions first, a parent ranked with its newest fork or sub-agent, a session known only from compressed rollouts by when it started (`sessionPriorities()`); `BACKLOG_SHARE` bounds its compressed reads. Results are assembled in the order one pass over every file gives them, so how many runs a history takes never changes the output. Before, a rebuild read history in directory order: from an empty cache, the maintainer's 26,299 rollouts had their headers read in 15 s and the first run ended with none done and nothing to upload, and a rebuild after a reboot (see "Reboots" under the Codex parser cache) held that morning's conversations back for as long as it took. Discovery itself still has to finish first (an unknown header could be a copy or a parent of any session). Coverage: `test/codex-partial.test.js` (a cold start whose first run uploads the conversation in use and a fork made today -- its month-old parent's index read, the parent's own usage left with history; the end equals an uncached read byte for byte, in the same order; no run sends more for a window than the complete read; a compressed parent's index read with the whole budget for a fork in use; a fork made today uploaded while its parent's compressed parent waits; two forks made today of one compressed parent both uploaded before the parent's own usage).
@@ -909,6 +1009,43 @@ Every completed 0.15.14 series matched both uncached reads byte for byte, includ
 Across 78 budgeted runs, zero returned `skipped` and the longest took 51.3 s. Against the 16:05 +08:00 copy of `state.json` (3,960 Codex buckets, 4,977 sessions, projects hidden), the first update run on either runtime would send 4 buckets and 2 sessions. The completed read against that same copy would send 2 new buckets, 1 new session and 18 changed sessions. Restoring one growing rollout to its previous cached length and excluding one created after the state write removed all three new keys. On the same input, 0.15.13 and 0.15.14 returned identical token buckets. Only 17 existing sessions changed between versions: message count in all 17, active seconds and activity cells in 14.
 
 For the reboot comparison, 0.15.13 (`0c73082`) first completed from the copied cache in 0.4 / 0.5 s. Upgrading and rebooting together gave uploadable data in run 1 and a complete index in run 9 on both runtimes. This misses the general first-run completion condition for a predecessor's cache. Once algorithm 9 had completed, both reboot runs finished in run 1, as in the pre-merge check.
+
+**Window guard, before merge (2026-12-20, #284, `50920420` → `37e9222b`).** The maintainer's cache was copied at 20:21 +08:00, with `v7`, `v8` and `v9` present. All configured homes and `~/.codex` alone were the same input (zero extra roots). Both versions read the same 5,162 rollout paths to their captured byte lengths (431 plain, 4,731 compressed), with independent writable caches, non-TTY, the default 45 s budget, an empty Magpie ledger and no local cut, and the registered Ultrafast cut `2026-11-18T09:30:00.000Z`. On v1, enrollment was enabled and Codex had no registered Magpie scope (`codexGuarded: false`). Node 24.24.0 was the Mac app's runtime. Node 22.19.0 was the local substitute for the Windows app's 22.23.1. Rebuilds and uncached references ran side by side across both versions and runtimes.
+
+Each entry gives one run's completed rollouts out of 5,162 and elapsed seconds (`count@s`). The complete column gives the final run's seconds. The reboot starts used the cache main completed from the current one, with every stat's device number shifted by 1,000.
+
+| Start | Node | Code | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
+|---|---:|---|---|---|---|---:|---:|
+| Current | 24 | main | — | — | — | 0.342 | 173 |
+| Current | 24 | #284 | — | — | — | 1.112 | 246 |
+| Current | 22 | main | — | — | — | 0.311 | 174 |
+| Current | 22 | #284 | — | — | — | 1.085 | 164 |
+| Without `v7` | 24 | main | — | — | — | 0.320 | 181 |
+| Without `v7` | 24 | #284 | — | — | — | 1.113 | 239 |
+| Without `v7` | 22 | main | — | — | — | 0.317 | 174 |
+| Without `v7` | 22 | #284 | — | — | — | 1.103 | 163 |
+| Without `v9` | 24 | main | 273@45.04, 323@47.92, 430@37.94 | 436@30.49, 445@41.73 | 1264@30.12, 2241@30.41, 3556@31.02, 3710@30.24, 3822@30.15, 3958@36.05, 4025@32.90, 4674@30.63 | 28.60 | 4292 |
+| Without `v9` | 24 | #284 | 273@45.04, 323@47.92, 430@37.94 | 436@30.50, 445@41.30 | 1259@30.10, 2208@30.11, 3556@31.71, 3710@30.36, 3819@30.11, 3958@36.01, 4025@33.16, 4654@30.38 | 29.06 | 4254 |
+| Without `v9` | 22 | main | 272@45.05, 323@47.99, 430@37.98 | 436@34.34, 440@33.24, 448@43.07 | 1459@30.21, 2561@30.29, 3602@30.33, 3711@30.19, 3885@30.31, 3958@30.63, 4030@30.38, 4628@30.10 | 29.46 | 2370 |
+| Without `v9` | 22 | #284 | 272@45.05, 323@47.98, 430@37.95 | 436@34.33, 440@33.72, 445@30.89 | 1143@30.10, 2003@31.07, 3351@30.29, 3673@30.44, 3722@30.92, 3947@30.91, 3978@30.19, 4090@32.21, 4860@30.29 | 17.72 | 2408 |
+| Simulated reboot | 24 | main | — | — | — | 0.329 | 161 |
+| Simulated reboot | 24 | #284 | — | — | — | 1.420 | 233 |
+| Simulated reboot | 22 | main | — | — | — | 0.308 | 174 |
+| Simulated reboot | 22 | #284 | — | — | — | 1.481 | 160 |
+| Empty | 24 | main | 187@46.97, 323@50.25, 430@37.99 | 436@37.11, 445@31.61 | 2742@30.09, 3739@30.11, 4004@30.18 | 27.52 | 4244 |
+| Empty | 24 | #284 | 187@46.97, 323@50.26, 430@38.00 | 436@37.12, 445@31.63 | 2749@30.09, 3740@30.94, 4008@30.09 | 26.74 | 4228 |
+| Empty | 22 | main | 187@47.04, 323@50.28, 430@37.97 | 436@41.44, 445@39.56 | 2713@30.10, 3940@30.09, 4139@30.08 | 15.40 | 2397 |
+| Empty | 22 | #284 | 187@47.04, 323@50.30, 430@37.96 | 436@40.98, 445@39.83 | 2710@30.12, 3939@30.13, 4135@30.08 | 15.46 | 2407 |
+| Uncached reference | 24 | main | — | — | — | 421.585 | 4184 |
+| Uncached reference | 24 | #284 | — | — | — | 421.593 | 3947 |
+| Uncached reference | 22 | main | — | — | — | 421.515 | 2462 |
+| Uncached reference | 22 | #284 | — | — | — | 421.519 | 2461 |
+
+Across 107 budgeted runs, zero returned `skipped` and the longest took 50.295 s. The upgrade completed in run 1 on both runtimes, with 5,159 header hits, 5,146 result hits and six raw rollout reads. Both reboot runs completed in run 1 without a raw rollout read. Removing `v7` made no material difference. Removing `v9` left neither version a compatible cache and required 14 / 15 runs on main and 14 / 16 on #284 (Node 24 / 22). Both versions completed from empty caches in nine runs on both runtimes.
+
+Every completed output matched all four uncached reads byte for byte, including row order, with 4,915 parser buckets, 5,149 sessions and 1,101,313,271 tokens. No partial run exceeded the complete result in any token field. Every run, including every empty-cache first run, matched the reference keys and hashes for all 22 of the day's upload buckets (9,433,989 tokens across 16 half hours, 15 closed) and all 53 sessions active that day.
+
+Against the copied `state.json` (3,559 Codex buckets, 5,147 sessions and 2,410 activity rows, projects hidden), both versions' first upgrade runs would send one changed bucket, two new sessions, one changed session and one changed activity row. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs four, with the same session changes and activity deferred until completion. Every series would send the same one bucket (498,446 tokens) and three sessions for the day on its first run, and no further changes for that day. No upload was performed. The machine had no Magpie participation, so this measurement covers the native Codex upgrade and candidate-cut path only.
 
 ## Development & Testing
 

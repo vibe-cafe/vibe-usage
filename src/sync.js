@@ -7,7 +7,7 @@ import {
   bucketKey, bucketHash, sessionKey, sessionHash, activityKey, activityHash,
 } from './state.js';
 import { ingest, fetchSettings, registerCodexUltrafastStart } from './api.js';
-import { createSyncClient, forBatch } from './client-meta.js';
+import { clientHostname, createSyncClient, forBatch } from './client-meta.js';
 import { parsers } from './parsers/index.js';
 import { ACTIVITY_CELLS, aggregateToBuckets, bucketModel, bucketProject, roundToHalfHour } from './parsers/aggregate.js';
 import { normalizeParserResult } from './parsers/contract.js';
@@ -22,7 +22,10 @@ import {
 } from './codex-ultrafast.js';
 import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
-import { beginSyncRecord, syncFailureFromError } from './sync-history.js';
+import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
+import { commitWindow, guardSource, planWindows, readWindowSettings, receipts, windowKey } from './window-guard.js';
+import { buildBatches } from './window-guard-batches.js';
+import { splitBucketKey } from './cut-start.js';
 import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
 import { classifyParserError, countWarningCodes } from './warning-codes.js';
 
@@ -384,7 +387,7 @@ async function runSyncPasses({
   // choice below stands in for it.
   let confirmedSettings = null;
   try {
-    const settings = await fetchSettings(apiUrl, config.apiKey, { hostname: host });
+    const settings = await fetchSettings(apiUrl, config.apiKey, { hostname: clientHostname(host) });
     uploadProject = resolveUploadProjectSetting(settings);
     confirmedSettings = settings;
     // Scope the cached privacy choice to the server that returned it. Reusing
@@ -424,6 +427,15 @@ async function runSyncPasses({
   // diagnostics (Cursor uses the last event time to gate its events fallback
   // and avoid re-uploading already-known history under a different model id).
   const state = loadState(identity);
+  const rebuildMagpie = state.rebuildMagpie === true;
+  let rebuildIncomplete = false;
+  const guard = readWindowSettings(confirmedSettings, host);
+  if (guard?.valid && rebuildMagpie && config.magpieStartAt !== 'none') {
+    // The explicit DELETE rewound the server cuts. A working daemon must
+    // not delay attribution of the immediate all-history rebuild.
+    config.magpieStartAt = 'none';
+    saveConfig(config);
+  }
   // Asked by both cut rules below, at most once per sync and only if one of
   // them needs it: on Windows the answer is a PowerShell call. Only a service
   // that can still start counts (#238): one whose registered node/npx/bin is
@@ -434,8 +446,9 @@ async function runSyncPasses({
   // Only keep pairs of upload keys, once per window. A live-only collector
   // could have included the archived call in the original model's total.
   const archiveMoves = new Map();
-  const magpie = createMagpieContext({
+  const ledger = createMagpieContext({
     startAt: config.magpieStartAt,
+    tierCuts: guard?.tierCuts,
     onArchiveMove(entry, original, model) {
       const window = { source: entry.source, hostname: host, project: uploadProject ? bucketProject(entry.project) : 'unknown',
         bucketStart: roundToHalfHour(entry.timestamp).toISOString() };
@@ -456,7 +469,7 @@ async function runSyncPasses({
       return startAt;
     },
   });
-  magpie.discover();
+  ledger.discover();
 
   // Which format this sync's Codex buckets take (codex-ultrafast.js): the
   // machine's registered cut, no cut yet, or -- when the server gave no answer
@@ -468,7 +481,7 @@ async function runSyncPasses({
       daemonInstalled: surface === 'daemon' || daemonInstalled(), surface,
     }),
     register: proposedStartAt => registerCodexUltrafastStart(apiUrl, config.apiKey, {
-      hostname: host,
+      hostname: clientHostname(host),
       proposedStartAt,
       client: createSyncClient({ defaultSurface: surface, hostname: host }),
     }),
@@ -504,14 +517,44 @@ async function runSyncPasses({
   // Once every other tool has been synced, report it the way a failed second
   // pass is reported (#131): one stderr line, the last one, naming what did
   // upload; exit code 1; a fixed code in the sync history.
+  const windowIssues = new Map();
+  const seenWindows = new Set();
+  let windowFailure = false;
+  const noteWindow = ({ source, key }, { status = 'held', code }) => {
+    if (seenWindows.has(key)) return;
+    seenWindows.add(key);
+    record.noteWindow(source, status, code);
+    if (status === 'accepted') return;
+    if (!['ledger_pending', 'indexing'].includes(code)) windowFailure = true;
+    if (!windowIssues.has(source)) {
+      record.noteWarning(source, 'upload_withheld');
+      windowIssues.set(source, { held: 0, rejected: 0, reasons: {} });
+    }
+    const stats = windowIssues.get(source);
+    stats[status]++;
+    stats.reasons[code] = (stats.reasons[code] || 0) + 1;
+  };
+  const windowNotice = () => [...windowIssues].map(([s, stats]) => s + ' ' + windowSummary(stats)).join('，');
   const finishPasses = (ingested) => {
-    if (!codexHeld) return ingested;
-    console.error(failure(uploadedAnything()
-      ? `${partialLabel()}: ${CODEX_ULTRAFAST_HOLD_FAILURE}`
-      : `同步未完成: ${CODEX_ULTRAFAST_HOLD_FAILURE}`));
-    record.finish({ failure: { code: 'codex_held' } });
-    const err = new Error('CODEX_HELD');
-    err.code = 'CODEX_HELD';
+    // The ledger itself is optional. Wait for complete parsers and
+    // confirmation of every affected window, including legacy holds.
+    if (rebuildMagpie && confirmedSettings && (!guard || guard.valid)
+      && !ledger.incomplete && !rebuildIncomplete && !codexHeld
+      && ![...windowIssues.keys()].some(source => MAGPIE_SOURCES.has(source))) {
+      delete state.rebuildMagpie;
+      saveState(state, identity);
+    }
+    const notice = windowNotice();
+    if (!codexHeld && !windowFailure) {
+      if (notice) console.error(dim(notice));
+      return ingested;
+    }
+    const reason = [codexHeld && CODEX_ULTRAFAST_HOLD_FAILURE, notice].filter(Boolean).join('，');
+    console.error(failure((uploadedAnything() ? partialLabel() : '同步未完成') + ': ' + reason));
+    const code = codexHeld ? 'codex_held' : 'window_guard_held';
+    record.finish({ failure: { code } });
+    const err = new Error(code.toUpperCase());
+    err.code = err.message;
     if (throws) throw err;
     process.exit(1);
   };
@@ -549,16 +592,21 @@ async function runSyncPasses({
   const runParser = async ([source, parse]) => {
     try {
       if (source === 'codex' && codexUltrafast.hold) return { source, result: heldCodexResult() };
+      const magpie = ledger.forParser({
+        trackLedgerWindows: rebuildMagpie && (!confirmedSettings || !ledger.ledgerExists) && MAGPIE_SOURCES.has(source),
+      });
       const result = await parse({
         extraRoots: extraRootList(config.extraRoots?.[source]),
         previousInfo: state.parserMeta?.[source],
         magpie,
+        ...(source === 'antigravity' && guard?.scopes.has(source) ? { callModels: true } : {}),
         ...(source === 'codex' ? {
           codexExtraHome: codexHome,
           codexUltrafastStartAt: codexUltrafast.startAt,
+          codexGuarded: guard?.scopes.get(source)?.action === 'check',
         } : {}),
       });
-      return { source, result };
+      return { source, result, magpie };
     } catch (err) {
       return { source, error: err };
     } finally {
@@ -618,16 +666,23 @@ async function runSyncPasses({
     const parserProgress = [];
     const parserInfos = [];
     let cursorWindowSources = new Map();
-    // Sources whose parser ran to completion this sync. pruneState() below is
-    // scoped to these so a transient parser failure doesn't evict that tool's
-    // state and force a full re-upload next run.
+    // Valid partial results participate in planning too. Only a complete
+    // view may prune old keys or contribute activity.
     const okSources = new Set();
+    const completeSources = new Set();
     const incompleteThrough = new Map();
+    const incomplete = new Map();
     const replayWindows = [];
     const replaySessions = new Set();
     const replayActivity = new Set();
 
-    for (const { source, result, error } of parserOutcomes) {
+    // Snapshot only this pass. A deferred or failed parser can have
+    // attribution decisions of its own even before it returns a result.
+    const magpie = {
+      startAt: ledger.startAt, failed: ledger.failed, incomplete: ledger.incomplete,
+      sources: new Set(), pending: [], tooLong: [], ledgerWindows: new Set(),
+    };
+    for (const { source, result, error, magpie: signals } of parserOutcomes) {
       if (error) {
         // Parser errors are non-fatal — pass-through in dim gray (no translation).
         process.stderr.write(`${dim(`  ${source}: ${error.message}`)}\n`);
@@ -643,6 +698,26 @@ async function runSyncPasses({
         continue;
       }
       const { sessions, skipped, warnings, indexing, incompleteThroughMs, info } = normalized;
+      okSources.add(source);
+      if (signals) {
+        if (signals.sources.has(source)) magpie.sources.add(source);
+        for (const bucketStart of signals.ledgerWindowStarts ?? []) {
+          magpie.ledgerWindows.add(windowKey({ source, bucketStart }));
+        }
+        for (const b of signals.pending) if (b.source === source) magpie.pending.push(b);
+        for (const b of signals.tooLong) if (b.source === source) magpie.tooLong.push(b);
+        magpie.failed ||= signals.failed;
+        magpie.incomplete ||= signals.incomplete;
+      }
+      if (guard && (skipped || indexing || incompleteThroughMs != null)) {
+        // #282 bounds omitted reads independently of unfinished index work.
+        // A skipped optional store freezes pruning but not healthy DB rows.
+        incomplete.set(source, {
+          readThrough: skipped && !normalized.optionalStoresSkipped && !indexing ? Infinity : incompleteThroughMs,
+          indexThrough: indexing ? (skipped ? Infinity : normalized.windowCoverage?.completeAfterMs ?? Infinity) : undefined,
+          retainMissing: skipped || !!indexing,
+        });
+      }
       let buckets = normalized.buckets;
       // A fork can replay calls later than the unreadable parent's mtime.
       // Map its windows exactly as for upload, including hidden projects.
@@ -691,7 +766,7 @@ async function runSyncPasses({
       // of one still indexing (Codex uploads what it has read exactly and
       // reports `indexing` until it has read the rest): what it left out is
       // still there and still uploaded.
-      if (!skipped && !indexing) okSources.add(source);
+      if (!skipped && !indexing) completeSources.add(source);
       // A partial sum can overwrite a live hash. A skip or unfinished index
       // can omit any window, even when a separate file failure has a bound.
       if (MAGPIE_SOURCES.has(source)) {
@@ -708,18 +783,24 @@ async function runSyncPasses({
     // timeout still leaves this pass's per-tool counts and index progress.
     record.notePassDone(parserOutcomes.map(({ source }) => source));
     record.flush();
-    const noteHeld = sources => sources.forEach(source => record.noteWarning(source, 'upload_withheld'));
+    const noteHeld = sources => {
+      if (rebuildMagpie && sources.some(source => MAGPIE_SOURCES.has(source))) rebuildIncomplete = true;
+      sources.forEach(source => record.noteWarning(source, 'upload_withheld'));
+    };
+    if (rebuildMagpie && parserOutcomes.some(({ source, result }) => MAGPIE_SOURCES.has(source)
+      && (!completeSources.has(source) || result.incompleteThroughMs != null || result.unresolvedReplays?.length))) {
+      rebuildIncomplete = true;
+    }
 
-    // Magpie's window guards cover only the five Magpie sources, all of which
-    // are local parsers. In a two-pass sync they run in the first pass; the
-    // deferred pass (Cursor) has nothing for them to guard and must not report
-    // the same withheld windows a second time.
-    const magpieInPass = parserOutcomes.some(({ source }) => MAGPIE_SOURCES.has(source));
+    const magpieInPass = [...okSources].some(source => MAGPIE_SOURCES.has(source));
     const planMagpie = (buckets, options) => (magpieInPass
-      ? planMagpieMigration(buckets, state, { ...options, incompleteThrough, replayWindows })
+      ? planMagpieMigration(buckets, state, { ...options, okSources, incompleteThrough, replayWindows })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
-    if (allBuckets.length === 0 && allSessions.length === 0) {
+    const guardInPass = guard && [...okSources].some(guardSource);
+    const guardPending = guardInPass && (replayWindows.length || magpie.pending.length
+      || magpie.tooLong.length || magpie.incomplete || incomplete.size || rebuildMagpie || state.windowRetries);
+    if (!guardPending && allBuckets.length === 0 && allSessions.length === 0) {
       // Successful parsers emitted no live items. Prune their old keys even on
       // this fast path; otherwise deleting the final local log would leave dead
       // state entries forever. Failed-parser sources remain protected.
@@ -729,7 +810,7 @@ async function runSyncPasses({
       const before = size();
       const magpiePlan = planMagpie([], magpie);
       noteHeld(reportMagpieWithheld(magpiePlan));
-      pruneState(state, magpiePlan.preserveBuckets, replaySessions, okSources, activityEnabled ? replayActivity : undefined);
+      pruneState(state, magpiePlan.preserveBuckets, replaySessions, completeSources, activityEnabled ? replayActivity : undefined);
       const pruned = before - size();
       for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
       const metaChanged = recordParserInfos(state, parserInfos);
@@ -787,8 +868,22 @@ async function runSyncPasses({
     // incremental forever after.
     announceIdentityChange();
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
-    const magpiePlan = planMagpie(allBuckets, {
+    // Cached privacy cannot confirm the tier cut, even for known models.
+    const holdMagpieSources = !confirmedSettings || magpie.incomplete;
+    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || holdMagpieSources)) {
+      allBuckets = allBuckets.filter(b => {
+        const key = windowKey(b);
+        if (!magpie.ledgerWindows.has(key) && !(holdMagpieSources && magpie.sources.has(b.source))) return true;
+        noteWindow({ source: b.source, key }, { code: confirmedSettings ? 'ledger_unavailable' : 'invalid_settings' });
+        completeSources.delete(b.source);
+        return false;
+      });
+    }
+    const plan = planWindows(allBuckets, state, guardInPass ? guard : null,
+      { host, magpie, okSources, incomplete, replayWindows });
+    const magpiePlan = planMagpie(plan.ordinary, {
       ...magpie,
+      guardedSources: plan.sources,
       archiveMoves,
       pending: magpie.pending.map(b => ({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' })),
     });
@@ -814,10 +909,10 @@ async function runSyncPasses({
         earliest: droppedRange.earliest,
         latest: droppedRange.latest,
       };
-      okSources.delete('kiki');
+      completeSources.delete('kiki');
     }
     if (migration.blocked) {
-      okSources.delete('kiki');
+      completeSources.delete('kiki');
       record.noteWarning('kiki', 'upload_withheld');
       process.stderr.write(`${dim('  kiki: 历史与 kimi-code 同步记录重叠，暂停 Kiki 上传以避免双计。请保留 state.json，停用旧兼容采集器并按 README 迁移，显式设置 config set kikiStartAt <UTC半小时切点>。')}\n`);
     }
@@ -841,11 +936,11 @@ async function runSyncPasses({
     }
     allBuckets = migration.buckets;
     const uploadSessions = migration.sessions;
-    const activityRows = activityEnabled ? buildActivityRows(uploadSessions, okSources) : [];
+    const activityRows = activityEnabled ? buildActivityRows(uploadSessions, completeSources) : [];
     const changedBuckets = [];
     const changedSessions = [];
     const changedActivity = [];
-    const liveBucketKeys = new Set([...magpiePlan.preserveBuckets, ...migration.preserveBuckets]);
+    const liveBucketKeys = new Set([...plan.preserve, ...magpiePlan.preserveBuckets, ...migration.preserveBuckets]);
     const liveSessionKeys = new Set([...migration.preserveSessions, ...replaySessions]);
     const liveActivityKeys = activityEnabled ? new Set(replayActivity) : undefined;
     // key -> hash, committed to state only after the owning batch's upload
@@ -899,6 +994,8 @@ async function runSyncPasses({
     for (const key of pendingBucketState.keys()) noteUnsent(`b:${key}`);
     for (const key of pendingSessionState.keys()) noteUnsent(`s:${key}`);
     for (const key of pendingActivityState.keys()) noteUnsent(`a:${key}`);
+    for (const unit of plan.send) noteUnsent('w:' + unit.key);
+    for (const unit of plan.held) noteUnsent('w:' + unit.key);
     const heldInfos = new Map(parserInfos
       .filter(({ source }) => unsentBySource.has(source))
       .map(item => [item.source, item]));
@@ -926,11 +1023,27 @@ async function runSyncPasses({
     const stateSize = () => Object.keys(state.buckets).length + Object.keys(state.sessions).length
       + Object.keys(state.activity).length;
     const before = stateSize();
-    pruneState(state, liveBucketKeys, liveSessionKeys, okSources, liveActivityKeys);
+    // A legacy upload can race another collector's enrollment. Keep the
+    // pre-prune values of renamed keys available for a 409 receipt.
+    const legacyChanges = new Set(changedBuckets.filter(b => guardSource(b.source)).map(windowKey));
+    const retired = new Map();
+    if (legacyChanges.size) {
+      for (const key of Object.keys(state.buckets)) {
+        if (liveBucketKeys.has(key)) continue;
+        const b = splitBucketKey(key);
+        if (b.hostname !== host) continue;
+        const id = windowKey(b);
+        if (!legacyChanges.has(id)) continue;
+        if (!retired.has(id)) retired.set(id, []);
+        retired.get(id).push([key, state.buckets[key]]);
+      }
+    }
+    pruneState(state, liveBucketKeys, liveSessionKeys, completeSources, liveActivityKeys);
     const pruned = before - stateSize();
-    if (pruned > 0 || metaChanged) saveState(state, identity);
+    if (pruned > 0 || metaChanged || plan.retriesPruned) saveState(state, identity);
 
-    if (changedBuckets.length === 0 && changedSessions.length === 0 && changedActivity.length === 0) {
+    if (changedBuckets.length === 0 && changedSessions.length === 0 && changedActivity.length === 0
+      && !plan.send.length && !plan.held.length) {
       if (!quiet && final) {
         if (uploadedAnything()) printDashboardLink();
         else console.log(dim('无新增数据。'));
@@ -955,10 +1068,6 @@ async function runSyncPasses({
     let totalRejectedBuckets = 0;
     const rejectedSources = new Set();
     const droppedSources = new Set();
-    const bucketBatches = Math.ceil(allBucketsToSend.length / BATCH_SIZE);
-    const sessionBatches = Math.ceil(allSessionsToSend.length / SESSION_BATCH_SIZE);
-    const activityBatches = Math.ceil(allActivityToSend.length / ACTIVITY_BATCH_SIZE);
-    const totalBatches = Math.max(bucketBatches, sessionBatches, activityBatches, 1);
     // One syncId per runSync, shared by both passes.
     syncClient ??= createSyncClient({
       defaultSurface: surface,
@@ -966,13 +1075,21 @@ async function runSyncPasses({
       // Declared on every batch; undefined (no Codex in this sync) sends nothing.
       codexUltrafastStartAt: codexUltrafast.hold ? undefined : codexUltrafast.startAt,
     });
+    const batches = buildBatches({
+      buckets: changedBuckets, sessions: changedSessions, activity: changedActivity, client: syncClient, guard, plan,
+      bucketSize: BATCH_SIZE, sessionSize: SESSION_BATCH_SIZE, activitySize: ACTIVITY_BATCH_SIZE,
+    });
+    for (const unit of plan.held) noteWindow(unit, unit);
+    const totalBatches = batches.length;
+    if (!totalBatches) return 0;
+    const guardRows = batches.reduce((n, b) => n + b.units.reduce((sum, u) => sum + u.size, 0), 0);
 
     // Say up front how much is about to go up. A first sync (or one that
     // backfills after a parser was broken) can be thousands of batches, and with
     // only a per-batch progress line the user cannot tell a long upload from a
     // hung one -- which is exactly how a silently failing parser stayed hidden.
     if (!quiet) {
-      const pending = [`${allBucketsToSend.length} buckets`];
+      const pending = [`${allBucketsToSend.length + guardRows} buckets`];
       if (allSessionsToSend.length > 0) pending.push(`${allSessionsToSend.length} sessions`);
       if (allActivityToSend.length > 0) pending.push(`${allActivityToSend.length} activity`);
       const batchNote = totalBatches > 1 ? `，分 ${totalBatches} 批` : '';
@@ -984,13 +1101,11 @@ async function runSyncPasses({
 
     try {
       for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
-        const batch = allBucketsToSend.slice(batchIdx * BATCH_SIZE, (batchIdx + 1) * BATCH_SIZE);
-        const batchSessions = allSessionsToSend.slice(batchIdx * SESSION_BATCH_SIZE, (batchIdx + 1) * SESSION_BATCH_SIZE);
-        const batchActivity = activityUnacknowledged ? []
-          : allActivityToSend.slice(batchIdx * ACTIVITY_BATCH_SIZE, (batchIdx + 1) * ACTIVITY_BATCH_SIZE);
+        const { buckets: batch, sessions: batchSessions, activity, windowGuard, units } = batches[batchIdx];
+        const batchActivity = activityUnacknowledged ? [] : activity;
         // Batches that were there only for rows the server has stopped
         // acknowledging carry nothing left to send.
-        if (batchIdx > 0 && batch.length === 0 && batchSessions.length === 0 && batchActivity.length === 0) continue;
+        if (!units.length && batch.length === 0 && batchSessions.length === 0 && batchActivity.length === 0) continue;
         const batchNum = batchIdx + 1;
         const prefix = totalBatches > 1 ? `  ${dim(`[${batchNum}/${totalBatches}]`)} 上传中 ` : '  上传中 ';
 
@@ -1006,13 +1121,17 @@ async function runSyncPasses({
         let batchBytes = 0;
         const result = await ingest(apiUrl, config.apiKey, batch, {
           client: forBatch(syncClient, batchIdx, totalBatches),
+          windowGuard,
           onProgress(sent, total) {
             batchBytes = total;
             const pct = Math.round((sent / total) * 100);
             process.stdout.write(`\r${prefix}${dim(`${formatBytes(sent)}/${formatBytes(total)} (${pct}%)${etaNote}`)}\x1b[K`);
           },
         }, batchSessions.length > 0 ? batchSessions : undefined,
-        batchActivity.length > 0 ? batchActivity : undefined);
+        batchActivity.length > 0 ? batchActivity : undefined).catch(err => {
+          for (const unit of units) noteWindow(unit, { code: err.guardCode || 'upload_failed' });
+          throw err;
+        });
         uploadedBytes += batchBytes;
         totalIngested += result.ingested ?? batch.length;
         totalSessionsSynced += result.sessions ?? 0;
@@ -1041,7 +1160,27 @@ async function runSyncPasses({
         // the next batch: if a later upload fails or the process exits abruptly,
         // the next sync retries only the uncommitted suffix.
         let batchStateChanged = false;
+        if (windowGuard) {
+          const confirmed = receipts(windowGuard, result.windowGuard);
+          for (const unit of units) {
+            const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
+            noteWindow(unit, decision);
+            if (commitWindow(state, unit, decision)) batchStateChanged = true;
+            if (decision.status === 'accepted') markCommitted('w:' + unit.key);
+          }
+        }
         for (const b of batch) {
+          // The 409 gives a count, not the refused source names. Keep every
+          // possible legacy write pending. Other sources still committed.
+          if (result.code === 'window_guard_required' && guardSource(b.source)) {
+            const id = windowKey(b);
+            for (const [key, hash] of retired.get(id) || []) {
+              state.buckets[key] = hash;
+              batchStateChanged = true;
+            }
+            noteWindow({ source: b.source, key: id }, { code: result.code });
+            continue;
+          }
           // A source unknown to an older backend may become valid after deploy.
           // Leave those hashes uncommitted so the next sync retries them instead
           // of turning a temporary release-order mismatch into permanent loss.
@@ -1098,7 +1237,7 @@ async function runSyncPasses({
         record.flush();
       }
 
-      if (totalBatches > 1 || allBucketsToSend.length > 0) {
+      if (totalBatches > 1 || allBucketsToSend.length > 0 || guardRows > 0) {
         process.stdout.write('\r\x1b[K');
       }
       const syncParts = [`${totalIngested} buckets`];
@@ -1153,11 +1292,8 @@ async function runSyncPasses({
         if (throws) throw err;
         process.exit(1);
       }
-      if (uploadedAnything()) {
-        console.error(failure(`${partialLabel()}: ${err.message}`));
-      } else {
-        console.error(failure(`同步失败: ${err.message}`));
-      }
+      const detail = [err.message, windowNotice()].filter(Boolean).join('，');
+      console.error(failure((uploadedAnything() ? partialLabel() : '同步失败') + ': ' + detail));
       // Only the category (and an HTTP status number) is recorded, never the
       // message: it carries the server's response body.
       record.finish({ failure: syncFailureFromError(err) });

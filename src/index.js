@@ -19,7 +19,7 @@ import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } fr
 import { setupEnvProxy } from './env-proxy.js';
 import { setupSystemProxy } from './system-route.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
-import { readSyncHistory } from './sync-history.js';
+import { readSyncHistory, windowSummary } from './sync-history.js';
 
 function printSmallHeader() {
   console.log();
@@ -61,7 +61,13 @@ async function showStatus() {
     await printBoundAccount(currentApiUrl(config.apiUrl), config.apiKey);
     // The newest sync could not work out the system proxy's route to the
     // server (#261): say so, it is why nothing new arrived.
-    if (readSyncHistory().entries[0]?.failure?.code === 'proxy_unresolved') {
+    const { entries } = readSyncHistory();
+    for (const { id } of TOOLS) {
+      const last = entries.find(e => e.tools[id] || (e.parsed && !e.pending.includes(id)));
+      const summary = windowSummary(last?.tools[id]?.windowGuard);
+      if (summary) console.log(warn('  ' + id + ' ' + summary));
+    }
+    if (entries[0]?.failure?.code === 'proxy_unresolved') {
       console.log(warn('最近一次同步: 读不到系统代理的线路，本次未上传（下次自动重试；可在终端设置 HTTPS_PROXY）'));
     }
     if (config.codexExtraHome) {

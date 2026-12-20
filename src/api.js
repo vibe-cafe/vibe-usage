@@ -47,10 +47,12 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
   if (sessions && sessions.length > 0) payload.sessions = sessions;
   if (activity && activity.length > 0) payload.activity = activity;
   if (opts?.client) payload.client = opts.client;
+  if (opts?.windowGuard) payload.windowGuard = opts.windowGuard;
   const raw = Buffer.from(JSON.stringify(payload));
   const useGzip = raw.length >= GZIP_MIN_BYTES;
   return {
     body: useGzip ? gzipSync(raw) : raw,
+    rawBytes: raw.length,
     useGzip,
   };
 }
@@ -181,6 +183,33 @@ async function _send(apiUrl, apiKey, buckets, opts, sessions, activity) {
       writeNext();
     },
   });
+  // A legacy write refused at a registered cut is a partial response.
+  // Other tools, sessions, activity and guarded writes can all have landed.
+  if ([400, 409, 413].includes(res.statusCode)) {
+    let reply;
+    try { reply = JSON.parse(res.body.toString()); } catch { /* ordinary HTTP error */ }
+    if (res.statusCode === 409 && reply?.code === 'window_guard_required'
+      && Number.isSafeInteger(reply.refused?.buckets) && reply.refused.buckets > 0 && reply.refused.buckets <= buckets.length
+      && Number.isSafeInteger(reply.ingested) && reply.ingested >= 0) return reply;
+    if (opts?.windowGuard) {
+      const code = res.statusCode === 413 ? 'window_too_large'
+        : res.statusCode === 409 && reply?.code === 'unsupported_window_guard_version'
+          ? 'unsupported_window_guard_version' : 'invalid_window_guard';
+      throw Object.assign(new Error(code), { statusCode: res.statusCode, guardCode: code });
+    }
+  }
+  if (opts?.windowGuard && res.statusCode !== 401) {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw Object.assign(new Error('HTTP ' + res.statusCode), { statusCode: res.statusCode });
+    }
+    // The server response is untrusted. Never echo it in the guard warning.
+    let reply;
+    try { reply = JSON.parse(res.body.toString()); } catch { /* handled below */ }
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+      throw Object.assign(new Error('Invalid JSON response'), { guardCode: 'invalid_receipt' });
+    }
+    return reply;
+  }
   return jsonFromResponse(res, { unauthorized: true });
 }
 
@@ -394,7 +423,7 @@ export async function fetchSettings(apiUrl, apiKey, retry = {}) {
 // parameter.
 async function fetchSettingsOnce(apiUrl, apiKey, hostname) {
   const path = hostname
-    ? `/api/usage/settings?hostname=${encodeURIComponent(hostname)}`
+    ? `/api/usage/settings?hostname=${encodeURIComponent(hostname)}&windowGuard=1`
     : '/api/usage/settings';
   const settings = await getJson(apiUrl, apiKey, path, { timeoutMs: 10_000 });
   if (typeof settings?.uploadProject !== 'boolean') {

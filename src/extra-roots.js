@@ -135,17 +135,17 @@ function configuredAntigravityDirs(root) {
 export function additionalAntigravityDbDirs(extraRoots) {
   const dirs = new Set();
   const warnings = [];
-  try {
-    for (const root of extraRoots) {
+  for (const root of extraRoots) {
+    try {
       const path = normalizeExtraRoot(root);
       const configured = configuredAntigravityDirs(path);
       if (!configured.length) {
-        warnings.push(`antigravity: 额外根目录不可用，已跳过本次 Antigravity 同步: ${path}`);
+        warnings.push(`antigravity: 额外根目录不可用，已保留上次同步数据: ${path}`);
       }
       for (const dir of configured) dirs.add(dir);
+    } catch (err) {
+      warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${err.path}`);
     }
-  } catch (err) {
-    warnings.push(`antigravity: 额外根目录读取失败，已保留上次同步数据: ${err.path}`);
   }
   return { dirs: [...dirs], warnings };
 }

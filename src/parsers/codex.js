@@ -188,6 +188,7 @@ function readLines(filePath, snapshotSize, start = 0, { head = false } = {}) {
   }
   const lines = jsonlLines(input);
   lines.close = () => input.destroy();
+  if (head) lines.buffered = () => input.bytesRead === snapshotSize;
   if (decoded) lines.decodedBytes = () => decoded.bytes;
   return lines;
 }
@@ -277,16 +278,21 @@ function extractParentThreadId(meta) {
  * discovery pass lets ordinary sessions skip the old full-file index pass;
  * only forks, sub-agents, and parents referenced by them need replay indexes.
  */
-async function readSessionHeader(filePath, snapshotSize) {
+async function readSessionHeader(filePath, snapshotSize, coverage = null) {
   const lines = readLines(filePath, snapshotSize, 0, { head: true });
+  let header;
+  let latest = NO_TOKEN_TIME;
   try {
     for await (const line of lines) {
-      if (!line.trim()) continue;
+      if (header && !possibleTokenLine(line)) continue;
       try {
         const obj = normalizeUsageRecord(JSON.parse(line));
-        if (obj.type !== 'session_meta' || !obj.payload) continue;
+        if (header || obj.type !== 'session_meta' || !obj.payload) {
+          if (coverage) latest = Math.max(latest, tokenTime(obj));
+          continue;
+        }
         const meta = obj.payload;
-        return {
+        header = {
           sessionId: meta.id || null,
           forkedFromId: meta.forked_from_id || null,
           parentThreadId: extractParentThreadId(meta),
@@ -295,14 +301,18 @@ async function readSessionHeader(filePath, snapshotSize) {
           sessionStartedAtMs: timestampMs(meta.timestamp) ?? timestampMs(obj.timestamp),
           isSubagent: isSubagentMeta(meta),
         };
+        // Only finish a small Magpie rollout already in the header buffer.
+        // Never probe a compressed frame or read another chunk for this.
+        if (!coverage || header.modelProvider !== 'magpie' || !lines.buffered()) return header;
       } catch {
         continue;
       }
     }
+    if (coverage && header && lines.buffered()) coverage.tokenThroughMs = latest;
   } finally {
     lines.close();
   }
-  return {
+  return header ?? {
     sessionId: null,
     forkedFromId: null,
     parentThreadId: null,
@@ -312,15 +322,47 @@ async function readSessionHeader(filePath, snapshotSize) {
   };
 }
 
+// An escaped JSON string can spell either token kind. Include every raw
+// token event, even one that the final replay/dedup pass may discard.
+function possibleTokenLine(line) {
+  return line.includes('token_count') || line.includes('token_usage_record') || line.includes('\\u');
+}
+
+function tokenTime(obj) {
+  return obj?.type === 'event_msg' && obj.payload?.type === 'token_count'
+    ? timestampMs(obj.timestamp) ?? -Infinity : -Infinity;
+}
+
+// Earlier than every valid Date. Unlike -Infinity, this survives JSON so
+// an empty pending file stays proven empty on the next indexing pass.
+const NO_TOKEN_TIME = Number.MIN_SAFE_INTEGER;
+
+function tokenBound(file, index, needsIndex) {
+  if (Number.isFinite(file.cache?.tokenThroughMs)) return file.cache.tokenThroughMs;
+  if (file.tokenThroughMs != null) return file.tokenThroughMs;
+  if (!needsIndex && file.magpieThroughMs != null) return file.magpieThroughMs;
+  // A former replay parent can still have a matching index in memory
+  // even when this run only needed its header.
+  if (!needsIndex) index = file.cache?.index;
+  if (!Array.isArray(index?.tokenTimes) || index.rawTokenCount !== index.tokenTimes.length) return;
+  if (!index.rawTokenCount) return -Infinity;
+  // Replay timestamps advance monotonically, so the last bounds even
+  // copied events that were moved forward to the fork time.
+  const last = index.tokenTimes.at(-1);
+  return Number.isFinite(last) ? last : undefined;
+}
+
 function cacheData(cache, changes = {}) {
   // A compressed rollout's proven plain twin (see indexFromCompressedCopy()).
   const copyOf = changes.copyOf ?? cache?.copyOf ?? null;
+  const through = changes.tokenThroughMs ?? cache?.tokenThroughMs;
   return {
     header: changes.header ?? cache?.header ?? null,
     index: changes.index ?? cache?.index ?? null,
     result: changes.result ?? cache?.result ?? null,
     lastAuditedAt: changes.lastAuditedAt ?? cache?.lastAuditedAt ?? null,
     ...(copyOf ? { copyOf } : {}),
+    ...(Number.isFinite(through) && !changes.result && !changes.index ? { tokenThroughMs: through } : {}),
   };
 }
 
@@ -812,16 +854,15 @@ function manifestRecord(cache, signature, src, boundaryParent, filePath, withDig
 /**
  * Whether a manifest record stands for what the lookup would find for this
  * exact file state. This version's: a summary, or (a file) a header and an
- * index -- startingCache() stops at either. An older version's: only a whole
- * version-6 entry (olderEntryRecordable()), under the same rules olderEntryFor()
- * applies; a version-5 entry is never served from the manifest.
+ * index -- startingCache() stops at either. An older version's record must
+ * contain a complete native-only v9 result, as in olderEntryFor().
  */
 function manifestRecordUsable(record, signature, cacheOptions, ultrafastStartMs, { group = false } = {}) {
   if (!record || !signatureMatches(record.signature, signature)) return false;
   if (record.src === CODEX_PARSER_ALGORITHM_VERSION) {
     return !!record.result || (!group && !!record.header && !!record.index);
   }
-  return !!record.result && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
+  return record.result?.magpieEntries?.length === 0 && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
     && summaryMatchesCut(record.result, ultrafastStartMs);
 }
 
@@ -1273,6 +1314,7 @@ async function parseSessionFile(filePath, snapshotSize, fm, boundary, {
         // Keep raw attribution in both summary and append caches. The cut and
         // ledger are evaluated only after all cached/raw results are assembled.
         magpieEntries.push({ ...entry, magpie: { responseId: payload.response_id,
+          rawModel, toolTier: isUltrafast || model !== rawModel ? effectiveTier : null,
           counts: [usage.input_tokens || 0, usage.output_tokens || 0, cachedInput] } });
       } else if (isUltrafast && model !== 'unknown') ultrafastEntries.push(entry);
       else entries.push(entry);
@@ -1361,6 +1403,7 @@ function olderEntryFor(codexHome, filePath, signature, cacheOptions, ultrafastSt
   return {
     // Its summary may stand in only when it is exact under the cut.
     summary: older.entry?.result && summaryMatchesCut(older.entry.result, ultrafastStartMs) ? older.entry : null,
+    magpieThroughMs: older.magpieThroughMs,
     header: older.header,
     index: older.index,
     copyOf: older.copyOf,
@@ -1442,6 +1485,7 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (!older) return;
   // Its signature carries the device number it was written under (see storedDevs()).
   file.olderEntry = { signature: older.signature };
+  file.magpieThroughMs = older.magpieThroughMs;
   if (older.summary) {
     file.cache = older.summary;
     file.cacheSource = older.summary.algorithmVersion;
@@ -1491,7 +1535,8 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  for (const entry of magpie ? await magpie.attribute(magpieEntries, 'codex') : magpieEntries) entries.push(entry);
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs) : magpieEntries;
+  for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
 
@@ -1635,7 +1680,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   }
 }
 
-async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt } = {}, discovery) {
+async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded } = {}, discovery) {
   // null: this machine has no Ultrafast cut, every window keeps the merged format.
   const ultrafastStartMs = codexUltrafastStartMs(codexUltrafastStartAt);
   let extraCodexHomePath = null;
@@ -1685,7 +1730,10 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   };
   const startedAt = Date.now();
   const compressionCutoff = startedAt - COMPRESSION_AGE_MS;
-  const latestUsage = (compressed, mtimeMs) => compressed ? Math.min(mtimeMs, compressionCutoff) : mtimeMs;
+  const latestUsage = (compressed, mtimeMs) => {
+    if (!Number.isFinite(mtimeMs)) return Infinity;
+    return compressed ? Math.min(mtimeMs, compressionCutoff) : mtimeMs;
+  };
   const noteReadFailure = throughMs => {
     discovery.readFailedThroughMs = Math.max(discovery.readFailedThroughMs, throughMs);
   };
@@ -1700,6 +1748,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     return true;
   };
   const budget = workBudgetMs();
+  const budgetedGuard = Number.isFinite(budget) && magpie?.tierCuts?.has('codex');
   const overBudget = () => Date.now() - startedAt >= budget;
   const cacheStats = {
     headerHits: 0,
@@ -1791,9 +1840,9 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     if (candidate) auditPaths.add(candidate.filePath);
   }
 
-  // Cheap discovery: cached headers require no rollout read. On a cold build,
-  // read only through the first session_meta so ordinary sessions can avoid
-  // the former all-files replay-index pass.
+  // Cached headers require no rollout read. On a cold build stop at the
+  // first session_meta, except for small snapshots that can supply a
+  // complete time bound on the same read.
   const candidatesById = new Map();
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -1804,9 +1853,10 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       cacheStats.headerHits++;
     } else {
       try {
-        file.header = await readSessionHeader(file.filePath, file.snapshotSize);
+        const coverage = budgetedGuard && !file.compressed && file.snapshotSize <= 64 * 1024 ? file : null;
+        file.header = await readSessionHeader(file.filePath, file.snapshotSize, coverage);
         cacheStats.filesRead++;
-        updateFileCache(file, { header: file.header });
+        updateFileCache(file, { header: file.header, tokenThroughMs: file.tokenThroughMs });
       } catch (err) {
         if (isZstdDecodeError(err)) return undecodableRollout(err);
         if (omitColdRollout(file, err)) continue;
@@ -1818,6 +1868,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         };
       }
     }
+    if (file.header.modelProvider === 'magpie') magpie?.sources?.add('codex');
     if (file.header.sessionId) {
       if (!candidatesById.has(file.header.sessionId)) candidatesById.set(file.header.sessionId, []);
       candidatesById.get(file.header.sessionId).push(file);
@@ -2386,10 +2437,22 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // Rollouts whose session waits for the next run, of all physical rollouts.
   const physical = files.filter(file => !file.members);
   const waiting = physical.filter(file => pendingPaths.has(file.filePath)
-    || (file.header?.sessionId && pendingIds.has(file.header.sessionId))).length;
+    || (file.header?.sessionId && pendingIds.has(file.header.sessionId)));
+  // A candidate cut alone doesn't make native Codex a participant.
+  if (budgetedGuard && (codexGuarded || magpie.sources?.has('codex'))) {
+    let latest = -Infinity;
+    for (const file of waiting) {
+      // Without exact times, use #282's upper bound for each unread
+      // physical member. It still counts as pending, including in groups.
+      const bound = tokenBound(file, indexMeta.get(file.filePath), needsIndex.has(file.filePath));
+      latest = Math.max(latest, bound ?? latestUsage(file.compressed, file.signature.mtimeMs));
+      if (latest === Infinity) break;
+    }
+    merged.windowCoverage = { completeAfterMs: waiting.length ? latest : Infinity };
+  }
   return {
     ...merged,
-    indexing: { phase: pendingPhase, completed: physical.length - waiting, total: physical.length },
+    indexing: { phase: pendingPhase, completed: physical.length - waiting.length, total: physical.length },
   };
 }
 

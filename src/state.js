@@ -74,7 +74,10 @@ export function loadState(identity) {
     const parserMeta = parserMetaFrom(parsed);
     const withMeta = (value) => ({
       ...value,
+      ...(parsed.rebuildMagpie === true ? { rebuildMagpie: true } : {}),
       ...(activity ? { activity } : {}),
+      ...(parsed.windowRetries && typeof parsed.windowRetries === 'object' && !Array.isArray(parsed.windowRetries)
+        ? { windowRetries: parsed.windowRetries } : {}),
       ...(Object.keys(parserMeta).length > 0 ? { parserMeta } : {}),
     });
     if (!isIdentity(identity) || !isIdentity(parsed.identity)) {
@@ -166,6 +169,9 @@ export function saveState(state, identity) {
     && Object.keys(state.parserMeta).length > 0) {
     payload.parserMeta = state.parserMeta;
   }
+  if (state.rebuildMagpie === true) payload.rebuildMagpie = true;
+  // Disposable hints only. Older collectors drop them on their next save.
+  if (state.windowRetries && Object.keys(state.windowRetries).length) payload.windowRetries = state.windowRetries;
   if (isIdentity(identity)) {
     payload.identity = {
       apiUrl: identity.apiUrl,

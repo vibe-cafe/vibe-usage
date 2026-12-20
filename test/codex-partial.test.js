@@ -101,12 +101,12 @@ function machine() {
   return {
     homes,
     file,
-    async run(budget, { extraRoots = false } = {}) {
+    async run(budget, { extraRoots = false, magpie, codexGuarded } = {}) {
       env(budget);
       const startedAt = clock.now;
       clock.charging = true;
       try {
-        const result = await parse(options(extraRoots));
+        const result = await parse({ ...options(extraRoots), magpie, codexGuarded });
         return { result, elapsedMs: clock.now - startedAt };
       } finally {
         clock.charging = false;
@@ -203,6 +203,73 @@ test('a group with a compressed copy not compared yet waits; the other sessions 
   assert.equal(second.result.cache.filesRead, 1);
   assert.deepEqual(view(second.result), view(await m.uncached({ extraRoots: true })));
   assert.deepEqual(view(second.result), view(before.result));
+});
+
+for (const large of [false, true]) test('pending usage is bounded by buffered tokens or mtime, large=' + large, async () => {
+  const m = machine();
+  const old = m.file('orca1', 'rollout-b-old.jsonl');
+  const now = new Date(clock.now - 60000).toISOString();
+  writeFileSync(m.file('codex', 'rollout-a-active.jsonl'), active([tokenCount(now, 40, 41)]));
+  const earlier = new Date(clock.now - 30 * 86400000).toISOString();
+  writeFileSync(old, jsonl([sessionMeta(earlier, 'other', { model_provider: 'magpie' }), tokenCount(now, 60, 61),
+    { type: 'event_msg', timestamp: earlier, payload: { pad: 'x'.repeat(large ? 70000 : 0) } }]));
+  const modified = new Date(large ? clock.now : earlier);
+  fs.utimesSync(old, modified, modified);
+  const magpie = { sources: new Set(), tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const { result } = await m.run(30, { magpie, extraRoots: true });
+  assert.equal(input(result), 40);
+  // The buffered token beats a backdated mtime. For an unread file,
+  // today's mtime holds the same window despite the older last line.
+  assert.equal(result.windowCoverage.completeAfterMs, large ? fs.statSync(old).mtimeMs : Date.parse(now));
+  const ready = await m.run(100, { magpie, extraRoots: true });
+  assert.equal(input(ready.result), 100);
+  assert.equal(ready.result.windowCoverage, undefined);
+});
+
+test('registered Codex bounds unread compressed sessions by both age and mtime on each run', needsZstd, async () => {
+  const m = machine();
+  const magpie = { tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const old = new Date(Math.floor(clock.now / 1000) * 1000 - 30 * 86400000);
+  const newer = new Date(clock.now - 10 * 86400000).toISOString();
+  writeFileSync(m.file('codex', 'active.jsonl'), active([tokenCount('2026-07-18T10:05:00.000Z', 40, 41)]));
+  for (let i = 0; i < 4; i++) {
+    const file = m.file('codex', 'old-' + i + '.jsonl.zst');
+    const rows = [sessionMeta(i === 0 ? newer : old.toISOString(), 'other-' + i)];
+    if (i === 0) rows.push(tokenCount(newer, 60, 61));
+    writeFileSync(file, zlib.zstdCompressSync(Buffer.from(jsonl(rows))));
+    if (i !== 0) fs.utimesSync(file, old, old);
+  }
+  // Five header reads and one active usage read. The next run has time
+  // for the newest compressed session. The remaining mtimes are older.
+  const scan = clock.now;
+  const first = await m.run(60, { magpie, codexGuarded: true });
+  assert.equal(first.result.windowCoverage.completeAfterMs, scan - 7 * 86400000);
+  assert.equal(input(first.result), 40);
+  const second = await m.run(10, { magpie, codexGuarded: true });
+  assert.equal(second.result.windowCoverage.completeAfterMs, old.getTime());
+  assert.equal(input(second.result), 100);
+});
+
+test('buffered escaped and unsorted tokens count without spending history reads on time scans', async () => {
+  const m = machine();
+  const magpie = { sources: new Set(), tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const old = '2026-06-01T10:00:00.000Z';
+  const recent = '2026-07-18T10:05:00.000Z';
+  writeFileSync(m.file('codex', 'active.jsonl'), active([tokenCount(recent, 40, 41)]));
+  for (let i = 0; i < 6; i++) {
+    const path = m.file('codex', 'old-' + i + '.jsonl');
+    const records = [sessionMeta(old, 'other-' + i, { model_provider: 'magpie' }), tokenCount(i === 0 ? recent : old, 60, 61),
+      { type: 'event_msg', timestamp: old, payload: { pad: 'x'.repeat(i === 0 ? 0 : 70000) } }];
+    writeFileSync(path, jsonl(records).replace('token_count', 'token_\\u0063ount'));
+    const mtime = new Date(Date.parse(old) + i * 60000);
+    fs.utimesSync(path, mtime, mtime);
+  }
+  // 70 ms of discovery, 10 for active usage and 40 for four more files.
+  // The oldest file's token time is already available from discovery.
+  const { result } = await m.run(120, { magpie });
+  assert.equal(result.indexing.completed, 5);
+  assert.equal(result.windowCoverage.completeAfterMs, Date.parse(recent));
+  assert.equal(input((await m.run(300, { magpie })).result), 400);
 });
 
 test('a run that cannot read every header is still skipped', async () => {

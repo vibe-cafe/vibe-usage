@@ -8,6 +8,10 @@
  * example Cursor's signed-in account and newest event); it is never uploaded.
  * `incompleteThroughMs` is a local-only inclusive upper bound on missing
  * usage from a best-effort read (Infinity if unknown). Omit on a complete read.
+ * During indexing, windowCoverage.completeAfterMs bounds every outstanding
+ * token timestamp using known token times or #282's unread-file bound.
+ * Antigravity's optionalStoresSkipped freezes pruning without marking
+ * healthy offline stores unreadable. Both signals are local to this pass.
  *
  * buckets entries are the aggregateToBuckets() output shape
  * ({ source, model, project, hostname?, bucketStart, inputTokens, ... }).
@@ -53,8 +57,11 @@ export function normalizeParserResult(source, result) {
     buckets,
     sessions,
     skipped: result?.skipped === true,
+    ...(source === 'antigravity' && result?.optionalStoresSkipped === true ? { optionalStoresSkipped: true } : {}),
     warnings,
     ...(result?.indexing ? { indexing: result.indexing } : {}),
+    ...(source === 'codex' && result?.indexing && typeof result.windowCoverage?.completeAfterMs === 'number'
+      ? { windowCoverage: result.windowCoverage } : {}),
     ...(result?.incompleteThroughMs != null ? { incompleteThroughMs: result.incompleteThroughMs } : {}),
     ...(result?.info && typeof result.info === 'object' ? { info: result.info } : {}),
   };

@@ -4,7 +4,7 @@ import { hostname as getHostname } from 'node:os';
 import { loadConfig, saveConfig } from './config.js';
 import { deleteAllData } from './api.js';
 import { runSync } from './sync.js';
-import { clearState } from './state.js';
+import { clearState, loadState, saveState, stateIdentity } from './state.js';
 import { success, failure, arrow, link, dim } from './output.js';
 
 function prompt(question) {
@@ -85,7 +85,12 @@ export async function runReset(args = [], deps = {}) {
   // the re-sync below. Without this, sync.js's incremental diff matches every
   // item against state.json and uploads zero bytes — the deleted data would
   // never come back.
-  clearState();
+  const identity = stateIdentity({ apiUrl, apiKey: config.apiKey });
+  const rebuildMagpie = config.magpieStartAt !== undefined || loadState(identity).rebuildMagpie === true;
+  // Record the reset before the settings request. Even a killed resync
+  // must leave the next ordinary run with empty hashes and a pending rebuild.
+  if (rebuildMagpie) saveState({ rebuildMagpie: true }, identity);
+  else clearState();
   // The Codex Ultrafast cut is not cleared here: it lives on the server, and
   // the delete above already rewound it (to "all history") in the same
   // transaction that removed the rows -- only when that delete succeeded.

@@ -15,7 +15,7 @@ import {
   readDbWorkspaceUri,
   resolveUsageTimestamp,
 } from '../src/parsers/antigravity-db.js';
-import { parse, parseWinProcessList } from '../src/parsers/antigravity.js';
+import { mergeCascadeUsage, parse, parseWinProcessList } from '../src/parsers/antigravity.js';
 import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roots.js';
 import { orcaConfigDir } from '../src/orca-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
@@ -41,6 +41,62 @@ test.after(() => {
     if (previousOrcaEnv[key] === undefined) delete process.env[key];
     else process.env[key] = previousOrcaEnv[key];
   }
+});
+
+test('the same 44,095-token step survives the High to Medium switch once', () => {
+  const gen = ['High', 'Medium'].map(displayName => ({ displayName, inputTokens: 1, responseId: displayName }));
+  const steps = { usages: [{ usage: { inputTokens: 44095, responseId: 'missing' }, retryUsages: [] }] };
+  const total = mode => {
+    const uploaded = new Map();
+    for (const history of [gen.slice(0, 1), gen]) {
+      const call = mergeCascadeUsage(history, steps, mode).find(r => r.responseId === 'missing');
+      uploaded.set(call.model, call.inputTokens);
+    }
+    return [...uploaded.values()].reduce((a, b) => a + b);
+  };
+  assert.equal(total(false), 88190);
+  assert.equal(total(true), 44095);
+});
+
+test('ag-call-v1 never borrows a neighbor across tables, time ties, or repeated model switches', () => {
+  const timestamp = new Date('2026-11-03T00:00:00Z');
+  const gen = Array.from({ length: 10 }, (_, i) => ({
+    responseId: 'r' + i, displayName: i % 2 ? 'Medium' : 'High', inputTokens: i + 1, timestamp,
+  }));
+  const steps = [{ usage: { inputTokens: 44095, responseId: 'missing', modelId: 1535 }, timestamp, retryUsages: [] },
+    { usage: { inputTokens: 7, responseId: 'step' }, modelName: 'Explicit', timestamp,
+      retryUsages: [{ responseId: 'other', inputTokens: 9 }, { responseId: 'step', inputTokens: 2 }] }];
+  for (let i = 1; i <= gen.length; i++) {
+    const calls = mergeCascadeUsage(gen.slice(0, i).reverse(), { usages: steps.reverse() }, true);
+    assert.equal(calls.length, i + 3);
+    assert.equal(calls.find(r => r.responseId === 'missing').model, 'unknown');
+    assert.equal(calls.find(r => r.responseId === 'step').model, 'Explicit');
+    assert.equal(calls.find(r => r.responseId === 'other').model, 'unknown');
+    assert.equal(calls.reduce((sum, r) => sum + r.inputTokens, 0), 44095 + 7 + 9 + i * (i + 1) / 2);
+  }
+});
+
+test('ag-call-v1 transitive identity, small copies, placeholder, conflict and confirmed ids', () => {
+  const copies = [
+    { inputTokens: 1, displayName: 'High', responseId: 'a' },
+    { inputTokens: 3, providerMessageId: 'b', messageId: 'c', responseModel: 'slug' },
+    { inputTokens: 2, responseId: 'a', messageId: 'c', displayName: 'gemini-default' },
+  ];
+  const usage = { inputTokens: 100, providerMessageId: 'b', modelId: 1319 };
+  const merge = gen => mergeCascadeUsage(gen, { usages: [{ usage, modelName: 'Step', retryUsages: [] }] }, true);
+  for (const order of [copies, [...copies].reverse()]) {
+    const calls = merge(order);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].inputTokens, 100);
+    assert.equal(calls[0].model, 'High');
+  }
+  assert.equal(merge([...copies, { ...copies[0], displayName: 'Medium' }])[0].model, 'unknown');
+  assert.equal(merge(copies.slice(1))[0].model, 'slug');
+  assert.equal(merge([{ ...copies[1], responseModel: 'gemini-default' }])[0].model, 'Step');
+  const records = [1318, 1535, 1537].map((modelId, i) => ({ inputTokens: 10, chatModelId: modelId,
+    responseId: String(i), responseModel: 'gemini-default' }));
+  assert.deepEqual(mergeCascadeUsage(records, { usages: [] }, true).map(r => r.model),
+    ['gemini-3.8-flash-high', 'unknown', 'unknown']);
 });
 
 // ── Minimal protobuf encoder (mirrors the wire format the decoder reads) ──
@@ -299,6 +355,31 @@ test('step usage without a model name falls back to the id, then to the cascade'
     assert.deepEqual([...byModel.keys()].sort(), ['Gemini 3.8 Flash (High)', 'gemini-3.8-flash-high']);
     assert.equal(byModel.get('Gemini 3.8 Flash (High)').inputTokens, 100 + 200);
     assert.equal(byModel.get('gemini-3.8-flash-high').inputTokens, 300);
+    const guarded = await parse({ callModels: true });
+    assert.deepEqual(Object.fromEntries(guarded.buckets.map(b => [b.model, b.inputTokens])), {
+      'Gemini 3.8 Flash (High)': 100, unknown: 200, 'gemini-3.8-flash-high': 300,
+    });
+    assert.deepEqual(guarded.sessions, result.sessions);
+    assert.deepEqual(await parse({ callModels: true }), guarded);
+    assert.deepEqual(await parse(), result);
+    const previousCache = process.env.VIBE_USAGE_PARSER_CACHE;
+    try {
+      process.env.VIBE_USAGE_PARSER_CACHE = '0';
+      assert.deepEqual(await parse({ callModels: true }), guarded);
+    } finally {
+      if (previousCache === undefined) delete process.env.VIBE_USAGE_PARSER_CACHE;
+      else process.env.VIBE_USAGE_PARSER_CACHE = previousCache;
+    }
+    const writer = new DatabaseSync(join(conversationsDir, 'model-fallback.db'));
+    try {
+      writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+      writer.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(4, buildStep({
+        source: 2, seconds: 1783508901, usage: Buffer.concat([vfield(2, 44095), sfield(11, 'RESP_WAL')]),
+      }));
+      const live = await parse({ callModels: true });
+      assert.equal(live.buckets.find(b => b.model === 'unknown').inputTokens, 44295);
+      assert.deepEqual(await parse({ callModels: true }), live);
+    } finally { writer.close(); }
   } finally {
     if (previous === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
     else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previous;

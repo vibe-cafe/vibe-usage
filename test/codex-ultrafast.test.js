@@ -13,6 +13,7 @@ import {
   resolveCodexUltrafastCut,
 } from '../src/codex-ultrafast.js';
 import { chooseMagpieStartAt } from '../src/magpie-migration.js';
+import { createMagpieContext } from '../src/parsers/magpie.js';
 import {
   MODEL, ULTRAFAST_TIER_VALUE, W1000, W1030, W1100, at,
   mixedSession, sessionMeta, threadSettingsApplied, tokenCount, turnContext, usage,
@@ -260,7 +261,7 @@ test('tier and model switches inside a session, both record shapes, and the unkn
   });
 });
 
-test('a session routed through Magpie keeps its plain model name (not handled in this change)', async () => {
+test('legacy Magpie keeps its plain model name without v2', async () => {
   await withFixture({
     'rollout-magpie.jsonl': [
       sessionMeta(at('10:31'), 'via-magpie', { model_provider: 'magpie' }),
@@ -271,6 +272,40 @@ test('a session routed through Magpie keeps its plain model name (not handled in
     for (const startAt of [null, CODEX_ULTRAFAST_ALL_HISTORY]) {
       assert.deepEqual(byKey(await parseAt(startAt)), { [`${MODEL}@10:30`]: 40 });
     }
+  });
+});
+
+test('Magpie Codex keeps native Ultrafast last, respecting L, M and U independently on a warm cache', async t => {
+  const previous = process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+    else process.env.VIBE_USAGE_MAGPIE_TEST_FILE = previous;
+  });
+  const model = 'gpt-6.2-astra:high';
+  const records = [
+    sessionMeta(W1030, 'm', { model_provider: 'magpie' }),
+    turnContext(W1030, { model, serviceTier: ULTRAFAST_TIER_VALUE }),
+    tokenCount(W1030, usage(40), 40),
+  ];
+  await withFixture({ 'rollout-m.jsonl': records }, async ({ root, dir }) => {
+    process.env.VIBE_USAGE_MAGPIE_TEST_FILE = join(root, 'absent-ledger');
+    const read = (local, server, native) => parse({
+      codexUltrafastStartAt: native, magpie: createMagpieContext({ startAt: local,
+        tierCuts: new Map([['codex', Date.parse(server)]]) }),
+    });
+    for (const l of [W1000, W1030, W1100]) for (const m of [W1000, W1030, W1100]) {
+      for (const u of [null, W1000, W1030, W1100]) {
+        const result = await read(l, m, u);
+        const allowed = l <= W1030 && m <= W1030 && u && u <= W1030;
+        assert.deepEqual(byKey(result), { [(allowed ? model + '-ultrafast' : model) + '@10:30']: 40 });
+      }
+    }
+    appendFileSync(join(dir, 'rollout-m.jsonl'), JSON.stringify(tokenCount(at('10:31'), usage(10), 50)) + '\n');
+    const after = await read(W1000, W1000, W1030);
+    assert.deepEqual(byKey(after), { 'gpt-6.2-astra:high-ultrafast@10:30': 50 });
+    assert.equal(after.cache.tailHits, 1);
+    process.env.VIBE_USAGE_CODEX_CACHE = '0';
+    assert.deepEqual(uploaded(after), uploaded(await read(W1000, W1000, W1030)));
   });
 });
 
@@ -358,6 +393,12 @@ const CURRENT_FOLDER = `v${CODEX_PARSER_ALGORITHM_VERSION}`;
  */
 function asOlderAlgorithm(data, version) {
   data.algorithmVersion = version;
+  if (version === 9) {
+    for (const part of [data.result, data.tail]) for (const entry of part?.magpieEntries || []) {
+      delete entry.magpie.rawModel;
+      delete entry.magpie.toolTier;
+    }
+  }
   if (version < 7) {
     if (data.result) foldUltrafast(data.result);
     if (data.tail) {
@@ -373,7 +414,7 @@ function downgradeCache(cacheDir, version) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) { visit(path); continue; }
       if (!entry.name.endsWith('.json') || basename(dir) !== CURRENT_FOLDER) continue;
-      const target = version === 7 ? join(dirname(dir), 'v7') : dirname(dir);
+      const target = version >= 7 ? join(dirname(dir), 'v' + version) : dirname(dir);
       mkdirSync(target, { recursive: true });
       writeFileSync(join(target, entry.name), asOlderAlgorithm(JSON.parse(readFileSync(path, 'utf8')), version));
       rmSync(path);
@@ -395,6 +436,42 @@ function olderCacheFiles(cacheDir) {
   visit(cacheDir);
   return files;
 }
+
+test('v9 upgrade reuses native summaries only and never restamps the old summary or append tail', async t => {
+  const previous = process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+    else process.env.VIBE_USAGE_MAGPIE_TEST_FILE = previous;
+  });
+  const routed = [
+    sessionMeta(W1030, 'magpie', { model_provider: 'magpie' }),
+    turnContext(W1030, { model: 'gpt-6.2-astra', serviceTier: 'ultrafast' }),
+    tokenCount(W1030, usage(40), 40),
+  ];
+  await withFixture({ 'rollout-routed.jsonl': routed, 'rollout-native.jsonl': mixedSession() },
+    async ({ root, cacheDir, dir }) => {
+      process.env.VIBE_USAGE_MAGPIE_TEST_FILE = join(root, 'absent');
+      const read = () => parse({ codexUltrafastStartAt: W1030, magpie: createMagpieContext({
+        startAt: 'none', tierCuts: new Map([['codex', 0]]),
+      }) });
+      await parseAt(null);
+      downgradeCache(cacheDir, 9);
+      const older = olderCacheFiles(cacheDir);
+      assert.equal(Object.keys(older).length, 4);
+      const upgraded = await read();
+      assert.equal(upgraded.cache.headerHits, 2);
+      assert.equal(upgraded.cache.resultHits, 1);
+      assert.equal(upgraded.cache.filesRead, 1);
+      assert.equal(byKey(upgraded)['gpt-6.2-astra-ultrafast@10:30'], 40);
+      assert.deepEqual(uploaded(await read()), uploaded(upgraded));
+      appendFileSync(join(dir, 'rollout-native.jsonl'), JSON.stringify(tokenCount(at('11:01'), usage(1), 156)) + '\n');
+      const appended = await read();
+      assert.equal(appended.cache.tailHits, 0);
+      process.env.VIBE_USAGE_CODEX_CACHE = '0';
+      assert.deepEqual(uploaded(await read()), uploaded(appended));
+      assert.deepEqual(olderCacheFiles(cacheDir), older);
+    });
+});
 
 for (const version of [6, 7]) {
   test(`an algorithm-${version} entry is never taken: usage, headers and indexes are read again`, async () => {

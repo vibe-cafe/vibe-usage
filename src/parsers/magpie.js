@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { HALF_HOUR_MS, magpieStartTime } from '../magpie-migration.js';
+import { roundToHalfHour } from './aggregate.js';
 
 const CHUNK_SIZE = 64 * 1024;
 const BRIDGE_AGENTS = new Set(['claude', 'codex', 'pi', 'omp', 'opencode']);
@@ -32,6 +33,57 @@ function attributedModel(entry, actual, kind) {
   // Preserve Claude's existing fast marker without adding it twice.
   if (kind === 'claude' && entry.magpie.fast && !/-(?:priority|fast|flex)$/.test(actual)) return actual + '-fast';
   return actual;
+}
+
+// A Codex subscription can be logged as openai too. Only the API's
+// explicit default means standard. Never retain the upstream address.
+function servedTier({ provider, host, tier_served: tier }) {
+  if (!['openai', 'codex', 'chatgpt'].includes(provider)) return null;
+  const api = host === 'api.openai.com';
+  if (host != null && host !== '' && !api && host !== 'chatgpt.com') return null;
+  if (tier === 'priority' || tier === 'ultrafast') return tier;
+  if (api && tier === 'flex') return tier;
+  return api && tier === 'default' ? '' : null;
+}
+
+// Claude Code also tags direct calls for matching. Only skip the wait for
+// known families that keep tool speed. "claude-unknown" is a parser fallback.
+function mayOverrideTier(model) {
+  if (!concrete(model)) return true;
+  if (model.includes('/')) return !/^(?:anthropic|claude|google|gemini)\//i.test(model);
+  const id = bareModel(model).toLowerCase();
+  // Match the website's Bedrock prefix rule (BEDROCK_ANTHROPIC_PREFIX in pricing.ts).
+  if (/^(?:[a-z]+(?:-[a-z]+)?\.)?anthropic\.claude-/.test(id)) return false;
+  return id === 'claude-unknown' || !/^(?:claude|gemini)-/.test(id);
+}
+
+const reasoning = /:(?:none|minimal|low|medium|high|xhigh|max)(?:\+(?:none|minimal|low|medium|high|xhigh|max))*$/;
+const baseId = model => model.split('/').at(-1).replace(/\[1m\]/gi, '').replace(reasoning, '');
+
+function tierModel(entry, kind, row, rawStart, nativeStart, legacy) {
+  const m = entry.magpie;
+  let tool = m.rawModel || entry.model;
+  let tier = m.toolTier || (m.fast ? 'fast' : '');
+  if (m.fast) tool = tool.replace(/-fast$/, '');
+  const actual = row?.model === 'auto' ? row.served : row?.model;
+  const resolved = concrete(actual) && typeof row.provider === 'string' && row.provider;
+  const pi = kind === 'pi' && concrete(m.responseModel);
+  const target = pi ? m.responseModel : resolved ? actual : null;
+  // Only strip an unstructured suffix when the matched base confirms it.
+  // A real model such as grok-4-fast must keep its name.
+  if (target && baseId(tool) !== baseId(target)) {
+    const suffix = tool.match(/-(fast|priority|ultrafast|flex|batch)(?=:|$)/);
+    const plain = suffix && tool.replace(suffix[0], '');
+    if (plain && baseId(plain) === baseId(target)) {
+      tool = plain;
+      tier ||= suffix[1];
+    }
+  }
+  const model = !target || (!isGroup(tool) && baseId(tool) === baseId(target))
+    ? tool : 'magpie/' + (pi ? target : row.provider + '/' + target);
+  if (resolved && (!pi || baseId(target) === baseId(actual))) tier = row.confirmedTier ?? tier;
+  if (kind === 'codex' && tier === 'ultrafast' && (nativeStart == null || rawStart < nativeStart)) return legacy;
+  return tier && model !== 'unknown' && !model.endsWith('-' + tier) ? model + '-' + tier : model;
 }
 
 function archiveFiles(dir) {
@@ -81,14 +133,15 @@ function recentOffset(fd, size, since) {
  * has captured its snapshot. Each sealed segment is read once, followed by
  * the live tail. Only allow-listed accounting metadata survives each line.
  */
-export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = Date.now() } = {}) {
+export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCuts = new Map(), now = Date.now() } = {}) {
   const file = process.env.VIBE_USAGE_MAGPIE_TEST_FILE
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl');
   const archiveDir = join(dirname(file), 'usage-archive');
   const loaded = new Set();
   // Track only the live segment, not another index over the entire archive.
   let liveRows = new WeakSet();
-  const anonymousOpenCode = new Set();
+  const anonymousOpenCode = new Map();
+  const tierConflicts = new WeakSet();
   const responses = new Map();
   const conflictingResponses = new Set();
   const sessions = new Map();
@@ -98,8 +151,17 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = 
   let partial = false;
   let queue = Promise.resolve();
   let possibleChecked = false;
+  const signals = () => ({ sources: new Set(), pending: [], tooLong: [] });
   const ctx = {
-    startAt, failed: false, pending: [], bytesRead: 0, ledgerExists: undefined,
+    startAt, failed: false, bytesRead: 0, ledgerExists: undefined, tierCuts, ...signals(),
+    get incomplete() { return partial || this.failed; },
+    // All parsers observe the same ledger and cut, including changes made
+    // by discover(). Each writes only its own attribution decisions.
+    forParser({ trackLedgerWindows = false } = {}) {
+      const parser = Object.assign(Object.create(ctx), signals());
+      if (trackLedgerWindows) parser.ledgerWindowStarts = new Set();
+      return parser;
+    },
     discover(hasResponseModel = false) {
       let live;
       let archives = new Map();
@@ -142,12 +204,24 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = 
       }
       return unknown ? null : false;
     },
-    async attribute(entries, kind) {
+    async attribute(entries, kind, nativeStart = null) {
       const candidates = entries.filter(e => e.magpie);
       if (!candidates.length) return entries;
       // Claude already prepared this snapshot for bridge exclusion.
       if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
       const cut = magpieStartTime(ctx.startAt);
+      if (kind !== 'claude' || candidates.some(e => isGroup(e.model))) this.sources.add(candidates[0].source);
+      // A reset removed the old hashes. Identify dependent calls before
+      // attribution can replace a route name, even without a confirmed cut.
+      // Only Claude lacks a provider flag. Pi can resolve a reply locally.
+      if (this.ledgerWindowStarts) {
+        for (const e of candidates) {
+          if (kind === 'claude' && !isGroup(e.model)) continue;
+          // Without a cut even Pi would still emit the original group.
+          if (kind === 'pi' && cut !== null && concrete(e.magpie.responseModel)) continue;
+          this.ledgerWindowStarts.add(roundToHalfHour(e.timestamp).toISOString());
+        }
+      }
       if (cut === null || ctx.failed) return entries;
       // OpenCode has no response id: require a one-to-one match in both
       // directions, including two local messages competing for one ledger row.
@@ -164,22 +238,39 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = 
             || Math.abs(m.completed - row.completed) <= 2000);
         });
         matches.set(e, rows);
+        if (rows.length) this.sources.add(e.source);
         if (kind === 'opencode') for (const row of rows) claims.set(row, (claims.get(row) || 0) + 1);
       }
       return entries.map(e => {
-        if (!e.magpie || new Date(e.timestamp).getTime() < cut) return e;
+        if (!e.magpie) return e;
+        const time = new Date(e.timestamp).getTime();
+        if (time < cut) return e;
         const m = e.magpie;
         const piModel = kind === 'pi' && concrete(m.responseModel);
         const possible = matches.get(e);
         const rows = conflictingResponses.size ? possible.filter(row => !conflictingResponses.has(row.responseId)) : possible;
         const unique = rows.length === 1 && (kind !== 'opencode' || claims.get(rows[0]) === 1);
         const actual = piModel ? `magpie/${m.responseModel}` : unique ? ledgerModel(rows[0]) : null;
-        if (!actual && (kind !== 'claude' || isGroup(e.model))
-          && now - new Date(e.timestamp).getTime() <= 600_000) {
-          ctx.pending.push({ source: e.source, project: e.project,
-            bucketStart: new Date(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS).toISOString() });
+        const tierCut = tierCuts.get(e.source);
+        const raw = tierCut == null ? null : roundToHalfHour(e.timestamp).getTime();
+        const useTier = raw !== null && Math.floor(raw / HALF_HOUR_MS) * HALF_HOUR_MS >= tierCut;
+        if (now - time <= 600_000) {
+          const waitForModel = !actual && (kind !== 'claude' || isGroup(e.model));
+          // A concrete model can arrive before the ledger records its served tier.
+          const waitForTier = useTier && !unique && ctx.ledgerExists && !ctx.incomplete
+            && mayOverrideTier(piModel ? m.responseModel : e.model);
+          if (waitForModel || waitForTier) {
+            const window = raw ?? Math.floor(time / HALF_HOUR_MS) * HALF_HOUR_MS;
+            this.pending.push({ source: e.source, project: e.project, bucketStart: new Date(window).toISOString() });
+          }
         }
-        const model = attributedModel(e, actual, kind);
+        const legacy = attributedModel(e, actual, kind);
+        let model = legacy;
+        if (useTier) {
+          const match = unique && possible.length === 1 && !tierConflicts.has(rows[0]) ? rows[0] : null;
+          model = tierModel(e, kind, match, raw, nativeStart, legacy);
+          if (model.length > 100) this.tooLong.push({ source: e.source, bucketStart: new Date(raw).toISOString() });
+        }
         if (onArchiveMove && loaded.size && !piModel && possible.some(involvesArchive)) {
           if (model !== e.model) onArchiveMove(e, e.model, model);
           // A conflicting archive can undo a formerly unique match. Keep
@@ -287,12 +378,22 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = 
       input: row.in, output: row.out, cached: row.cache_read, written: row.cache_write,
       completed: time + (row.ms || 0),
     };
+    // Keep the legacy equality and archive-conflict rules byte-for-byte.
+    Object.defineProperty(record, 'confirmedTier', { value: servedTier(row) });
     // Use the response index itself for copy checks. One id can have
     // conflicting candidates, so only identical accounting records collapse.
     if (row.response_id) {
       const pool = responses.get(row.response_id);
       if (!pool) responses.set(row.response_id, [record]);
       else {
+        for (const prior of pool) {
+          if (prior.confirmedTier !== record.confirmedTier || tierConflicts.has(prior)
+            || prior.provider !== record.provider || prior.model !== record.model
+            || (prior.model === 'auto' && prior.served !== record.served)) {
+            tierConflicts.add(prior);
+            tierConflicts.add(record);
+          }
+        }
         if (pool.some(r => isDeepStrictEqual(r, record))) return;
         if (ledgerModel(pool[0]) !== ledgerModel(record)) conflictingResponses.add(row.response_id);
         pool.push(record);
@@ -300,8 +401,12 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, now = 
     } else {
       // OpenCode can still match by session, completion time and usage.
       const key = JSON.stringify(record);
-      if (anonymousOpenCode.has(key)) return;
-      anonymousOpenCode.add(key);
+      const prior = anonymousOpenCode.get(key);
+      if (prior) {
+        if (prior.confirmedTier !== record.confirmedTier) tierConflicts.add(prior);
+        return;
+      }
+      anonymousOpenCode.set(key, record);
     }
     if (!fromArchive && loaded.size) liveRows.add(record);
     if (row.agent === 'opencode' && row.session) {
