@@ -419,38 +419,48 @@ test('a skipped parser delays its own uploaded post-cut windows, a warning alone
   assert.equal(f.read('state.json').buckets[bucketKey(old)], bucketHash(grown[0]));
 });
 
-// Two rollouts contribute to the same half hour. Only the first call needs
-// the archive. The live-only view has either one combined row or two rows.
-async function codexUpgrade(t, { merge = false, direct = false, totals = [120, 120] } = {}) {
+async function codexFixture(t, { uploadProject = false, direct = false } = {}) {
   const f = fixture(t);
-  const { apiUrl, received, stored } = await server(t, f, { codexUltrafast: { startAt: T }, uploadProject: merge });
+  const { apiUrl, received, stored } = await server(t, f, { codexUltrafast: { startAt: T }, uploadProject });
   f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host', magpieStartAt: direct ? undefined : 'none' });
   const dir = join(f.env.CODEX_HOME, 'sessions');
   mkdirSync(dir, { recursive: true });
   const model = direct ? 'gpt-5' : 'group/lab';
   const restored = 'magpie/deepseek/deepseek-flash';
-  function rollout(id, timestamp, total) {
-    const file = join(dir, `rollout-${id}.jsonl`);
+  function record(id, timestamp, total) {
     const usage = { input_tokens: total - 2, output_tokens: 2, total_tokens: total };
+    return { type: 'token_usage_record', timestamp, payload: { response_id: id, usage, thread_token_usage: usage } };
+  }
+  function rollout(id, timestamp, total, parent) {
+    const file = join(dir, `rollout-${id}.jsonl`);
     writeFileSync(file, [
-      { type: 'session_meta', timestamp, payload: { id, cwd: '/fixture', model_provider: direct ? 'openai' : 'magpie' } },
+      { type: 'session_meta', timestamp, payload: { id, cwd: '/fixture', model_provider: direct ? 'openai' : 'magpie', forked_from_id: parent?.id } },
       { type: 'turn_context', timestamp, payload: { model } },
-      { type: 'token_usage_record', timestamp, payload: { response_id: id, usage, thread_token_usage: usage } },
+      ...(parent ? [record(parent.id, parent.timestamp ?? timestamp, parent.total)] : []),
+      record(id, timestamp, total),
     ].map(JSON.stringify).join('\n') + '\n');
     return file;
   }
-  const first = rollout('first', T, totals[0]);
-  const second = rollout('second', T, totals[1]);
   const ledger = (id, total, t = T) => JSON.stringify({ t, agent: 'codex', provider: 'deepseek', model: 'deepseek-flash',
     response_id: id, status: 200, in: total - 2, out: 2, cache_read: 0, cache_write: 0 }) + '\n';
-  if (!direct) writeFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, merge ? ledger('second', totals[1]) : '');
   const sync = (setup = '') => f.run(setup + restrict(['codex']) + `
     const { runSync } = await import('./src/sync.js');
     await runSync({ quiet: true, surface: 'daemon', throws: true });
   `);
+  const history = () => f.read('sync-history.json').entries.at(-1).tools.codex;
+  return { f, rollout, ledger, sync, received, stored, history, model, restored };
+}
+
+// Two rollouts contribute to the same half hour. Only the first call needs
+// the archive. The live-only view has either one combined row or two rows.
+async function codexUpgrade(t, { merge = false, direct = false, totals = [120, 120] } = {}) {
+  const { f, rollout, ledger, sync, received, stored, history, model, restored } =
+    await codexFixture(t, { uploadProject: merge, direct });
+  const first = rollout('first', T, totals[0]);
+  const second = rollout('second', T, totals[1]);
+  if (!direct) writeFileSync(f.env.VIBE_USAGE_MAGPIE_TEST_FILE, merge ? ledger('second', totals[1]) : '');
   const cloud = () => Object.fromEntries([...stored.values()].filter(b => b.bucketStart === T).map(b => [b.model, b.totalTokens]));
   const hashes = () => Object.fromEntries(Object.entries(f.read('state.json').buckets).filter(([key]) => key.endsWith('|' + T)));
-  const history = () => f.read('sync-history.json').entries.at(-1).tools.codex;
   await sync();
   const expected = merge ? { [model]: totals[0], [restored]: totals[1] } : { [model]: totals[0] + totals[1] };
   assert.deepEqual(cloud(), expected);
@@ -515,16 +525,17 @@ test('Codex archive merge stays at 240 across complete reads', async t => {
   await checkUpgrade();
 });
 
-const denyStat = file => `
+const denyRead = (file, method) => `
   import fs from 'node:fs';
   import { syncBuiltinESMExports } from 'node:module';
-  const stat = fs.statSync;
-  fs.statSync = (path, ...args) => {
+  const original = fs.${method};
+  fs.${method} = (path, ...args) => {
     if (path === ${JSON.stringify(file)}) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
-    return stat(path, ...args);
+    return original(path, ...args);
   };
   syncBuiltinESMExports();
 `;
+const denyStat = file => denyRead(file, 'statSync');
 const noDecoder = `
   import zlib from 'node:zlib';
   Object.defineProperty(zlib, 'createZstdDecompress', { value: undefined });
@@ -608,6 +619,93 @@ for (const [failure, direct] of [['decoder', false], ['stat', false], ['open', f
       chmodSync(first, 0o600);
     }
     if (!direct) await checkUpgrade();
+  });
+}
+
+for (const failure of ['compressed', 'absent', 'stat', 'replay-index']) {
+  test(`Codex without Magpie uploads the fork and recent usage when the parent is unavailable (${failure})`, async t => {
+    const { f, rollout, sync, received, history } = await codexFixture(t, { direct: true });
+    const forkAt = '2026-11-11T09:00:00.000Z';
+    const today = '2026-11-12T09:00:00.000Z';
+    const parent = rollout('parent', T, 3000);
+    await sync(); // Upload the parent and cache its header before the fork exists.
+    received.length = 0;
+    // The copied record retains its original timestamp. Even without a
+    // parent index it contributes to the same already-uploaded bucket.
+    rollout('fork', forkAt, 15, { id: 'parent', total: 3000, timestamp: T });
+    rollout('recent', today, 42);
+    const missingDecoder = failure === 'compressed' || failure === 'absent';
+    if (missingDecoder) {
+      // An unrelated compressed rollout must not block a fork whose parent
+      // is no longer on this machine.
+      const file = failure === 'compressed' ? parent : rollout('unrelated', T, 100);
+      const plain = readFileSync(file);
+      writeFileSync(file + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
+      rmSync(file);
+      if (failure === 'absent') rmSync(parent);
+    }
+    const setup = missingDecoder ? noDecoder : failure === 'stat' ? denyStat(parent) : denyRead(parent, 'createReadStream');
+    await sync(setup);
+    assert.equal(history().skipped, undefined);
+    if (missingDecoder) assert.equal(history().warnings.decoder_unavailable, 1);
+    const sent = () => received.flatMap(p => p.buckets ?? []).map(b => [b.bucketStart, b.totalTokens]).sort();
+    assert.deepEqual(sent(), [[forkAt, 15], [today, 42]]);
+    received.length = 0;
+    rollout('more', today, 18);
+    await sync(setup);
+    assert.equal(history().skipped, undefined);
+    assert.deepEqual(sent(), [[today, 60]]);
+    assert.equal(f.read('config.json').magpieStartAt, undefined);
+  });
+}
+
+for (const failure of ['decoder', 'stat', 'replay-index']) {
+  test(`Codex keeps 3,015 tokens across a parent ${failure} failure and recovery after rotation`, async t => {
+    const { f, rollout, ledger, sync, received, stored, history, restored } = await codexFixture(t);
+    const forkAt = '2026-11-11T09:00:00.000Z';
+    const today = '2026-11-12T09:05:00.000Z';
+    const parent = rollout('parent', T, 3000);
+    utimesSync(parent, new Date(T), new Date(T));
+    const live = f.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+    writeFileSync(live, ledger('parent', 3000));
+    // A collector that last saw the parent alone has its header but no replay
+    // index. Let a second, uncached sync upload the correct fork window.
+    if (failure === 'replay-index') await sync();
+    rollout('fork', forkAt, 15, { id: 'parent', total: 3000 });
+    appendFileSync(live, ledger('fork', 15, forkAt));
+    await sync('process.env.VIBE_USAGE_CODEX_CACHE = "0";');
+    const rows = () => [...stored.values()].map(b => [b.bucketStart, b.model, b.totalTokens]).sort();
+    assert.deepEqual(rows(), [[T, restored, 3000], [forkAt, restored, 15]]);
+    const before = f.read('state.json').buckets;
+    received.length = 0;
+
+    mkdirSync(join(f.root, 'usage-archive'));
+    writeFileSync(join(f.root, 'usage-archive', 'usage-000001.jsonl'), ledger('parent', 3000));
+    writeFileSync(live, ledger('fork', 15, forkAt));
+    const plain = readFileSync(parent);
+    if (failure === 'decoder') {
+      writeFileSync(parent + '.zst', zlib.zstdCompressSync?.(plain) ?? plain);
+      utimesSync(parent + '.zst', new Date(today), new Date(today));
+      rmSync(parent);
+    }
+    const setup = failure === 'decoder' ? noDecoder : failure === 'stat' ? denyStat(parent) : denyRead(parent, 'createReadStream');
+    await sync(setup + `Date.now = () => ${Date.parse(today)};`);
+    const failed = history();
+    const during = f.read('state.json').buckets;
+    if (failure === 'decoder' && !zlib.zstdCompressSync) {
+      // Node 20 can only recover once Codex restores the plain rollout.
+      writeFileSync(parent, plain);
+      rmSync(parent + '.zst');
+    }
+    await sync();
+    assert.equal([...stored.values()].reduce((sum, b) => sum + b.totalTokens, 0), 3015);
+    assert.deepEqual(rows(), [[T, restored, 3000], [forkAt, restored, 15]]);
+    assert.equal(failed.skipped, true);
+    assert.equal(failed.warnings[failure === 'decoder' ? 'decoder_unavailable' : 'read_failed'], 1);
+    assert.deepEqual(during, before);
+    assert.equal(history().skipped, undefined);
+    assert.equal(history().buckets, 2);
+    assert.deepEqual(received.flatMap(p => p.buckets ?? []), []);
   });
 }
 

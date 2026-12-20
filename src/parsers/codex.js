@@ -1781,7 +1781,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // read only through the first session_meta so ordinary sessions can avoid
   // the former all-files replay-index pass.
   const candidatesById = new Map();
-  let deniedHeader = false;
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const reusableHeader = file.cache?.header || (file.appendTail ? file.priorCache?.header : null);
@@ -1796,10 +1795,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         updateFileCache(file, { header: file.header });
       } catch (err) {
         if (isZstdDecodeError(err)) return undecodableRollout(err);
-        if (omitColdRollout(file, err)) {
-          deniedHeader = true;
-          continue;
-        }
+        if (omitColdRollout(file, err)) continue;
         // An unreadable header may hide another segment of a known session.
         // Never upload the remaining readable segment as its complete total.
         return {
@@ -1821,7 +1817,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     }
   }
 
-  if (deniedHeader) files = files.filter(file => file.header);
+  const missingHeaders = discovery.undecodable > 0 || discovery.readFailedThroughMs !== -Infinity;
+  if (missingHeaders) files = files.filter(file => file.header);
   const duplicateIds = new Set(
     [...candidatesById].filter(([, candidates]) => candidates.length > 1).map(([id]) => id)
   );
@@ -1831,9 +1828,16 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       || (file.header?.isSubagent ? file.header.parentThreadId : null);
     if (parentId) referencedParentIds.add(parentId);
   }
-  // An unreadable parent can affect a much newer window: forks replay the
-  // parent's usage at fork time. Retain the original skip in that case.
-  if (deniedHeader && [...referencedParentIds].some(id => !candidatesById.has(id))) {
+  // A fork can replay usage after the parent's mtime, beyond the windows
+  // protected by incompleteThroughMs. Without a Magpie cut, no model can
+  // be reassigned, so keep syncing the readable files.
+  const shouldSkipForParent = header => {
+    if (magpie?.startAt === undefined) return false;
+    if (header?.sessionId) return referencedParentIds.has(header.sessionId);
+    // Without a header the missing file could be any unresolved parent.
+    return [...referencedParentIds].some(id => !candidatesById.has(id));
+  };
+  if (missingHeaders && shouldSkipForParent()) {
     return { buckets: [], sessions: [], skipped: true };
   }
 
@@ -2068,6 +2072,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             };
           }
           noteReadFailure(latestUsage(file.compressed, file.signature.mtimeMs));
+          if (shouldSkipForParent(header)) return { buckets: [], sessions: [], skipped: true };
           indexDone.add(file.filePath);
           continue;
         }
