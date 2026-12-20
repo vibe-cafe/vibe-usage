@@ -220,7 +220,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
       // 2026-09-26) under-billed every Claude/Anthropic run through OpenCode.
       cacheCreation5mTokens: tokens.cache?.write || 0 });
   }
-  const result = { buckets: aggregateToBuckets(magpie ? magpie.attribute(entries, 'opencode') : entries), sessions: extractSessions(events) };
+  const result = { buckets: aggregateToBuckets(magpie ? await magpie.attribute(entries, 'opencode') : entries), sessions: extractSessions(events) };
   const magpieStable = !magpie || (!magpie.failed && (magpie.pending?.length ?? 0) === magpiePendingBefore);
   if (manifest && magpieStable) saveSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest, result);
   return result;

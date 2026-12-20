@@ -835,16 +835,22 @@ export async function parse({ extraRoots = [], magpie } = {}) {
 
   // Read the ledger after all transcript snapshots. A bridge match excludes
   // both tracks of the entire physical session, before cross-copy selection.
-  if (ctx.collectMagpie && parsedSessions.length) magpie.prepare();
+  if (ctx.collectMagpie && parsedSessions.length) await magpie.prepare();
+  // Bridge exclusion also covers sessions and pre-cut tokens. The upload
+  // window guard alone cannot protect those when evidence is incomplete.
+  let held = false;
   for (const parsed of parsedSessions) {
-    if (ctx.collectMagpie && magpie.isBridge(parsed.requestIds)) continue;
+    const bridge = ctx.collectMagpie && magpie.isBridge(parsed.requestIds);
+    if (bridge === null) held = true;
+    if (bridge !== false) continue;
     if (parsed.session) ctx.sessions.push(parsed.session);
     if (parsed.usageEntries) mergeUsageEntries(ctx, parsed.usageEntries);
   }
+  if (held) addWarning(ctx, 'Claude Code: Magpie 账本读取失败或末行不完整，暂缓上传无法核对桥接的会话，请检查账本和归档后重试。');
   const entries = [...iterateUsageEntries(ctx)];
 
   const result = {
-    buckets: aggregateToBuckets(ctx.collectMagpie ? magpie.attribute(entries, 'claude') : entries),
+    buckets: aggregateToBuckets(ctx.collectMagpie ? await magpie.attribute(entries, 'claude') : entries),
     sessions: ctx.sessions,
     ...(ctx.incomplete ? { skipped: true } : {}),
     ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),

@@ -3,9 +3,11 @@
  *
  * Every parser exports an async parse() returning either
  *   { buckets: object[], sessions: object[], skipped?: boolean, warnings?: string[], indexing?: object,
- *     info?: object }
+ *     incompleteThroughMs?: number, info?: object }
  * or a legacy bare buckets array. `info` is optional local diagnostics (for
  * example Cursor's signed-in account and newest event); it is never uploaded.
+ * `incompleteThroughMs` is a local-only inclusive upper bound on missing
+ * usage from a best-effort read (Infinity if unknown). Omit on a complete read.
  *
  * buckets entries are the aggregateToBuckets() output shape
  * ({ source, model, project, hostname?, bucketStart, inputTokens, ... }).
@@ -21,7 +23,7 @@
  *
  * @param {string} source registry key
  * @param {unknown} result raw return value
- * @returns {{ buckets: object[], sessions: object[], skipped: boolean, warnings: string[], indexing?: object }}
+ * @returns {{ buckets: object[], sessions: object[], skipped: boolean, warnings: string[], indexing?: object, incompleteThroughMs?: number }}
  */
 export function normalizeParserResult(source, result) {
   const buckets = Array.isArray(result) ? result : result?.buckets;
@@ -53,6 +55,7 @@ export function normalizeParserResult(source, result) {
     skipped: result?.skipped === true,
     warnings,
     ...(result?.indexing ? { indexing: result.indexing } : {}),
+    ...(result?.incompleteThroughMs != null ? { incompleteThroughMs: result.incompleteThroughMs } : {}),
     ...(result?.info && typeof result.info === 'object' ? { info: result.info } : {}),
   };
 }
