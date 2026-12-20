@@ -43,7 +43,7 @@ function archiveFlip(oldKeys, current, uploaded, moves) {
 // Apply after hostname/privacy mapping. Only whole token windows are withheld;
 // session identities do not depend on model attribution.
 export function planMagpieMigration(buckets, state, {
-  startAt, failed = false, pending = [], archiveMoves, incompleteThrough, replayWindows = [],
+  startAt, failed = false, pending = [], archiveMoves, incompleteThrough, replayWindows = [], guardedSources,
 } = {}) {
   const start = magpieStartTime(startAt);
   const afterCut = (coord, throughMs = Infinity) => {
@@ -61,7 +61,7 @@ export function planMagpieMigration(buckets, state, {
   }
   for (const key of Object.keys(state.buckets)) {
     const b = splitKey(key);
-    if (!MAGPIE_SOURCES.has(b.source)) continue;
+    if (!MAGPIE_SOURCES.has(b.source) || guardedSources?.has(b.source)) continue;
     const coord = coordinate(b);
     if (!previous.has(coord)) previous.set(coord, new Set());
     previous.get(coord).add(key);
@@ -91,8 +91,9 @@ export function planMagpieMigration(buckets, state, {
       held.set(coord, '模型归属发生翻转；请恢复本机账本、检查 XDG_CONFIG_HOME，并升级所有采集器后重启后台服务');
     }
   }
-  for (const b of pending) held.set(coordinate(b), '最近 10 分钟的请求尚未与账本配对；请等待下次同步');
+  for (const b of pending) if (!guardedSources?.has(b.source)) held.set(coordinate(b), '最近 10 分钟的请求尚未与账本配对；请等待下次同步');
   for (const b of replayWindows) {
+    if (guardedSources?.has(b.source)) continue;
     held.set(coordinate(b), 'Codex 分支或子代理无法核对父会话；父会话可读后再同步');
   }
   if (failed && start !== null) {

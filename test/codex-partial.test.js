@@ -101,12 +101,12 @@ function machine() {
   return {
     homes,
     file,
-    async run(budget, { extraRoots = false } = {}) {
+    async run(budget, { extraRoots = false, magpie } = {}) {
       env(budget);
       const startedAt = clock.now;
       clock.charging = true;
       try {
-        const result = await parse(options(extraRoots));
+        const result = await parse({ ...options(extraRoots), magpie });
         return { result, elapsedMs: clock.now - startedAt };
       } finally {
         clock.charging = false;
@@ -203,6 +203,23 @@ test('a group with a compressed copy not compared yet waits; the other sessions 
   assert.equal(second.result.cache.filesRead, 1);
   assert.deepEqual(view(second.result), view(await m.uncached({ extraRoots: true })));
   assert.deepEqual(view(second.result), view(before.result));
+});
+
+test('no claim of complete windows from a pending file mtime even if it looks a month old', async () => {
+  const m = machine();
+  const old = m.file('codex', 'rollout-b-old.jsonl');
+  const now = '2026-07-18T10:05:00.000Z';
+  writeFileSync(m.file('codex', 'rollout-a-active.jsonl'), active([tokenCount(now, 40, 41)]));
+  writeFileSync(old, jsonl([sessionMeta(now, 'other'), tokenCount(now, 60, 61)]));
+  const monthAgo = (clock.now - 30 * 24 * 3600e3) / 1000;
+  fs.utimesSync(old, monthAgo, monthAgo);
+  const magpie = { tierCuts: new Map([['codex', 0]]), attribute: rows => rows };
+  const { result } = await m.run(30, { magpie });
+  assert.equal(input(result), 40);
+  assert.equal(result.windowCoverage.completeAfterMs, Infinity);
+  const ready = await m.run(100, { magpie });
+  assert.equal(input(ready.result), 100);
+  assert.equal(ready.result.windowCoverage, undefined);
 });
 
 test('a run that cannot read every header is still skipped', async () => {

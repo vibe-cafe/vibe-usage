@@ -812,16 +812,15 @@ function manifestRecord(cache, signature, src, boundaryParent, filePath, withDig
 /**
  * Whether a manifest record stands for what the lookup would find for this
  * exact file state. This version's: a summary, or (a file) a header and an
- * index -- startingCache() stops at either. An older version's: only a whole
- * version-6 entry (olderEntryRecordable()), under the same rules olderEntryFor()
- * applies; a version-5 entry is never served from the manifest.
+ * index -- startingCache() stops at either. An older version's record must
+ * contain a complete native-only v9 result, as in olderEntryFor().
  */
 function manifestRecordUsable(record, signature, cacheOptions, ultrafastStartMs, { group = false } = {}) {
   if (!record || !signatureMatches(record.signature, signature)) return false;
   if (record.src === CODEX_PARSER_ALGORITHM_VERSION) {
     return !!record.result || (!group && !!record.header && !!record.index);
   }
-  return !!record.result && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
+  return record.result?.magpieEntries?.length === 0 && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
     && summaryMatchesCut(record.result, ultrafastStartMs);
 }
 
@@ -1273,6 +1272,7 @@ async function parseSessionFile(filePath, snapshotSize, fm, boundary, {
         // Keep raw attribution in both summary and append caches. The cut and
         // ledger are evaluated only after all cached/raw results are assembled.
         magpieEntries.push({ ...entry, magpie: { responseId: payload.response_id,
+          rawModel, toolTier: isUltrafast || model !== rawModel ? effectiveTier : null,
           counts: [usage.input_tokens || 0, usage.output_tokens || 0, cachedInput] } });
       } else if (isUltrafast && model !== 'unknown') ultrafastEntries.push(entry);
       else entries.push(entry);
@@ -1491,7 +1491,8 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  for (const entry of magpie ? await magpie.attribute(magpieEntries, 'codex') : magpieEntries) entries.push(entry);
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs) : magpieEntries;
+  for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
 
@@ -1818,6 +1819,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         };
       }
     }
+    if (file.header.modelProvider === 'magpie') magpie?.sources?.add('codex');
     if (file.header.sessionId) {
       if (!candidatesById.has(file.header.sessionId)) candidatesById.set(file.header.sessionId, []);
       candidatesById.get(file.header.sessionId).push(file);
@@ -2386,10 +2388,28 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // Rollouts whose session waits for the next run, of all physical rollouts.
   const physical = files.filter(file => !file.members);
   const waiting = physical.filter(file => pendingPaths.has(file.filePath)
-    || (file.header?.sessionId && pendingIds.has(file.header.sessionId))).length;
+    || (file.header?.sessionId && pendingIds.has(file.header.sessionId)));
+  // A replay index runs on a monotonic timeline. Its last token time
+  // bounds the original times from above, even if copied records moved
+  // forward. A header, slim index, or file mtime cannot prove that bound.
+  // Check every physical member, including pending groups and children.
+  if (magpie?.tierCuts?.has('codex')) {
+    let latest = -Infinity;
+    for (const file of waiting) {
+      const index = indexMeta.get(file.filePath);
+      if (!Array.isArray(index?.tokenTimes) || index.rawTokenCount !== index.tokenTimes.length) {
+        latest = Infinity;
+        break;
+      }
+      if (!index.rawTokenCount) continue;
+      const last = index.tokenTimes.at(-1);
+      latest = Number.isFinite(last) ? Math.max(latest, last) : Infinity;
+    }
+    merged.windowCoverage = { completeAfterMs: waiting.length ? latest : Infinity };
+  }
   return {
     ...merged,
-    indexing: { phase: pendingPhase, completed: physical.length - waiting, total: physical.length },
+    indexing: { phase: pendingPhase, completed: physical.length - waiting.length, total: physical.length },
   };
 }
 

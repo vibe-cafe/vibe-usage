@@ -1,0 +1,259 @@
+import { createHash } from 'node:crypto';
+import { HALF_HOUR_MS, splitBucketKey } from './cut-start.js';
+import { MAGPIE_SOURCES, magpieStartTime } from './magpie-migration.js';
+import { bucketHash, bucketKey } from './state.js';
+
+const AG = 'ag-call-v1';
+const MG = 'mg-tier-v2';
+export const guardSource = source => source === 'antigravity' || MAGPIE_SOURCES.has(source);
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const iso = (value, interval) => typeof value === 'string' && count(Date.parse(value))
+  && Date.parse(value) % interval === 0 && new Date(value).toISOString() === value;
+const validText = s => typeof s === 'string' && s.trim() && !s.includes('\0') && Buffer.from(s).toString() === s;
+const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const windowTime = start => Math.floor(Date.parse(start) / HALF_HOUR_MS) * HALF_HOUR_MS;
+export const windowKey = b => b.source + '|' + windowTime(b.bucketStart);
+
+// Only this sync's settings answer can activate the algorithms. An absent
+// capability is the old protocol. A broken v1 answer is not a legacy server.
+export function readWindowSettings(settings, host) {
+  const raw = settings?.windowGuard;
+  if (raw == null) return null;
+  const hostname = String(host || 'unknown').slice(0, 200);
+  const valid = raw.version === 1 && raw.hostname === hostname && validText(hostname)
+    && count(raw.resetGeneration) && typeof raw.enrollmentEnabled === 'boolean';
+  const scopes = new Map();
+  const blocked = new Map();
+  const tierCuts = new Map();
+  for (const source of ['antigravity', ...MAGPIE_SOURCES]) {
+    const ag = source === 'antigravity';
+    const item = ag ? raw.antigravity : raw.magpie?.sources?.[source];
+    const rule = ag ? AG : MG;
+    const enabled = ag ? item?.enabled : item?.startAt != null;
+    if (!valid || !item || (ag ? item.rule !== AG || typeof enabled !== 'boolean'
+      : raw.magpie.rule !== MG || (!enabled && item.startAt !== null))) {
+      blocked.set(source, 'invalid_settings');
+      continue;
+    }
+    if (!enabled && !raw.enrollmentEnabled) {
+      blocked.set(source, 'enrollment_paused');
+      continue;
+    }
+    const scope = { source, rule, action: enabled ? 'check' : 'enroll' };
+    if (!ag) {
+      scope.startAt = enabled ? item.startAt : item.candidateStartAt;
+      if (!iso(scope.startAt, HALF_HOUR_MS)) {
+        blocked.set(source, 'invalid_settings');
+        continue;
+      }
+      tierCuts.set(source, Date.parse(scope.startAt));
+    }
+    scopes.set(source, scope);
+  }
+  return { hostname, resetGeneration: raw.resetGeneration, uploadProject: settings.uploadProject,
+    scopes, blocked, tierCuts, valid };
+}
+
+export function digestWindow(rows) {
+  const sorted = Array.from(rows, row => ({ row, project: Buffer.from(row[0]), model: Buffer.from(row[1]) }));
+  sorted.sort((a, b) => a.project.compare(b.project) || a.model.compare(b.model));
+  return sha(sorted.map(item => item.row));
+}
+
+function wireRow(b) {
+  if (!validText(b.model)) return null;
+  const model = b.model.replace(/#billing=(?:api|subscription)$/i, '');
+  const values = [b.inputTokens, b.outputTokens, b.cachedInputTokens, b.reasoningOutputTokens,
+    b.cacheCreation5mTokens, b.cacheCreation1hTokens].map(n => n ?? 0);
+  if (!validText(b.project) || b.project.length > 200 || !validText(model) || model.length > 100
+    || (b.source === 'codex' && model.trim().toLowerCase() === 'unknown')
+    || !values.every(count) || !values.some(Boolean)) return null;
+  return [b.project, model, ...values];
+}
+
+// Input is already aggregated under the upload privacy choice. Several raw
+// quarter-hour starts can map to one DB key. Re-send every component of a
+// merged key if any changes, never prove just the changed part.
+function prepareWindow(unit, guard, state) {
+  const { source, time, rows, old, hashes } = unit;
+  const scope = guard.scopes.get(source);
+  const format = source === 'antigravity' ? AG : time < guard.tierCuts.get(source) ? 'mg-legacy' : MG;
+  const parts = new Map();
+  const complete = new Map();
+  for (const b of rows) {
+    if (!iso(b.bucketStart, HALF_HOUR_MS / 2) || String(b.hostname).slice(0, 200) !== guard.hostname) return 'invalid_window';
+    const row = wireRow(b);
+    if (!row) return 'invalid_window';
+    if (!parts.has(b.bucketStart)) parts.set(b.bucketStart, new Map());
+    const part = parts.get(b.bucketStart);
+    const key = JSON.stringify(row.slice(0, 2));
+    if (part.has(key)) return 'invalid_window';
+    part.set(key, { row, changed: hashes.get(bucketKey(b)) !== state.buckets[bucketKey(b)] });
+    const sum = complete.get(key) ?? [row[0], row[1], 0, 0, 0, 0, 0, 0];
+    for (let i = 2; i < 8; i++) {
+      sum[i] += row[i];
+      if (!count(sum[i])) return 'invalid_window';
+    }
+    complete.set(key, sum);
+  }
+  const targetSha256 = digestWindow(complete.values());
+  const retry = state.windowRetries?.[unit.retryKey];
+  const full = retry?.mode === 'full' || parts.size > 1 || old.some(k => !hashes.has(k)
+    && !parts.has(splitBucketKey(k).bucketStart));
+  unit.scope = scope;
+  unit.windows = [];
+  unit.size = 0;
+  for (const [bucketStart, part] of parts) {
+    const changed = [...part.values()].filter(item => full || item.changed).map(item => item.row);
+    unit.size += changed.length;
+    unit.windows.push({ source, bucketStart, format, rowCount: complete.size, targetSha256, changed });
+  }
+  if (unit.size > 1000) return 'window_too_large';
+}
+
+// Partition *before* the local migration guard. A server comparison replaces
+// guesses about redistribution, never the requirement of a complete read.
+export function planWindows(buckets, state, guard, { host, magpie, incomplete, replayWindows, rebuildMagpie }) {
+  const plan = { ordinary: buckets, sources: new Set(), preserve: new Set(), send: [], held: [], retriesPruned: false };
+  if (!guard) return plan;
+  const candidates = new Set(magpie.sources);
+  const priorKeys = Object.keys(state.buckets);
+  for (const key of priorKeys) {
+    if (!key.includes('|magpie/')) continue;
+    const b = splitBucketKey(key);
+    if (b.hostname === host && b.model.startsWith('magpie/')) candidates.add(b.source);
+  }
+  for (const b of buckets) if (typeof b.model === 'string' && b.model.startsWith('magpie/')) candidates.add(b.source);
+  for (const source of ['antigravity', ...MAGPIE_SOURCES]) {
+    if (source === 'antigravity' || guard.scopes.get(source)?.action === 'check' || candidates.has(source)
+      || guard.blocked.get(source) === 'invalid_settings') plan.sources.add(source);
+  }
+  const units = new Map();
+  function get(b) {
+    const key = windowKey(b);
+    if (!units.has(key)) units.set(key, { key, source: b.source, time: windowTime(b.bucketStart),
+      rows: [], hashes: new Map(), old: [] });
+    return units.get(key);
+  }
+  plan.ordinary = [];
+  for (const b of buckets) {
+    if (!plan.sources.has(b.source)) { plan.ordinary.push(b); continue; }
+    const unit = get(b);
+    unit.rows.push(b);
+    unit.hashes.set(bucketKey(b), bucketHash(b));
+  }
+  for (const key of priorKeys) {
+    if (!plan.sources.has(key.slice(0, key.indexOf('|')))) continue;
+    const b = splitBucketKey(key);
+    if (b.hostname === host) get(b).old.push(key);
+  }
+  for (const [items, code] of [[magpie.pending, 'ledger_pending'], [replayWindows, 'incomplete_read'],
+    [magpie.tooLong, 'model_too_long']]) {
+    for (const b of items) if (plan.sources.has(b.source)) get(b).code = code;
+  }
+  const localStart = magpieStartTime(magpie.startAt);
+  for (const unit of units.values()) {
+    const { source, time, rows, hashes, old } = unit;
+    const coverage = incomplete.get(source);
+    const needsLedger = source !== 'antigravity' && localStart !== null && time + HALF_HOUR_MS > localStart;
+    const missing = rebuildMagpie && !magpie.ledgerExists;
+    let code = unit.code;
+    if (coverage && !(time > coverage.completeAfterMs)) code = coverage.code;
+    const ledgerBlocked = needsLedger && (magpie.incomplete || missing);
+    if (ledgerBlocked) code = 'ledger_unavailable';
+    if (!rows.length && !code) {
+      // Fully vanished, ordinary liveness pruning. A digest is a hint
+      // only and should not outlive the corresponding local hashes.
+      if (state.windowRetries) {
+        const retryKey = sha([guard.hostname, source, time]);
+        if (Object.hasOwn(state.windowRetries, retryKey)) {
+          delete state.windowRetries[retryKey];
+          plan.retriesPruned = true;
+        }
+      }
+      continue;
+    }
+    for (const key of old) plan.preserve.add(key);
+    const dirty = old.length !== hashes.size || [...hashes].some(([k, h]) => state.buckets[k] !== h);
+    if (!unit.code && !dirty && !ledgerBlocked) continue;
+    code ||= guard.blocked.get(source);
+    if (!code) {
+      unit.retryKey = sha([guard.hostname, source, time]);
+      code = prepareWindow(unit, guard, state);
+    }
+    if (code) plan.held.push({ ...unit, code });
+    else plan.send.push(unit);
+  }
+  return plan;
+}
+
+const statuses = {
+  accepted: ['applied', 'already_current'],
+  held: ['row_regression', 'retained_rows', 'missing_base', 'snapshot_mismatch', 'cut_changed',
+    'privacy_changed', 'reset_changed', 'enrollment_paused'],
+  rejected: ['rule_mismatch', 'codex_ultrafast_cut', 'invalid_window', 'implausible', 'future_window'],
+};
+export const windowReasons = new Set([...statuses.held, ...statuses.rejected, 'invalid_settings', 'ledger_pending',
+  'ledger_unavailable', 'indexing', 'incomplete_read', 'model_too_long', 'invalid_receipt', 'window_guard_required',
+  'unsupported_window_guard_version', 'invalid_window_guard', 'window_too_large', 'upload_failed']);
+
+// Validate the envelope and every id before trusting even the first success.
+// A coalesced DB window gets one decision, with writes charged to its first id.
+export function receipts(request, reply) {
+  if (reply?.version !== 1 || !count(reply.resetGeneration) || !Array.isArray(reply.scopes)
+    || reply.scopes.length !== request.scopes.length || !Array.isArray(reply.windows)
+    || reply.windows.length !== request.windows.length) return null;
+  const scopes = new Map(request.scopes.map(s => [s.source, s]));
+  const enabled = new Set();
+  for (const scope of reply.scopes) {
+    const sent = scopes.get(scope?.source);
+    if (!sent || sent.rule !== scope.rule) return null;
+    scopes.delete(scope.source);
+    if (scope.rule === AG) {
+      if (typeof scope.enabled !== 'boolean') return null;
+      if (scope.enabled) enabled.add(scope.source);
+    } else {
+      if (scope.startAt !== null && !iso(scope.startAt, HALF_HOUR_MS)) return null;
+      if (scope.candidateStartAt !== undefined && !iso(scope.candidateStartAt, HALF_HOUR_MS)) return null;
+      if (scope.startAt === sent.startAt) enabled.add(scope.source);
+    }
+  }
+  const byId = new Map();
+  for (const r of reply.windows) {
+    if (!count(r?.id) || byId.has(r.id) || !count(r.written) || typeof r.status !== 'string'
+      || !Object.hasOwn(statuses, r.status) || !statuses[r.status].includes(r.code)
+      || (r.code !== 'applied' && r.written !== 0)
+      || (reply.resetGeneration !== request.resetGeneration && r.code !== 'reset_changed')) return null;
+    byId.set(r.id, r);
+  }
+  const grouped = new Map();
+  for (const window of request.windows) {
+    const r = byId.get(window.id);
+    if (!r || (r.status === 'accepted' && !enabled.has(window.source))) return null;
+    const key = windowKey(window);
+    const first = grouped.get(key);
+    if (first && (first.code !== r.code || r.written !== 0)) return null;
+    if (!first) grouped.set(key, { status: r.status, code: r.code, written: r.written, size: 0 });
+    grouped.get(key).size += window.changed.length;
+  }
+  for (const r of grouped.values()) if (r.code === 'applied' && (!r.written || r.written > r.size)) return null;
+  return grouped;
+}
+
+export function commitWindow(state, unit, decision) {
+  if (decision.status === 'accepted') {
+    for (const k of unit.old) delete state.buckets[k];
+    for (const [k, h] of unit.hashes) state.buckets[k] = h;
+    if (state.windowRetries) delete state.windowRetries[unit.retryKey];
+    return true;
+  }
+  if (['missing_base', 'snapshot_mismatch'].includes(decision.code)) {
+    const retries = state.windowRetries ??= {};
+    const targetSha256 = unit.windows[0].targetSha256;
+    // No extra request. Try one complete snapshot on the next regular run.
+    const mode = retries[unit.retryKey]?.targetSha256 === targetSha256 ? 'conflict' : 'full';
+    retries[unit.retryKey] = { targetSha256, mode };
+    return true;
+  }
+  return false;
+}

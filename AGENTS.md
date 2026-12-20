@@ -67,6 +67,8 @@ vibe-usage/
 │   ├── workbuddy-roots.js     # WorkBuddy default and fixture/relocation roots
 │   ├── tools.js               # TOOLS[] registry + detectInstalledTools()
 │   ├── sync.js                # Orchestrator: parse all → diff vs state → batch upload only new/changed
+│   ├── window-guard.js        # Server scopes, canonical UTC half hours, proof and receipt validation
+│   ├── window-guard-batches.js # Whole-window packing with row, id and wire-size limits
 │   ├── sync-history.js        # ~/.vibe-usage/sync-history.json: last 10 syncs, whitelist fields + fixed codes only (local diagnostics)
 │   ├── warning-codes.js       # Closed warning-code vocabulary + classifyWarning(): free-text parser warnings → fixed codes
 │   ├── magpie-migration.js     # Magpie half-hour cut selection and whole-window upload guards
@@ -374,6 +376,83 @@ Coverage: `test/quota-system-proxy.test.js` (each of the three in a child proces
 | Known, not handled | Windows proxies handed out only by WPAD ("Automatically detect settings") still read as none (each round's detection would cost time and a `wpad` lookup). `npx --yes @vibe-cafe/vibe-usage@latest` at service start uses npm's own proxy settings. `grok` / `agy` started in a terminal still follow only proxy variables (#260's plan). **The keyword rewrite was approved 2026-12-16 by the maintainer (Hogan)** (plan addendum 「补充：SOCKS5 / HTTPS 关键字改写」; it adds the CLI reading the PAC script on Windows and a loopback listener there). Without it, `SOCKS5 <proxy>; DIRECT` answered DIRECT and a terminal ZCode read went direct with its key (Claude Fable, end to end on macOS 27.0.1); the alternative, reading DIRECT as unsure whenever the script names those keywords, would pause every domestic host and our server under gfwlist-style PACs. Not covered: keywords a script builds at run time (`"SOCKS" + "5 "`, character codes) are not rewritten and keep the system's answer; a quote inside a regular expression the scanner takes for a division can shift what it reads as a literal (it reads `/` after `)`, `]`, a name or a number as division, as JavaScript does). The Windows app's same gap is vibe-usage-windows#205; the same rule and cases apply there. An inline macOS PAC script (`ProxyAutoConfigJavaScript`) is unreadable. WinHTTP keeps a PAC script it read for a while per address (found on CI: a changed script behind the same address was answered from the old one); since the keyword rewrite every call hands WinHTTP its copy at a new loopback address, so the CLI always evaluates the script as it is now. A Windows PAC address kept only in the `DefaultConnectionSettings` binary, without an `AutoConfigURL` value, reads as no PAC (finding it would cost every Windows user a process per sync). Not verified: the evaluator inside a launchd / Task Scheduler service process (only in the same user session), x64 Windows timing, enterprise security software reacting to PowerShell's compile; a macOS system setting with a real PAC address end to end (tests hand it over through the hook). |
 
 Coverage: `test/server-system-proxy.test.js` -- in child processes set up as `run()` sets itself up, against a local HTTPS server reachable only through stand-in CONNECT / SOCKS5 proxies: settings, the Ultrafast registration, ingest, `summary` and `doctor --json`'s two probes through a macOS HTTPS / SOCKS and a Windows one-address system proxy; automatic discovery, unreadable settings, #265's empty answer and a PAC nothing serves sending nothing (`proxy_unresolved`, the stderr line, state untouched, `summary` naming the reason), then the next sync uploading everything once and a quiet sync nothing; a proxy not running failing without a request; `HTTPS_PROXY` winning; on macOS and Windows CI the system's own PAC evaluation (a loopback PAC server answering `PROXY …; DIRECT` and SOCKS-only, a broken script stopping) and a ZCode quota read following the PAC answer; on macOS the real evaluator in process over a `file://` script (proxy, SOCKS, DIRECT, `isPlainHostName`, broken, empty, missing); the evaluator's first-answer rules with an injected system call; `setupSystemProxy()` off for variables, apps and Linux, Bun refusing a proxied route; `status` and `doctor --json` naming the reason; two syncs in one process (settings read again; a failed tunnel kept as the round's trouble); the background loop's delays (1, 2, 5 minutes, then 30, reset by a success, a server error waiting 30); a refused CONNECT as `EPROXY` / `network_failed`; direct connections kept and tunnels not, a new round closing them; each address asked once per round and, on macOS, the script read once; the keyword rewrite (`SOCKS5`, lowercase `socks5`, `HTTPS`, an address named both ways, `https:` untouched) and, on macOS and Windows CI, the system's own evaluation of one shared set of cases (`SOCKS5 a; DIRECT`, `SOCKS5 a; SOCKS a; DIRECT`, `HTTPS a:443; DIRECT`, an address named both ways, `https:` in the script, a script missing, over 1 MiB, or not answered within 3 s), a ZCode quota read under `SOCKS5 <proxy>; DIRECT` going through the proxy, and on Windows the loopback listener closed once the call is over. Disabling the global route fails four of its cases, disabling PAC evaluation three. `test/cli.test.js` pins `VIBE_USAGE_SYSTEM_PROXY=0` (its `status` reaches the configured server). The #218 / #260 PAC cases still stop where the PAC address serves nothing.
+
+**Approved 2026-12-20 by Hogan — Antigravity per-call attribution, Magpie served tiers and windowGuard v1 (vibe-cafe#696).**
+
+Ingest normally retains missing keys and never decreases a row. Renaming a
+call can therefore double-count tokens even when the original row survives.
+For participants, the server now compares the simulated post-upsert distribution
+with the complete local half hour and either confirms it or leaves it unchanged.
+This supersedes the earlier local flip heuristic only for participating sources
+on v1. Preserve the local migration rules above for legacy servers.
+
+- `fetchSettings` adds `windowGuard=1` alongside the upload hostname. Use only
+  that sync's v1 answer. No local server cuts. Absent capability (including a
+  cached privacy answer) uses the legacy parsers and #282 guards. The existing
+  missing native Ultrafast answer still holds Codex. Invalid v1 settings,
+  paused enrollment or missing candidates never authorize guessed cuts.
+- Antigravity uses `ag-call-v1` across all history on enrollment or check.
+  Merge the same identities as before, retain the richest usage and use all
+  model evidence from that call only. Prefer display, response, step, then
+  confirmed numeric IDs. Ignore placeholders. Conflicts at the winning level
+  and unresolved identities produce `unknown` with tokens intact. A separately
+  identified retry has its own evidence. File cache 2 isolates these names
+  from legacy cache 1. The .pb path and session and activity rules stay intact.
+- Enroll `mg-tier-v2:<source>` per device only for a Magpie participant. Use
+  the server's candidate on enroll, registered start on check, including when
+  the ledger disappears. Both sides are guarded. Before the local cut keep tool
+  attribution. Before the server cut use the old Magpie rule (`mg-legacy`).
+  Afterwards, match identity separately from tier. Pi keeps its response model.
+  Only an exact unique compatible match can override the tool tier. OpenAI API
+  allows priority, ultrafast, flex and explicit default (clear acceleration).
+  ChatGPT allows priority and ultrafast. An OpenAI label alone cannot distinguish
+  them, so only those two shared tiers apply without a host. Unconfirmed relays,
+  Claude and Google retain tool speed. Never infer a tier from `tier_sent`.
+  Append a single tier after reasoning. Codex Ultrafast additionally requires
+  the native raw-window cut, otherwise use the entire legacy result. Never
+  silently truncate a new suffix. Leave native Codex and Claude bridge matching alone.
+- Codex algorithm 10 keeps the raw model and tool tier for Magpie, no ledger
+  decision. Read matching v9 headers and indexes and only complete summaries
+  with explicitly empty Magpie entries. No old tails, writes to old caches
+  or reuse of old manifests. Reapply all cuts after assembly. While indexing,
+  only full matching replay indexes can bound every pending physical member's
+  token times. Missing evidence leaves protected windows pending. Never use
+  mtime as proof of coverage. Preserve the first-sync check below.
+- Group after hostname and project privacy mapping, across all projects and
+  models by source, device and UTC half hour. A pending match, failed ledger,
+  unresolved replay or incomplete read blocks affected windows locally.
+  `windowGuard.windows` carries only cumulative changed tuples, row count and
+  SHA-256 of the complete target sorted by UTF-8 project then model. The six
+  token fields in order are input, output, cached input, reasoning output,
+  cache creation 5m and 1h. Preserve raw quarter-hour starts for native Codex.
+  Keep a DB window together, with at most 100 ids, normally 100 changes,
+  1,000 changes for one large window, 4 MiB compressed and 8 MiB raw.
+- Validate the entire receipt before committing `applied` or `already_current`.
+  Retain every old hash and hold parser progress until confirmation. A removed
+  key in a live window can send an empty delta. Fully vanished windows still
+  prune locally on complete reads. Keys and hashes stay unchanged. Optional
+  `state.windowRetries` maps hashed coordinates to target digest and retry mode
+  for a full resend next sync after missing base or digest mismatch. Old
+  collectors may discard the hints. Never send a second request just to retry
+  a held window. HTTP 409 `window_guard_required` confirms unrelated work only.
+  Fail after both passes for substantive holds or refusals. Waiting for the
+  index or recent ledger entries is progress. Diagnostics use only counts
+  and fixed codes in `docs/doctor-json.md`.
+- A successful explicit reset rewinds registered server cuts and rebuilds
+  an existing local Magpie cut as `none` on v1 even with a working daemon.
+  Hold a rebuild missing its ledger. No upgrade reset or automatic historical
+  repair. Deploy the server first, then the CLI, then restart collectors.
+  For rollback pause enrollment and ship a corrected guard-aware client.
+  Retain registered cuts and checks. Old writers get 409 for protected rows.
+
+Network privacy 1–6. (1) Same settings and ingest routes and proxy handling.
+(2) Only our server key, no vendor login. (3) No new egress probe. (4) No
+changes to network settings or vendor telemetry. (5) Existing sync only,
+no new endpoint or background job. The README lists proof metadata. Never
+upload conversations, ledger rows, upstream addresses or call identifiers.
+(6) Other tools, sessions and activity keep syncing. Conflicting history
+remains visible at the old value with a per-tool explanation, including in
+quiet runs. See `test/window-guard*.test.js` and the parser and cache suites.
 
 ## Kiki source proposal
 

@@ -155,7 +155,9 @@ export async function parse({ extraRoots = [], magpie } = {}) {
       if (snap
         && magpieManifestToken(magpie) === magpieToken
         && Array.isArray(snap.buckets) && Array.isArray(snap.sessions)) {
-        return snap;
+        const { magpieCandidate, ...result } = snap;
+        if (magpieCandidate) magpie?.sources?.add('opencode');
+        return result;
       }
     }
   }
@@ -222,6 +224,11 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   }
   const result = { buckets: aggregateToBuckets(magpie ? await magpie.attribute(entries, 'opencode') : entries), sessions: extractSessions(events) };
   const magpieStable = !magpie || (!magpie.failed && (magpie.pending?.length ?? 0) === magpiePendingBefore);
-  if (manifest && magpieStable) saveSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest, result);
+  if (manifest && magpieStable) {
+    // Even with no ledger the provider can establish participation. Retain
+    // that fact across snapshot hits, independently of the current server cut.
+    saveSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest,
+      magpie?.sources?.has('opencode') ? { ...result, magpieCandidate: true } : result);
+  }
   return result;
 }

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { gzipSync } from 'node:zlib';
+import zlib, { gzipSync } from 'node:zlib';
 
 const suiteHome = mkdtempSync(join(tmpdir(), 'vibe-magpie-suite-'));
 const originalEnv = { ...process.env };
@@ -178,6 +178,80 @@ for (const tool of Object.keys(parsers)) {
   });
 }
 
+const epoch = '1970-01-01T00:00:00.000Z';
+const sources = { claude: 'claude-code', codex: 'codex', pi: 'pi-coding-agent', omp: 'omp', opencode: 'opencode' };
+function guarded(tool, start = epoch, local = 'none') {
+  return createMagpieContext({ startAt: local, now: NOW, tierCuts: new Map([[sources[tool], Date.parse(start)]]) });
+}
+
+for (const tool of Object.keys(parsers)) {
+  test(tool + ' v2: same concrete model and routed model use only confirmed served tiers', async t => {
+    const f = fixture(t);
+    const base = 'gpt-6.2-astra';
+    for (const model of [base + ':high', 'group/lab']) {
+      synthetic(f, tool, { model });
+      for (const tier of ['priority', 'ultrafast', 'flex', 'auto', 'fast', 'batch', 'default', undefined, 'future']) {
+        f.ledger([row({ agent: tool, provider: 'openai', host: 'api.openai.com', model: base,
+          tier_served: tier, tier_sent: 'priority' })]);
+        const r = await parsers[tool]({ magpie: guarded(tool), codexUltrafastStartAt: epoch });
+        const suffix = ['priority', 'ultrafast', 'flex'].includes(tier) ? '-' + tier : '';
+        assert.equal(r.buckets[0].model, (model === 'group/lab' ? 'magpie/openai/' + base : model) + suffix);
+      }
+    }
+  });
+}
+
+test('v2 distinguishes API default, subscription, relay and unknown evidence, preserves tool speed', async t => {
+  const f = fixture(t);
+  const model = 'gpt-6.2-astra';
+  synthetic(f, 'claude', { model, fast: true });
+  const verified = { provider: 'openai', host: 'api.openai.com', model, tier_served: 'default', tier_sent: 'ultrafast' };
+  const read = async rows => {
+    f.ledger(rows.map(r => row({ ...verified, ...r })));
+    return (await claude({ magpie: guarded('claude') })).buckets[0].model;
+  };
+  assert.equal(await read([{}]), model);
+  assert.equal(await read([{ host: 'chatgpt.com', tier_served: 'ultrafast' }]), model + '-ultrafast');
+  assert.equal(await read([{ tier_served: 'priority' }]), model + '-priority');
+  for (const r of [{ host: 'chatgpt.com' }, { host: 'chatgpt.com', tier_served: 'flex' },
+    { host: undefined }, { host: 'api.openai.com.relay.example', tier_served: 'priority' },
+    { provider: 'google', tier_served: 'priority' }, { provider: 'claude', tier_served: 'priority' },
+    { provider: 'anthropic', tier_served: 'standard' }, { provider: 'anthropic', tier_served: 'fast' },
+    { provider: 'relay', tier_served: 'ultrafast' }, { tier_served: 'batch' }, { tier_served: 'auto' },
+    { status: 503 }, { source: 'reported' }, { computer: 'other' }, { handed_on: true }, { in: 101 },
+    { tier_served: undefined }]) assert.equal(await read([r]), model + '-fast', JSON.stringify(r));
+  assert.equal(await read([{}, { in: 101, tier_served: 'ultrafast' }]), model + '-fast');
+  assert.equal(await read([{}, { host: 'chatgpt.com' }]), model + '-fast');
+  assert.equal(await read([{}, { rid: 'other-attempt' }]), model + '-fast');
+  assert.equal(await read([{}, {}]), model, 'identical archive copies are one match');
+  for (const old of [model + ':high-fast', model + '-fast:high']) {
+    synthetic(f, 'omp', { model: old });
+    f.ledger([row({ ...verified, tier_served: 'ultrafast' })]);
+    assert.equal((await omp({ magpie: guarded('omp') })).buckets[0].model, model + ':high-ultrafast');
+    const legacy = await omp({ magpie: context() });
+    assert.deepEqual((await omp({ magpie: guarded('omp', '2026-11-05T09:30:00.000Z') })).buckets,
+      legacy.buckets, 'before the server cut use the exact old attribution');
+  }
+});
+
+test('v2 Pi response identity, OMP, Auto and genuine model suffixes', async t => {
+  const f = fixture(t);
+  for (const tool of ['pi', 'omp']) synthetic(f, tool, { responseModel: 'openai/gpt-6.2-astra' });
+  const auto = row({ provider: 'openai', model: 'auto', served: 'another', tier_served: 'ultrafast' });
+  f.ledger([auto]);
+  assert.equal((await pi({ magpie: guarded('pi') })).buckets[0].model, 'magpie/openai/gpt-6.2-astra');
+  assert.equal((await omp({ magpie: guarded('omp') })).buckets[0].model, 'magpie/openai/another-ultrafast');
+  f.ledger([{ ...auto, served: 'gpt-6.2-astra' }]);
+  assert.equal((await pi({ magpie: guarded('pi') })).buckets[0].model, 'magpie/openai/gpt-6.2-astra-ultrafast');
+  synthetic(f, 'omp', { model: 'grok-4-fast' });
+  f.ledger([row({ provider: 'xai', model: 'grok-4-fast', tier_served: 'default' })]);
+  assert.equal((await omp({ magpie: guarded('omp') })).buckets[0].model, 'grok-4-fast');
+  f.ledger([{ ...auto, served: 'x'.repeat(90) }]);
+  const ctx = guarded('omp');
+  await omp({ magpie: ctx });
+  assert.equal(ctx.tooLong.length, 1);
+});
+
 test('Pi responseModel works without a ledger but obeys the cut; OMP ignores it', async t => {
   const f = fixture(t);
   for (const tool of ['pi', 'omp']) synthetic(f, tool, { responseModel: 'deepseek/deepseek-flash' });
@@ -241,6 +315,42 @@ test('Codex cache hits and append tails keep raw ids/models and reapply attribut
   const copied = await codex({ magpie: context() });
   assert.deepEqual(copied.buckets, appended.buckets);
 });
+
+test('v2 replays one tier from a compressed parent, continuation and a second home, cold and warm',
+  { skip: typeof zlib.zstdCompressSync !== 'function' }, async t => {
+    const f = fixture(t);
+    synthetic(f, 'codex', { model: 'gpt-6.2-astra:high' });
+    const name = join(f.paths.codex, 'sessions', 'rollout.jsonl');
+    const parent = readFileSync(name, 'utf8').trim().split('\n').map(JSON.parse);
+    const child = structuredClone(parent);
+    Object.assign(child[0].payload, { id: 'child', forked_from_id: 'session' });
+    child[0].timestamp = '2026-11-05T09:12:00Z';
+    const second = structuredClone(parent[2]);
+    second.timestamp = '2026-11-05T09:15:00Z';
+    second.payload.response_id = 'response-2';
+    second.payload.thread_token_usage.total_tokens = 320;
+    jsonl(join(f.paths.codex, 'sessions', 'rollout-child.jsonl'), [...child, second]);
+    const extra = join(f.root, 'other-home');
+    jsonl(join(extra, 'sessions', 'rollout-copy.jsonl'), parent);
+    writeFileSync(name + '.zst', zlib.zstdCompressSync(readFileSync(name)));
+    rmSync(name);
+    archive(f, 'usage-000001.jsonl.gz', [row({ agent: 'codex', provider: 'openai', model: 'gpt-6.2-astra',
+      tier_served: 'ultrafast' })]);
+    f.ledger([row({ agent: 'codex', response_id: 'response-2', provider: 'openai', model: 'gpt-6.2-astra',
+      tier_served: 'priority' })]);
+    const read = () => codex({ magpie: guarded('codex'), codexUltrafastStartAt: epoch, extraRoots: [extra] });
+    const cold = await read();
+    assert.deepEqual(Object.fromEntries(cold.buckets.map(b => [b.model, b.inputTokens])), {
+      'gpt-6.2-astra:high-ultrafast': 110, 'gpt-6.2-astra:high-priority': 110,
+    });
+    const warm = await read();
+    process.env.VIBE_USAGE_CODEX_CACHE = '0';
+    const uncached = await read();
+    for (const r of [cold, warm]) {
+      assert.deepEqual(r.buckets, uncached.buckets);
+      assert.deepEqual(r.sessions, uncached.sessions);
+    }
+  });
 
 test('rotation preserves all five tools across plain archives, compression, copies and a cold rebuild', async t => {
   const f = fixture(t);

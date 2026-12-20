@@ -1,0 +1,536 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+
+const home = mkdtempSync(join(tmpdir(), 'window-guard-'));
+const saved = { ...process.env };
+for (const key of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'APPDATA', 'LOCALAPPDATA',
+  'VIBE_USAGE_CONFIG_DIR', 'VIBE_USAGE_STATE_DIR', 'VIBE_USAGE_CACHE_DIR']) process.env[key] = home;
+process.env.VIBE_USAGE_MAGPIE_TEST_FILE = join(home, 'ledger.jsonl');
+process.env.VIBE_USAGE_SYSTEM_PROXY = '0';
+const { parsers } = await import('../src/parsers/index.js');
+const { runSync } = await import('../src/sync.js');
+const { runReset } = await import('../src/reset.js');
+const { loadState, clearState } = await import('../src/state.js');
+const { readSyncHistory, sanitizeSyncEntry } = await import('../src/sync-history.js');
+const { saveConfig, loadConfig } = await import('../src/config.js');
+const { collectDoctorReport, renderDoctorText } = await import('../src/doctor.js');
+const originals = { ...parsers };
+const clearParsers = () => { for (const source of Object.keys(parsers)) delete parsers[source]; };
+test.after(() => {
+  clearParsers();
+  Object.assign(parsers, originals);
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
+  rmSync(home, { recursive: true, force: true });
+});
+
+const epoch = '1970-01-01T00:00:00.000Z';
+const start = '2026-11-05T09:00:00.000Z';
+const next = '2026-11-05T09:30:00.000Z';
+const ag = 'antigravity';
+const tools = ['codex', 'claude-code', 'pi-coding-agent', 'omp', 'opencode'];
+function bucket(model, inputTokens, bucketStart = start, project = 'project', source = ag) {
+  return { source, model, inputTokens, bucketStart, project, totalTokens: inputTokens };
+}
+const history = () => readSyncHistory().entries[0];
+const rowKey = row => JSON.stringify(row.slice(0, 2));
+const sum = row => row.slice(2).reduce((a, b) => a + b, 0);
+
+// Stand-in for the service's cumulative UPSERT and compare-before-write.
+// No CLI digest or receipt implementation is shared with this server.
+function reconcile(table, w) {
+  const id = w.source + w.bucketStart;
+  const original = table.get(id) || new Map();
+  const after = new Map(original);
+  const held = code => ({ id: w.id, status: 'held', code, written: 0 });
+  let written = 0;
+  for (const row of w.changed) {
+    const old = original.get(rowKey(row));
+    if (old && sum(old) > sum(row)) return held('row_regression');
+    if (JSON.stringify(old) !== JSON.stringify(row)) written++;
+    after.set(rowKey(row), row);
+  }
+  if (after.size !== w.rowCount) return held(after.size > w.rowCount ? 'retained_rows' : 'missing_base');
+  const cmp = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+  const rows = [...after.values()].sort((a, b) => cmp(a[0], b[0]) || cmp(a[1], b[1]));
+  if (createHash('sha256').update(JSON.stringify(rows)).digest('hex') !== w.targetSha256) return held('snapshot_mismatch');
+  table.set(id, after);
+  return { id: w.id, status: 'accepted', code: written ? 'applied' : 'already_current', written };
+}
+
+async function fixture(t) {
+  clearState();
+  clearParsers();
+  rmSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, { force: true });
+  const guard = { version: 1, hostname: 'machine', enrollmentEnabled: true, resetGeneration: 3,
+    antigravity: { rule: 'ag-call-v1', enabled: false },
+    magpie: { rule: 'mg-tier-v2', sources: Object.fromEntries(tools.map(tool =>
+      [tool, { startAt: null, candidateStartAt: epoch }])) } };
+  const table = new Map();
+  const f = { table, guard, rows: [], bodies: [], settings: { uploadProject: true, windowGuard: guard,
+    codexUltrafast: { startAt: epoch } }, queries: [], stderr: '', revision: 1 };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const reply = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    if (url.pathname === '/api/usage/settings') {
+      f.queries.push(url.search);
+      return reply(f.settings, f.settingsStatus);
+    }
+    if (url.pathname !== '/api/usage/ingest') return reply({}, 404);
+    if (req.method === 'DELETE') {
+      if (f.deleteFailed) return reply({}, 400);
+      table.clear();
+      guard.resetGeneration++;
+      for (const item of Object.values(guard.magpie.sources)) if (item.startAt) item.startAt = epoch;
+      return reply({ deleted: 1 });
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    const body = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(raw) : raw);
+    f.bodies.push(body);
+    if (f.race) return f.race(body, reply);
+    if (f.error) return reply(f.error.body, f.error.status);
+    let refused = 0;
+    for (const b of body.buckets) {
+      if (b.source === ag ? guard.antigravity.enabled : guard.magpie.sources[b.source]?.startAt) {
+        refused++;
+        continue;
+      }
+      const key = b.source + b.bucketStart;
+      const row = [b.project, b.model, b.inputTokens, 0, 0, 0, 0, 0];
+      if (!table.has(key)) table.set(key, new Map());
+      table.get(key).set(rowKey(row), row);
+    }
+    const result = { ingested: body.buckets.length - refused, sessions: body.sessions?.length || 0,
+      ...(body.activity && { activity: body.activity.length }) };
+    if (refused) Object.assign(result, { code: 'window_guard_required', refused: { buckets: refused } });
+    if (body.windowGuard) {
+      const { scopes, windows } = body.windowGuard;
+      result.windowGuard = { version: 1, resetGeneration: guard.resetGeneration,
+        scopes: scopes.map(({ source, rule, startAt }) => {
+          if (source === ag) {
+            guard.antigravity.enabled = true;
+            return { source, rule, enabled: true };
+          }
+          guard.magpie.sources[source] = { startAt };
+          return { source, rule, startAt };
+        }),
+        windows: windows.map(w => reconcile(table, w)) };
+      for (const w of result.windowGuard.windows) result.ingested += w.written;
+    }
+    f.modify?.(result);
+    reply(result, refused ? 409 : 200);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const apiUrl = 'http://127.0.0.1:' + server.address().port;
+  saveConfig({ hostname: 'machine', apiUrl, apiKey: 'vbu_fixture', magpieStartAt: 'none' });
+  const stderr = process.stderr.write;
+  process.stderr.write = s => { f.stderr += s; return true; };
+  t.after(() => {
+    process.stderr.write = stderr;
+    server.closeAllConnections();
+    server.close();
+  });
+  f.sync = () => runSync({ quiet: true, throws: true });
+  f.fail = () => assert.rejects(f.sync(), { code: 'WINDOW_GUARD_HELD' });
+  f.total = (source = ag, time = start) => [...table.get(source + time).values()].reduce((n, row) => n + sum(row), 0);
+  parsers[ag] = async ({ callModels }) => {
+    f.callModels = callModels;
+    return { buckets: structuredClone(f.rows), sessions: f.sessions || [], info: { revision: f.revision }, ...f.extra };
+  };
+  return f;
+}
+
+for (const [before, after, code] of [
+  [44095, [['unknown', 44095]], 'retained_rows'],
+  [100, [['High', 60], ['unknown', 40]], 'row_regression'],
+]) test('upgrade preserves ' + before + ' and advances an unrelated half hour', async t => {
+  const f = await fixture(t);
+  delete f.settings.windowGuard;
+  f.rows = [bucket('High', before)];
+  await f.sync();
+  assert.equal(f.callModels, undefined);
+  const old = loadState().buckets;
+  f.settings.windowGuard = f.guard;
+  f.revision++;
+  f.rows = [...after.map(([m, n]) => bucket(m, n)), bucket('Medium', 33, next)];
+  await f.fail();
+  assert.equal(f.callModels, true);
+  assert.equal(f.total(), before);
+  assert.equal(f.total(ag, next), 33);
+  assert.equal(history().result, 'partial');
+  assert.deepEqual(history().tools.antigravity.windowGuard, { accepted: 1, held: 1, rejected: 0, reasons: { [code]: 1 } });
+  assert.match(f.stderr.trim().split('\n').at(-1), /已上传 1 buckets.*暂未更新的时间段 1 个/);
+  const state = loadState();
+  assert.equal(state.parserMeta[ag].revision, 1);
+  assert.equal(state.buckets[Object.keys(old)[0]], Object.values(old)[0]);
+  assert.equal(Object.keys(state.buckets).length, 2);
+  assert.equal(f.bodies[1].buckets.length, 0);
+  assert.equal(f.bodies[1].windowGuard.scopes[0].action, 'enroll');
+  const doctor = () => collectDoctorReport({ probe: async () => ({ ok: true, latencyMs: 1 }),
+    daemon: () => ({ installed: false, platform: 'test' }) });
+  const report = await doctor();
+  assert.deepEqual(report.tools.find(tool => tool.id === ag).lastSync.windowGuard, history().tools[ag].windowGuard);
+  assert.match(renderDoctorText(report), /暂未更新的时间段 1 个/);
+  assert.ok(f.queries.every(q => q === '?hostname=machine&windowGuard=1'));
+  f.rows = [bucket('High', before + 1), bucket('Medium', 33, next)];
+  await f.sync();
+  assert.equal(f.bodies[2].windowGuard.scopes[0].action, 'check');
+  assert.equal(f.bodies[2].windowGuard.windows.length, 1);
+  assert.equal(loadState().parserMeta[ag].revision, 2);
+  assert.equal(history().tools[ag].windowGuard.held, 0);
+  assert.doesNotMatch(renderDoctorText(await doctor()), /暂未更新的时间段 1 个/);
+  await f.sync();
+  assert.equal(f.bodies.length, 3);
+});
+
+test('a competing enrollment after settings changes the cut, rebind re-reads it before retry', async t => {
+  const f = await fixture(t);
+  const seen = [];
+  parsers.omp = async ({ magpie }) => {
+    magpie.sources.add('omp');
+    const cut = magpie.tierCuts.get('omp');
+    seen.push(cut);
+    return [bucket(cut ? 'ordinary' : 'routed', 100, start, 'p', 'omp')];
+  };
+  f.race = (body, reply) => {
+    f.guard.magpie.sources.omp = { startAt: next };
+    reply({ ingested: 0, sessions: 0, windowGuard: { version: 1, resetGeneration: 3,
+      scopes: [{ source: 'omp', rule: 'mg-tier-v2', startAt: next }],
+      windows: [{ id: body.windowGuard.windows[0].id, status: 'held', code: 'cut_changed', written: 0 }] } });
+  };
+  await f.fail();
+  assert.equal(history().tools.omp.windowGuard.reasons.cut_changed, 1);
+  assert.deepEqual(loadState().buckets, {});
+  f.race = null;
+  saveConfig({ ...loadConfig(), apiKey: 'vbu_fixture_rotated' });
+  await f.sync();
+  assert.deepEqual(seen, [0, Date.parse(next)]);
+  assert.equal(f.bodies[1].windowGuard.windows[0].format, 'mg-legacy');
+  assert.equal(f.total('omp'), 100);
+  assert.doesNotMatch(JSON.stringify([loadState(), loadConfig()]), /mg-tier-v2|candidateStartAt/);
+});
+
+test('already duplicated history gains no third row, real independent growth is allowed', async t => {
+  const f = await fixture(t);
+  delete f.settings.windowGuard;
+  f.rows = [bucket('High', 44095), bucket('Medium', 44095), bucket('High', 100, next)];
+  await f.sync();
+  f.settings.windowGuard = f.guard;
+  f.rows = [bucket('unknown', 44095), bucket('High', 100, next), bucket('Medium', 40, next)];
+  await f.fail();
+  assert.equal(f.total(), 88190);
+  assert.equal(f.total(ag, next), 140);
+  assert.equal(f.bodies[1].windowGuard.windows[1].changed.length, 1);
+});
+
+test('lost response, replay, missing base and full retry, then removal only', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100), bucket('Medium', 20)];
+  f.modify = r => delete r.windowGuard;
+  await f.fail();
+  assert.deepEqual(loadState().buckets, {});
+  assert.equal(history().tools[ag].windowGuard.reasons.invalid_receipt, 1);
+  f.modify = null;
+  assert.equal(await f.sync(), 0);
+  assert.equal(Object.keys(loadState().buckets).length, 2);
+  f.table.clear();
+  f.rows[0] = bucket('High', 103);
+  await f.fail();
+  assert.equal(f.bodies.at(-1).windowGuard.windows[0].changed.length, 1);
+  assert.equal(history().tools[ag].windowGuard.reasons.missing_base, 1);
+  assert.equal(Object.values(loadState().windowRetries)[0].mode, 'full');
+  await f.sync();
+  assert.equal(f.bodies.at(-1).windowGuard.windows[0].changed.length, 2);
+  assert.equal(loadState().windowRetries, undefined);
+  f.rows.pop();
+  await f.fail();
+  assert.deepEqual(f.bodies.at(-1).windowGuard.windows[0].changed, []);
+  assert.equal(Object.keys(loadState().buckets).length, 2);
+  f.extra = { skipped: true };
+  f.rows = [];
+  await f.fail();
+  assert.equal(Object.keys(loadState().buckets).length, 2);
+  f.extra = {};
+  await f.sync();
+  assert.deepEqual(loadState().buckets, {});
+});
+
+test('privacy mapping precedes proof, no local evidence in body or diagnostics', async t => {
+  const f = await fixture(t);
+  f.settings.uploadProject = false;
+  f.rows = [bucket('High', 60, start, 'private-A'), bucket('High', 40, start, 'private-B')];
+  f.modify = r => { r.windowGuard.windows[0].code = 'private-server-text'; };
+  await f.fail();
+  const body = f.bodies[0];
+  assert.equal(body.windowGuard.uploadProject, false);
+  assert.deepEqual(body.windowGuard.windows[0].changed, [['unknown', 'High', 100, 0, 0, 0, 0, 0]]);
+  assert.doesNotMatch(JSON.stringify([body, history(), f.stderr]), /private-|response_id|tier_sent|ledger.jsonl/);
+  const raw = structuredClone(history());
+  raw.tools[ag].windowGuard = { accepted: -3, held: 1, rejected: 'oops', reasons: { invalid_window: 1,
+    'private-code': 10, ledger_pending: -1 }, private: 'private-value' };
+  assert.deepEqual(sanitizeSyncEntry(raw).tools[ag].windowGuard,
+    { accepted: 0, held: 1, rejected: 0, reasons: { invalid_window: 1 } });
+});
+
+test('no participating tools, no change to ordinary uploads or idle runs', async t => {
+  const f = await fixture(t);
+  parsers.omp = async () => [bucket('native', 50, start, 'p', 'omp')];
+  await f.sync();
+  assert.equal(f.bodies[0].windowGuard, undefined);
+  assert.equal(f.bodies[0].buckets[0].model, 'native');
+  await f.sync();
+  assert.equal(f.bodies.length, 1);
+});
+
+test('legacy transport including cached privacy gets 409 after enrollment, other data commits', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  const old = loadState().buckets;
+  f.rows[0] = bucket('new-label', 103);
+  parsers.grok = async () => [bucket('grok-4-fast', 17, start, 'x', 'grok')];
+  f.sessions = [{ source: ag, sessionHash: 'session', project: 'p', activeSeconds: 5 }];
+  delete f.settings.windowGuard;
+  await f.fail();
+  assert.equal(history().tools[ag].windowGuard.reasons.window_guard_required, 1);
+  assert.equal(f.total(), 100);
+  assert.equal(loadState().buckets[Object.keys(old)[0]], Object.values(old)[0]);
+  assert.equal(Object.keys(loadState().sessions).length, 1);
+  assert.ok(Object.keys(loadState().buckets).some(k => k.startsWith('grok|')));
+  f.settingsStatus = 400;
+  await f.fail();
+  assert.equal(f.bodies.at(-1).buckets.length, 1);
+  assert.equal(f.bodies.at(-1).sessions, undefined);
+  f.settingsStatus = 200;
+  f.settings.windowGuard = f.guard;
+  f.rows[0] = bucket('High', 103);
+  await f.sync();
+  assert.equal(f.total(), 103);
+});
+
+test('a rejected window does not advance progress or suppress the other window', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 30), bucket('Medium', 20, next)];
+  f.modify = r => {
+    r.ingested--;
+    r.windowGuard.windows[0] = { id: 0, status: 'rejected', code: 'future_window', written: 0 };
+    f.table.delete(ag + start);
+  };
+  await f.fail();
+  assert.equal(history().tools[ag].windowGuard.rejected, 1);
+  assert.equal(history().tools[ag].windowGuard.reasons.future_window, 1);
+  assert.equal(loadState().parserMeta?.[ag], undefined);
+  assert.deepEqual(Object.keys(loadState().buckets), [[ag, 'Medium', 'project', 'machine', next].join('|')]);
+  f.modify = null;
+  await f.sync();
+  assert.equal(f.bodies.at(-1).windowGuard.windows.length, 1);
+  assert.equal(loadState().parserMeta[ag].revision, 1);
+});
+
+test('three batches preserve confirmations across a hold and a later HTTP failure', async t => {
+  const f = await fixture(t);
+  f.rows = [start, next, '2026-11-05T10:00:00.000Z'].flatMap(at =>
+    Array.from({ length: 80 }, (_, i) => bucket('model' + i, 1, at)));
+  f.modify = r => {
+    if (f.bodies.length !== 2) return;
+    f.table.delete(ag + next);
+    r.ingested = 0;
+    r.windowGuard.windows[0] = { id: 0, status: 'held', code: 'privacy_changed', written: 0 };
+    f.error = { status: 400, body: { code: 'invalid_window_guard' } };
+  };
+  await assert.rejects(f.sync(), /invalid_window_guard/);
+  assert.equal(Object.keys(loadState().buckets).length, 80);
+  assert.equal(history().tools[ag].windowGuard.accepted, 1);
+  assert.equal(history().tools[ag].windowGuard.held, 2);
+  assert.equal(loadState().parserMeta?.[ag], undefined);
+  f.modify = f.error = null;
+  await f.sync();
+  assert.deepEqual(f.bodies.slice(3).map(b => b.windowGuard.windows[0].bucketStart),
+    [next, '2026-11-05T10:00:00.000Z']);
+  assert.equal(Object.keys(loadState().buckets).length, 240);
+  assert.equal(loadState().parserMeta[ag].revision, 1);
+});
+
+test('slow Cursor fails after protected first pass, confirmed hashes survive and are not re-sent', async t => {
+  const f = await fixture(t);
+  const old = process.env.VIBE_USAGE_DEFERRED_GRACE_MS;
+  process.env.VIBE_USAGE_DEFERRED_GRACE_MS = '0';
+  t.after(() => {
+    if (old === undefined) delete process.env.VIBE_USAGE_DEFERRED_GRACE_MS;
+    else process.env.VIBE_USAGE_DEFERRED_GRACE_MS = old;
+  });
+  f.rows = [bucket('High', 30)];
+  let ready;
+  const received = new Promise(resolve => { ready = resolve; });
+  f.modify = () => { f.error = { status: 400, body: {} }; ready(); };
+  parsers.cursor = async () => {
+    await received;
+    return [bucket('cursor', 2, next, 'p', 'cursor')];
+  };
+  await assert.rejects(f.sync(), /HTTP 400/);
+  assert.equal(history().result, 'partial');
+  assert.equal(Object.keys(loadState().buckets).length, 1);
+  assert.equal(loadState().parserMeta[ag].revision, 1);
+  f.error = null;
+  f.modify = null;
+  await f.sync();
+  assert.equal(f.bodies.at(-1).windowGuard, undefined);
+  assert.equal(Object.keys(loadState().buckets).length, 2);
+});
+
+test('guard request failures cannot commit even an ordinary batch or parser progress', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  parsers.grok = async () => [bucket('grok-4-fast', 17, start, 'x', 'grok')];
+  for (const [status, code] of [[409, 'unsupported_window_guard_version'], [400, 'invalid_window_guard'], [413, 'window_too_large']]) {
+    f.error = { status, body: { code, error: 'private-server-text' } };
+    await assert.rejects(f.sync(), new RegExp(code));
+    assert.deepEqual(loadState().buckets, {});
+    assert.equal(history().tools[ag].windowGuard.reasons[code], 1);
+    assert.doesNotMatch(f.stderr, /private-server-text/);
+  }
+});
+
+test('server error retries the same protected body and preserves the previous window', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  const old = loadState().buckets;
+  f.rows = [bucket('unknown', 100)];
+  f.error = { status: 503, body: { error: 'private-server-text' } };
+  await assert.rejects(f.sync(), /HTTP 503/);
+  assert.deepEqual(loadState().buckets, old);
+  assert.equal(f.bodies.length, 4);
+  assert.deepEqual(f.bodies[1], f.bodies[3]);
+  assert.equal(history().tools[ag].windowGuard.reasons.upload_failed, 1);
+  assert.doesNotMatch(f.stderr, /private-server-text/);
+});
+
+test('Magpie enrollment guards both sides and every project even after ledger loss and state loss', async t => {
+  const f = await fixture(t);
+  f.guard.magpie.sources.omp.candidateStartAt = next;
+  let rows = [bucket('base', 100, start, 'p', 'omp')];
+  parsers.omp = async ({ magpie }) => {
+    magpie.sources.add('omp');
+    return structuredClone(rows);
+  };
+  await f.sync();
+  assert.equal(f.bodies[0].windowGuard.windows[0].format, 'mg-legacy');
+  assert.deepEqual(f.bodies[0].windowGuard.scopes, [{ source: 'omp', rule: 'mg-tier-v2', startAt: next, action: 'enroll' }]);
+  rows = [bucket('base', 60, start, 'p', 'omp'), bucket('magpie/openai/gpt-ultrafast', 40, start, 'x', 'omp'),
+    bucket('base', 100, next, 'p', 'omp')];
+  await f.fail();
+  assert.equal(f.total('omp'), 100);
+  assert.equal(f.bodies.at(-1).windowGuard.windows[1].format, 'mg-tier-v2');
+  clearState();
+  parsers.omp = async () => [bucket('ordinary', 100, next, 'p', 'omp')];
+  await f.fail();
+  assert.equal(f.total('omp', next), 100);
+  assert.equal(f.bodies.at(-1).windowGuard.scopes[0].action, 'check');
+  assert.equal(f.bodies.at(-1).buckets.length, 0);
+});
+
+test('real Codex parser: late ledger would split 100 into 60+40, new Ultrafast window still lands', async t => {
+  const f = await fixture(t);
+  const dir = join(home, 'codex-fixture');
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  const previous = { CODEX_HOME: process.env.CODEX_HOME, VIBE_USAGE_CINDY_DIRS: process.env.VIBE_USAGE_CINDY_DIRS };
+  process.env.CODEX_HOME = dir;
+  process.env.VIBE_USAGE_CINDY_DIRS = join(home, 'no-cindy');
+  t.after(() => {
+    for (const [k, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[k];
+      else process.env[k] = value;
+    }
+  });
+  const model = 'gpt-6.2-astra:high';
+  const records = [
+    { type: 'session_meta', timestamp: start, payload: { id: 'local-id', cwd: '/fake/lab', model_provider: 'magpie' } },
+    { type: 'turn_context', timestamp: start, payload: { model } },
+  ];
+  const call = (timestamp, id, input, total) => ({ type: 'token_usage_record', timestamp,
+    payload: { response_id: id, usage: { input_tokens: input, output_tokens: 0, total_tokens: input },
+      thread_token_usage: { input_tokens: total, total_tokens: total } } });
+  const jsonl = (file, rows) => writeFileSync(file, rows.map(JSON.stringify).join('\n') + '\n');
+  const file = join(dir, 'sessions', 'rollout-fixture.jsonl');
+  records.push(call(start, 'private-1', 60, 60), call('2026-11-05T09:02:00.000Z', 'private-2', 40, 100));
+  jsonl(file, records);
+  parsers.codex = originals.codex;
+  await f.sync();
+  assert.equal(f.total('codex'), 100);
+  const old = loadState().buckets;
+  records.push(call(next, 'private-3', 40, 140));
+  jsonl(file, records);
+  jsonl(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, ['private-2', 'private-3'].map(response_id => ({
+    t: start, agent: 'codex', response_id, status: 200, provider: 'openai', host: 'api.openai.com',
+    model: 'gpt-6.2-astra', tier_served: 'ultrafast', tier_sent: 'flex', in: 40, out: 0, cache_read: 0, cache_write: 0,
+  })));
+  await f.fail();
+  assert.equal(f.total('codex'), 100);
+  assert.equal(f.total('codex', next), 40);
+  assert.equal(loadState().buckets[Object.keys(old)[0]], Object.values(old)[0]);
+  assert.equal(history().tools.codex.windowGuard.reasons.row_regression, 1);
+  assert.equal(f.bodies[1].windowGuard.windows.find(w => w.bucketStart === next).changed[0][1], model + '-ultrafast');
+  assert.doesNotMatch(JSON.stringify(f.bodies), /private-[123]|tier_sent|api.openai.com|local-id/);
+  rmSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE);
+  await f.fail();
+  assert.equal(f.total('codex', next), 40);
+  assert.equal(history().tools.codex.windowGuard.reasons.retained_rows, 1);
+});
+
+test('blocked enrollment, pending ledger, failed ledger and incomplete indexing keep the whole window', async t => {
+  const f = await fixture(t);
+  const item = f.guard.magpie.sources.codex;
+  f.guard.enrollmentEnabled = false;
+  delete item.candidateStartAt;
+  let mode = 'paused';
+  parsers.codex = async ({ magpie }) => {
+    magpie.sources.add('codex');
+    if (mode === 'pending') magpie.pending.push({ source: 'codex', bucketStart: start, project: 'a' });
+    if (mode === 'failure') magpie.failed = true;
+    return { buckets: ['a', 'b'].map(p => bucket('model', 10, start, p, 'codex')),
+      ...(mode === 'index' && { indexing: { completed: 1, total: 2, phase: 'usage' } }) };
+  };
+  await f.fail();
+  assert.equal(history().tools.codex.windowGuard.reasons.enrollment_paused, 1);
+  item.startAt = epoch;
+  for (mode of ['pending', 'index']) await f.sync();
+  mode = 'failure';
+  await f.fail();
+  assert.equal(f.bodies.length, 0);
+  mode = 'ok';
+  await f.sync();
+  assert.equal(f.bodies[0].windowGuard.windows[0].changed.length, 2);
+  assert.equal(f.bodies[0].client.codexUltrafastStartAt, epoch);
+});
+
+test('explicit reset rewinds an established local cut before the protected rebuild', async t => {
+  const f = await fixture(t);
+  saveConfig({ ...loadConfig(), magpieStartAt: next });
+  const daemon = join(home, 'Library', 'LaunchAgents');
+  mkdirSync(daemon, { recursive: true });
+  writeFileSync(join(daemon, 'ai.vibecafe.vibe-usage.plist'), 'synthetic installed daemon');
+  f.guard.magpie.sources.omp = { startAt: next };
+  parsers.omp = async () => [bucket('base', 10, start, 'p', 'omp')];
+  await runReset(['--local'], { prompt: async () => 'y', runSync: options =>
+    assert.rejects(runSync({ ...options, throws: true }), { code: 'WINDOW_GUARD_HELD' }) });
+  assert.equal(f.bodies.length, 0);
+  assert.equal(history().tools.omp.windowGuard.reasons.ledger_unavailable, 1);
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '');
+  f.rows = [bucket('High', 100)];
+  await runReset(['--local'], { prompt: async () => 'y' });
+  assert.equal(loadConfig().magpieStartAt, 'none');
+  assert.equal(f.bodies[0].windowGuard.resetGeneration, 5);
+  assert.equal(f.bodies[0].windowGuard.scopes.find(s => s.source === 'omp').startAt, epoch);
+});

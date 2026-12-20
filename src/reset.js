@@ -89,14 +89,15 @@ export async function runReset(args = [], deps = {}) {
   // The Codex Ultrafast cut is not cleared here: it lives on the server, and
   // the delete above already rewound it (to "all history") in the same
   // transaction that removed the rows -- only when that delete succeeded.
-  if (config.magpieStartAt !== undefined) {
+  const rebuildMagpie = config.magpieStartAt !== undefined;
+  if (rebuildMagpie) {
     delete config.magpieStartAt;
     saveConfig(config);
   }
 
   console.log();
   console.log(dim('  从本地日志重新同步...'));
-  await resync();
+  await resync({ rebuildMagpie });
 
   console.log();
   console.log(`${arrow('Dashboard')} ${link(`${apiUrl}/usage`)}`);

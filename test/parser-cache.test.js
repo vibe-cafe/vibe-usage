@@ -182,6 +182,31 @@ test('after an upgrade a parser recomputes instead of returning the older releas
   assert.deepStrictEqual(await parse(), fresh, 'a new release recomputes from the store');
 });
 
+test('OpenCode snapshot keeps Magpie participation without a local ledger', { skip: !hasNodeSqlite }, async t => {
+  const dir = withTempCache(t);
+  const { DatabaseSync } = require('node:sqlite');
+  process.env.VIBE_USAGE_OPENCODE_DIRS = dir;
+  const db = new DatabaseSync(join(dir, 'opencode.db'));
+  db.exec('CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)');
+  db.prepare('INSERT INTO message VALUES (?, ?, ?)').run('m', 'ses_1', JSON.stringify({
+    role: 'assistant', providerID: 'magpie', modelID: 'group/test', time: { created: 1790000000000 },
+    tokens: { input: 25, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+  }));
+  db.close();
+  const { parse } = await import('../src/parsers/opencode.js');
+  const context = () => ({ ledgerExists: false, sources: new Set(), attribute(rows) {
+    if (rows.some(r => r.magpie)) this.sources.add('opencode');
+    return rows;
+  } });
+  const first = context();
+  const cold = await parse({ magpie: first });
+  assert.equal(first.sources.has('opencode'), true);
+  const warm = context();
+  warm.attribute = () => assert.fail('expected a snapshot hit');
+  assert.deepEqual(await parse({ magpie: warm }), cold);
+  assert.equal(warm.sources.has('opencode'), true);
+});
+
 test('the cache database and its -wal / -shm are owner-only', { skip: !hasNodeSqlite || process.platform === 'win32' }, (t) => {
   withTempCache(t);
   assert.equal(saveSourceSnapshot('dsh', 1, hashManifest(['x']), { buckets: [], sessions: [] }), true);

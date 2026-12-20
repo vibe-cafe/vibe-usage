@@ -23,7 +23,9 @@ import {
   sqliteStatToken,
 } from './parser-cache.js';
 
-const ANTIGRAVITY_CACHE_ALGO = 1;
+// The stored result already contains final model names. A legacy settings
+// answer and an ag-call-v1 answer must never share that result.
+const ANTIGRAVITY_CACHE_ALGO = 2;
 
 
 
@@ -286,7 +288,7 @@ const PLACEHOLDER_MODEL_MAP = {
 };
 
 function normalizeModel(raw) {
-  return MODEL_NORMALIZE_MAP[raw] || raw;
+  return Object.hasOwn(MODEL_NORMALIZE_MAP, raw) ? MODEL_NORMALIZE_MAP[raw] : raw;
 }
 
 /**
@@ -342,8 +344,7 @@ function listPbCascades(conversationsDir) {
 // Model ids (`GeneratorMetadata` chatModel field 3 / `ModelUsage` field 1) for
 // the models current builds serve. Cross-verified against the ccusage
 // Antigravity adapter's id table, which decodes the same wire format; an id
-// outside this table falls through to the cascade's last named model rather
-// than inventing a placeholder nobody can price.
+// outside this table stays unknown under ag-call-v1.
 // T3's ACP logs identify M535 as Gemini 4 Neon (XHigh) and M537 as
 // Orchestrator (Neon) (pingdotgg/t3code#41197; wire IDs 1535 and 1537).
 // Adding them here would re-key past id-only usage: ingest retains the old
@@ -380,6 +381,22 @@ function modelFromRecord(rec) {
   if (rec.responseModel) return normalizeModel(rec.responseModel);
   if (rec.modelName) return normalizeModel(rec.modelName);
   if (rec.modelId && MODEL_ID_NAMES[rec.modelId]) return MODEL_ID_NAMES[rec.modelId];
+  return 'unknown';
+}
+
+// Keep evidence independently of the winning usage payload. A smaller
+// copy can carry the only display name, or disprove a conflicting name.
+function callModel(records) {
+  const valid = value => value && !/^(?:unknown|auto|default|gemini-default|MODEL_PLACEHOLDER_.*)$/i.test(value);
+  for (const candidates of [
+    records.map(r => r.displayName?.trim()),
+    records.map(r => r.responseModel?.trim()).filter(valid).map(normalizeModel),
+    records.map(r => r.modelName?.trim()).filter(valid).map(normalizeModel),
+    records.flatMap(r => [r.modelId, r.chatModelId]).map(id => Number.isInteger(id) && MODEL_ID_NAMES[id]),
+  ]) {
+    const names = new Set(candidates.filter(valid));
+    if (names.size) return names.size === 1 ? names.values().next().value : 'unknown';
+  }
   return 'unknown';
 }
 
@@ -424,7 +441,7 @@ function richerUsageRecord(a, b) {
  * has no generator usage for it to duplicate; next to generator usage it is
  * dropped rather than risk the same turn twice.
  */
-function mergeCascadeUsage(genRecords, stepRows) {
+export function mergeCascadeUsage(genRecords, stepRows, callModels) {
   const groups = new Set();
   const byIdentity = new Map();
 
@@ -437,13 +454,14 @@ function mergeCascadeUsage(genRecords, stepRows) {
     }
     let target;
     if (hits.size === 0) {
-      target = { rec: record, keys: new Set() };
+      target = { rec: record, keys: new Set(), evidence: callModels ? [record] : null };
       groups.add(target);
     } else {
       target = hits.values().next().value;
       for (const other of hits) {
         if (other === target) continue;
         target.rec = richerUsageRecord(target.rec, other.rec);
+        if (callModels) for (const item of other.evidence) target.evidence.push(item);
         for (const key of other.keys) {
           byIdentity.set(key, target);
           target.keys.add(key);
@@ -451,6 +469,7 @@ function mergeCascadeUsage(genRecords, stepRows) {
         groups.delete(other);
       }
       target.rec = richerUsageRecord(target.rec, record);
+      if (callModels) target.evidence.push(record);
     }
     for (const key of keys) {
       byIdentity.set(key, target);
@@ -474,13 +493,15 @@ function mergeCascadeUsage(genRecords, stepRows) {
         timestamp: row.timestamp,
         displayName: '',
         responseModel: '',
-        modelName: row.modelName,
+        // A retry with a different identity is a different call.
+        modelName: !callModels || usage === row.usage ? row.modelName : '',
+        chatModelId: usage === row.usage ? row.modelId : 0,
       });
     }
   }
 
-  // Records merged in first-seen order; resolve each model, carrying the
-  // cascade's last named model onto records that only carry an id.
+  if (callModels) return [...groups].map(group => ({ ...group.rec, model: callModel(group.evidence) }));
+  // Legacy servers cannot reconcile a rename. Keep their original algorithm.
   let carriedModel = '';
   return [...groups].map((group) => {
     const model = modelFromRecord(group.rec);
@@ -489,7 +510,8 @@ function mergeCascadeUsage(genRecords, stepRows) {
   });
 }
 
-export async function parse({ extraRoots = [], home = homedir() } = {}) {
+export async function parse({ extraRoots = [], home = homedir(), callModels = false } = {}) {
+  const cacheAlgo = callModels ? ANTIGRAVITY_CACHE_ALGO : 1;
   const entries = [];
   const sessionEvents = [];
   const warnings = [];
@@ -556,7 +578,7 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
 
   const cachedEntries = loadFileEntries(
     SOURCE,
-    ANTIGRAVITY_CACHE_ALGO,
+    cacheAlgo,
     candidates.map(({ dir, cascadeId }) => join(dir, `${cascadeId}.db`)),
   );
   const cacheUpdates = [];
@@ -587,7 +609,7 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
         // directly as raw BLOBs (avoiding 3x open/close + hex encoding).
         const { stepRows, genRecords, workspaceUri } = readDbCascadeBundle(dir, cascadeId, { strict, missingTables });
         const project = projectFromUri(workspaceUri) || 'unknown';
-        const records = mergeCascadeUsage(genRecords, stepRows);
+        const records = mergeCascadeUsage(genRecords, stepRows, callModels);
 
         const compactRecords = [];
         for (const rec of records) {
@@ -672,9 +694,9 @@ export async function parse({ extraRoots = [], home = homedir() } = {}) {
   }
 
   if (cacheUpdates.length > 0) {
-    commitFileEntries(SOURCE, ANTIGRAVITY_CACHE_ALGO, cacheUpdates);
+    commitFileEntries(SOURCE, cacheAlgo, cacheUpdates);
   }
-  pruneFileEntries(SOURCE, ANTIGRAVITY_CACHE_ALGO, scannedDirs, candidates.map(({ dir, cascadeId }) => join(dir, `${cascadeId}.db`)));
+  pruneFileEntries(SOURCE, cacheAlgo, scannedDirs, candidates.map(({ dir, cascadeId }) => join(dir, `${cascadeId}.db`)));
 
   // ── Path 2: RPC fallback, only for legacy .pb cascades not already parsed ──
   const pbCascades = [...new Set(defaultDirs.flatMap(listPbCascades))]

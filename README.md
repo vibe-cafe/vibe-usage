@@ -154,6 +154,7 @@ To relabel old history, the maintainer needs the old bucket keys, raw per-tool t
 - Aggregates token usage into 30-minute buckets
 - Extracts session metadata where the source safely exposes user/assistant timing: model time, total duration, and message counts. Model time counts only the time a model spends on its replies: each reply from the moment its request went out to the moment it was written, at most 30 seconds plus one second per 20 output tokens (2 minutes for tools that record no per-reply output tokens). Running tools, waiting for a tool or a sub-agent, and idle time between prompts are not counted. Alma intentionally emits buckets only; Cindy's daily-ledger augmentation adds no timing data to the native Codex/pi sessions because doing so would require reading Cindy chat records.
 - Uploads buckets + sessions to your VibeFriends dashboard (always gzip-compressed, ~94% smaller)
+- For Antigravity and tools using Magpie, a supporting server checks changed usage against the complete half hour before accepting it. See [Half-hour checks and privacy](#half-hour-checks-and-privacy).
 - Codex Ultrafast cut: every sync's settings request tells our server this computer's name (`hostname`) so it can answer with the computer's Ultrafast cut. While there is none, one sync per computer posts a proposed cut (a timestamp, the computer name and the same client details an upload carries) to `/api/usage/codex-ultrafast-start`; the server keeps the first one. From the cut on, Codex usage on the Ultrafast tier uploads as `<model>-ultrafast` and is priced at that rate. Both requests go only to our own server, authenticate only with your `vbu_` key (never an AI-vendor account), and follow the same proxy rules as uploads. With a background service that can still start, only that service registers, as for the Magpie cut
 - 代理：终端和后台服务里没设代理环境变量时，发往我们服务器的请求（读上传设置、上传、Ultrafast 起点登记、登录、查账号、`reset`、`summary`、`doctor` 的两个连通探测）都照电脑的系统代理走：没开系统代理就直连；固定地址的代理照它和例外列表走；用 PAC 脚本时交给系统算出该走哪条线（macOS 由系统自带的 `osascript` 调系统接口，Windows 由自带的 PowerShell 调 WinHTTP；CLI 自己不执行 PAC 脚本），照系统给出的第一个答案走。为此 CLI 会**读你系统设置里的 PAC 脚本地址**（通常是代理软件在本机提供的地址，直接读、不经代理，3 秒、1 MiB 为限）：macOS 上每轮（一次同步或一条命令）最多读一次，同一轮里同一个地址只问系统一次，一次同步通常问两次（我们的服务器、Cursor），每次约 0.05–0.1 秒；Windows 上每次求值时读一次，约 0.4 秒。这是新增的一类请求，不带任何账号，系统自己也会去读它。系统本身不认 PAC 里的 `SOCKS5` 和 `HTTPS` 写法（会跳过它们，`SOCKS5 127.0.0.1:1080; DIRECT` 会被答成「直连」），所以 CLI 把读到的脚本里这两个写法改成系统认识的 `SOCKS`、`PROXY` 再交给系统（只改脚本里字符串中的写法，变量名、属性名、注释不动），并记住写在 `HTTPS` 后面的地址是要加密连接的代理；`HTTPS` 后面的地址由脚本临时拼出来、CLI 看不到时，系统答出的代理分不清该怎么连，这次按算不出暂停；Windows 上改写后的脚本在本机回环地址（127.0.0.1）的随机端口临时提供给系统读，这次求值结束就关掉，别的电脑连不到。脚本若用拼接字符串之类的方式生成这两个写法，CLI 改写不到，仍照系统的答案走。系统也算不出线路（PAC 读不到或写坏、macOS 开了自动发现、设置读不懂、在 Bun 下需要走代理）时，这一轮不发往我们服务器，终端和 `daemon.log` 里写一行「读不到系统代理（…）的线路，本次未上传，下次自动重试；可在终端设置 HTTPS_PROXY」，同步记录里记 `proxy_unresolved`，本机进度不变，下一轮把没传的一起补上，不会重复。代理软件没开、但系统设置还留着代理时，这一轮按网络失败处理，不改走直连。后台服务这一轮因为系统代理失败（线路算不出，或经系统代理的连接没连上）时，隔 1、2、5 分钟再试，仍失败就回到每 30 分钟一次；服务器本身出错不算。这样我们的服务器看到的是代理的出口 IP（你在代理规则里设成直连的地址除外）；npm 只在 `doctor` 的连通探测里看到代理出口，后台服务启动时 `npx` 下载新版本仍用 npm 自己的代理配置。想让上传直连，可以在代理软件里把 `vibefriends.com` 设成直连，或把 `vibefriends.com` 原样写进系统代理的例外列表——写成 `*.vibefriends.com`、`.vibefriends.com` 这类拿不准是否包含它本身的写法，CLI 会按拿不准处理，上传就会停下。桌面 App 自己运行的 CLI 不受影响（App 把系统代理转成代理变量交给它）；Linux 不读桌面代理设置。装了后台服务的电脑，升级后请运行一次 `npx @vibe-cafe/vibe-usage daemon restart`。
 - Mac App 仅在已链接账号、开启同步且有用量数据要上传时，随数据上传当前界面样式，用来统计新旧外观各有多少人在用。
@@ -273,6 +274,37 @@ You can also install via the [open skills ecosystem](https://github.com/vercel-l
 npx skills add vibe-cafe/vibe-usage
 ```
 
+## Half-hour checks and privacy
+
+When an upgrade changes the model assigned to a call, the old row can still
+exist on the server. To avoid counting it twice, the CLI and server compare
+all models and projects for that tool on this computer in the same UTC half
+hour. Hidden project names are combined under `unknown` before comparison.
+If the totals would decrease for a row or the resulting distribution differs,
+the server keeps the original half hour. New usage in that interval may be
+missing. Other intervals, tools, sessions and activity can still update.
+
+The existing settings request adds `windowGuard=1`. The same ingest request
+carries changed token totals, the complete row count and a SHA-256 digest of
+the aggregate rows. It includes the device name, project-name setting, reset
+generation, rule, registration or check, applicable start time, window format,
+time and request-local number. No extra service is contacted. Conversations,
+call identifiers, upstream addresses and ledger records stay on this computer.
+Only failed comparisons may leave a disposable digest and retry mode in
+`state.json`. Local diagnostics keep counts and fixed reasons.
+
+With this protection, Antigravity assigns each database call its own display
+name, response model, matching step model or recognized numeric ID, in that
+order. Missing or conflicting evidence gives `unknown` and keeps the tokens.
+Changing models in a conversation no longer renames an unidentified call.
+
+Check `status` or `doctor` for **暂未更新的时间段** and the reason. An
+unfinished index or a recent call waiting for the ledger resumes on later
+syncs. Other holds report a failed or partially completed sync. Upgrade all
+collectors and restart installed background services. An older collector
+cannot write protected rows. A server without the capability uses the prior
+attribution and local checks. No reset is needed to upgrade.
+
 ## Magpie model attribution
 
 Claude Code, Codex, Pi, Oh My Pi, and OpenCode can record a Magpie routing
@@ -289,7 +321,8 @@ as `usage-000001.jsonl` and `usage-000002.jsonl.gz` in order, then the current
 ledger. If both forms exist during compression, it reads only the plain file.
 Rotation alone requires no reset or change to `magpieStartAt`.
 
-The reader uses only timing, caller/provider/model, served model/tier, token
+The reader uses only timing, caller/provider/model, upstream host for local
+tier classification, served model/tier, token
 counts, status, response/request/session identifiers, and the exclusion fields
 `handed_on`, `source`, and `computer`. It excludes handed-on attempts
 (`handed_on: true`), reported calls (`source: "reported"`), and other computers'
@@ -298,10 +331,18 @@ or error text, and never uploads ledger records or identifiers. Only the model
 name changes in existing usage buckets. Other computers' `usage-others/`
 ledgers and portable Magpie installations are not read.
 
-Restored names use `magpie/<provider>/<model>`, with `-priority`, `-fast`, or
-`-flex` when Magpie reports that served tier. The dashboard may therefore show
-two names for the same model; their costs and model families use the actual
-model. With Claude subscription bridging, a background Claude Code session is
+Restored names use `magpie/<provider>/<model>`. A supporting server sets a
+separate start for each tool and device. Earlier history keeps the prior
+Magpie attribution. From that start, a uniquely matched ledger response can
+correct the service tier even if the tool already recorded the right model.
+OpenAI API responses can confirm Priority, Ultrafast, Flex or an explicit
+standard rate. ChatGPT subscription responses can confirm Priority or
+Ultrafast. Unknown or ambiguous tiers keep the tool's tier. Claude's speed
+marker stays authoritative for Anthropic. The CLI ignores the requested
+tier in the ledger. The tier goes last, as in `gpt-6.2-astra:high-ultrafast`.
+Codex also respects this computer's native Ultrafast start.
+
+With Claude subscription bridging, a background Claude Code session is
 excluded only when a ledger row has provider `claude`, an exact nonempty request
 ID in that session, and caller `claude`, `codex`, `pi`, `omp`, or `opencode`.
 Other callers, such as Zed, retain the Claude Code session. If you manually
@@ -342,21 +383,21 @@ machine's history, run `reset --local`: it deletes only this computer's cloud
 data, clears its local upload state and the Magpie cut, then re-uploads from
 the logs still on this computer; usage whose logs are no longer on it
 disappears. Plain `reset` deletes the whole account's data, other computers
-included, and they do not upload theirs again. With a working installed
-service, the immediate re-upload uses original names until the daemon sets a
-new cut; to restore the history, run `daemon uninstall` before
-`reset --local` (and `daemon install` afterwards if you want the service back).
+included, and they do not upload theirs again. On a supporting server, an
+explicit reset rewinds existing tier starts and restores an established
+local Magpie cut to `none` for the rebuild even with a working daemon.
+Make sure the ledger is available before rebuilding.
 
-For windows that still contain at least one current row, if a previously
+Without server verification, local checks apply. If a previously
 uploaded `magpie/` row disappears, or a new one would replace a missing original
 row, the whole tool/project/device/half-hour window is held at its last uploaded
-value. Entirely vanished windows follow normal local-state pruning. Recent
+value while current rows remain. Entirely vanished windows follow normal
+local-state pruning. With or without server verification, recent
 unmatched Magpie requests wait up to ten minutes. A read failure in the
 current ledger or an archive holds post-cut windows until a later sync.
 If a read failure or an unfinished line prevents checking a Claude Code
 session for bridging, its tokens and timing also wait, even before the cut.
-One summary per reason reports the window count, tools, earliest/latest window
-starts, and recovery steps on stderr, including in daemon logs.
+The CLI reports affected tools, counts and reasons on stderr, including in daemon logs.
 Restore the ledger, upgrade all collectors, and check its location. In
 particular, a service may not inherit your `XDG_CONFIG_HOME`; this can cause
 held windows until the service can see the same ledger. Uninstalling Magpie

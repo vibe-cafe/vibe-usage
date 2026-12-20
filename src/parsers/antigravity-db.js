@@ -203,6 +203,7 @@ export function parseGenMetadataBlob(buf) {
 
   return {
     ...parsed,
+    chatModelId: firstVarint(chatModel, 3) || 0,
     timestamp: seconds ? new Date(seconds * 1000) : null,
     displayName: firstString(chatModel, 21) || '',
     responseModel: firstString(chatModel, 19) || '',

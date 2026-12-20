@@ -9,7 +9,7 @@ import { loadState, inspectStateIdentity, stateIdentity } from './state.js';
 import { TOOLS } from './tools.js';
 import { EXTRA_ROOT_SOURCES, extraRootList } from './extra-roots.js';
 import { COLLECTOR_VERSION, resolveSurface } from './client-meta.js';
-import { readSyncHistory, SYNC_FAILURE_CODES } from './sync-history.js';
+import { readSyncHistory, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
 import { WARNING_CODES } from './warning-codes.js';
 import { daemonSummary } from './daemon-service.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
@@ -197,12 +197,13 @@ function lastToolSync(entries, source) {
     warnings: tool.warnings ?? {},
     error: tool.error ?? null,
     serverDropped: tool.serverDropped ?? 0,
+    ...(tool.windowGuard && { windowGuard: tool.windowGuard }),
   };
 }
 
 function lastSyncHasData(last) {
   return Boolean(last && (last.buckets || last.sessions || last.error || last.indexing || last.incomplete
-    || last.serverDropped || Object.keys(last.warnings).length > 0));
+    || last.serverDropped || last.windowGuard || Object.keys(last.warnings).length > 0));
 }
 
 /**
@@ -447,6 +448,7 @@ function toolLine(tool, nameWidth) {
     if (healthy) parts.push('正常');
   }
   if (last?.serverDropped) parts.push(`服务端丢弃 ${formatCount(last.serverDropped)}（服务端还没收录这个来源）`);
+  if (windowSummary(last?.windowGuard)) parts.push(windowSummary(last.windowGuard));
   if (tool.uploaded.buckets || tool.uploaded.sessions) parts.push(`累计已上传 ${counts(tool.uploaded)}`);
   return `  ${tool.name.padEnd(nameWidth)}  ${parts.join(' · ')}`;
 }

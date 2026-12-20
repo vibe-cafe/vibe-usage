@@ -22,7 +22,10 @@ import {
 } from './codex-ultrafast.js';
 import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
-import { beginSyncRecord, syncFailureFromError } from './sync-history.js';
+import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
+import { commitWindow, guardSource, planWindows, readWindowSettings, receipts, windowKey } from './window-guard.js';
+import { buildBatches } from './window-guard-batches.js';
+import { splitBucketKey } from './cut-start.js';
 import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
 import { classifyParserError, countWarningCodes } from './warning-codes.js';
 
@@ -326,6 +329,7 @@ export async function runSync(options = {}) {
 
 async function runSyncPasses({
   throws = false,
+  rebuildMagpie = false,
   quiet = false,
   surface = 'cli',
   codexExtraHome,
@@ -424,6 +428,13 @@ async function runSyncPasses({
   // diagnostics (Cursor uses the last event time to gate its events fallback
   // and avoid re-uploading already-known history under a different model id).
   const state = loadState(identity);
+  const guard = readWindowSettings(confirmedSettings, host);
+  if (guard?.valid && rebuildMagpie) {
+    // The explicit DELETE rewound the server cuts. A working daemon must
+    // not delay attribution of the immediate all-history rebuild.
+    config.magpieStartAt = 'none';
+    saveConfig(config);
+  }
   // Asked by both cut rules below, at most once per sync and only if one of
   // them needs it: on Windows the answer is a PowerShell call. Only a service
   // that can still start counts (#238): one whose registered node/npx/bin is
@@ -436,6 +447,7 @@ async function runSyncPasses({
   const archiveMoves = new Map();
   const magpie = createMagpieContext({
     startAt: config.magpieStartAt,
+    tierCuts: guard?.tierCuts,
     onArchiveMove(entry, original, model) {
       const window = { source: entry.source, hostname: host, project: uploadProject ? bucketProject(entry.project) : 'unknown',
         bucketStart: roundToHalfHour(entry.timestamp).toISOString() };
@@ -504,14 +516,36 @@ async function runSyncPasses({
   // Once every other tool has been synced, report it the way a failed second
   // pass is reported (#131): one stderr line, the last one, naming what did
   // upload; exit code 1; a fixed code in the sync history.
+  const windowIssues = new Map();
+  const seenWindows = new Set();
+  let windowFailure = false;
+  const noteWindow = ({ source, key }, { status = 'held', code }) => {
+    if (seenWindows.has(key)) return;
+    seenWindows.add(key);
+    record.noteWindow(source, status, code);
+    if (status === 'accepted') return;
+    if (!['ledger_pending', 'indexing'].includes(code)) windowFailure = true;
+    if (!windowIssues.has(source)) {
+      record.noteWarning(source, 'upload_withheld');
+      windowIssues.set(source, { held: 0, rejected: 0, reasons: {} });
+    }
+    const stats = windowIssues.get(source);
+    stats[status]++;
+    stats.reasons[code] = (stats.reasons[code] || 0) + 1;
+  };
+  const windowNotice = () => [...windowIssues].map(([s, stats]) => s + ' ' + windowSummary(stats)).join('，');
   const finishPasses = (ingested) => {
-    if (!codexHeld) return ingested;
-    console.error(failure(uploadedAnything()
-      ? `${partialLabel()}: ${CODEX_ULTRAFAST_HOLD_FAILURE}`
-      : `同步未完成: ${CODEX_ULTRAFAST_HOLD_FAILURE}`));
-    record.finish({ failure: { code: 'codex_held' } });
-    const err = new Error('CODEX_HELD');
-    err.code = 'CODEX_HELD';
+    const notice = windowNotice();
+    if (!codexHeld && !windowFailure) {
+      if (notice) console.error(dim(notice));
+      return ingested;
+    }
+    const reason = [codexHeld && CODEX_ULTRAFAST_HOLD_FAILURE, notice].filter(Boolean).join('，');
+    console.error(failure((uploadedAnything() ? partialLabel() : '同步未完成') + ': ' + reason));
+    const code = codexHeld ? 'codex_held' : 'window_guard_held';
+    record.finish({ failure: { code } });
+    const err = new Error(code.toUpperCase());
+    err.code = err.message;
     if (throws) throw err;
     process.exit(1);
   };
@@ -553,6 +587,7 @@ async function runSyncPasses({
         extraRoots: extraRootList(config.extraRoots?.[source]),
         previousInfo: state.parserMeta?.[source],
         magpie,
+        ...(source === 'antigravity' && guard?.scopes.has(source) ? { callModels: true } : {}),
         ...(source === 'codex' ? {
           codexExtraHome: codexHome,
           codexUltrafastStartAt: codexUltrafast.startAt,
@@ -623,6 +658,7 @@ async function runSyncPasses({
     // state and force a full re-upload next run.
     const okSources = new Set();
     const incompleteThrough = new Map();
+    const incomplete = new Map();
     const replayWindows = [];
     const replaySessions = new Set();
     const replayActivity = new Set();
@@ -643,6 +679,14 @@ async function runSyncPasses({
         continue;
       }
       const { sessions, skipped, warnings, indexing, incompleteThroughMs, info } = normalized;
+      if (guard && (skipped || indexing || incompleteThroughMs != null
+        || (source === 'antigravity' && warnings.length))) {
+        // File mtimes are not proof of coverage. Only complete reads or
+        // explicit parser evidence can support the server's digest.
+        const progress = indexing && incompleteThroughMs == null;
+        incomplete.set(source, { code: progress ? 'indexing' : 'incomplete_read',
+          completeAfterMs: progress && !skipped ? normalized.windowCoverage?.completeAfterMs : undefined });
+      }
       let buckets = normalized.buckets;
       // A fork can replay calls later than the unreadable parent's mtime.
       // Map its windows exactly as for upload, including hidden projects.
@@ -719,7 +763,10 @@ async function runSyncPasses({
       ? planMagpieMigration(buckets, state, { ...options, incompleteThrough, replayWindows })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
-    if (allBuckets.length === 0 && allSessions.length === 0) {
+    const guardInPass = guard && parserOutcomes.some(({ source }) => guardSource(source));
+    const guardPending = guardInPass && (replayWindows.length || magpie.pending.length
+      || magpie.incomplete || incomplete.size || rebuildMagpie || state.windowRetries);
+    if (!guardPending && allBuckets.length === 0 && allSessions.length === 0) {
       // Successful parsers emitted no live items. Prune their old keys even on
       // this fast path; otherwise deleting the final local log would leave dead
       // state entries forever. Failed-parser sources remain protected.
@@ -787,8 +834,11 @@ async function runSyncPasses({
     // incremental forever after.
     announceIdentityChange();
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
-    const magpiePlan = planMagpie(allBuckets, {
+    const plan = planWindows(allBuckets, state, guardInPass ? guard : null,
+      { host, magpie, incomplete, replayWindows, rebuildMagpie });
+    const magpiePlan = planMagpie(plan.ordinary, {
       ...magpie,
+      guardedSources: plan.sources,
       archiveMoves,
       pending: magpie.pending.map(b => ({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' })),
     });
@@ -845,7 +895,7 @@ async function runSyncPasses({
     const changedBuckets = [];
     const changedSessions = [];
     const changedActivity = [];
-    const liveBucketKeys = new Set([...magpiePlan.preserveBuckets, ...migration.preserveBuckets]);
+    const liveBucketKeys = new Set([...plan.preserve, ...magpiePlan.preserveBuckets, ...migration.preserveBuckets]);
     const liveSessionKeys = new Set([...migration.preserveSessions, ...replaySessions]);
     const liveActivityKeys = activityEnabled ? new Set(replayActivity) : undefined;
     // key -> hash, committed to state only after the owning batch's upload
@@ -899,6 +949,8 @@ async function runSyncPasses({
     for (const key of pendingBucketState.keys()) noteUnsent(`b:${key}`);
     for (const key of pendingSessionState.keys()) noteUnsent(`s:${key}`);
     for (const key of pendingActivityState.keys()) noteUnsent(`a:${key}`);
+    for (const unit of plan.send) noteUnsent('w:' + unit.key);
+    for (const unit of plan.held) noteUnsent('w:' + unit.key);
     const heldInfos = new Map(parserInfos
       .filter(({ source }) => unsentBySource.has(source))
       .map(item => [item.source, item]));
@@ -926,11 +978,27 @@ async function runSyncPasses({
     const stateSize = () => Object.keys(state.buckets).length + Object.keys(state.sessions).length
       + Object.keys(state.activity).length;
     const before = stateSize();
+    // A legacy upload can race another collector's enrollment. Keep the
+    // pre-prune values of renamed keys available for a 409 receipt.
+    const legacyChanges = new Set(changedBuckets.filter(b => guardSource(b.source)).map(windowKey));
+    const retired = new Map();
+    if (legacyChanges.size) {
+      for (const key of Object.keys(state.buckets)) {
+        if (liveBucketKeys.has(key)) continue;
+        const b = splitBucketKey(key);
+        if (b.hostname !== host) continue;
+        const id = windowKey(b);
+        if (!legacyChanges.has(id)) continue;
+        if (!retired.has(id)) retired.set(id, []);
+        retired.get(id).push([key, state.buckets[key]]);
+      }
+    }
     pruneState(state, liveBucketKeys, liveSessionKeys, okSources, liveActivityKeys);
     const pruned = before - stateSize();
-    if (pruned > 0 || metaChanged) saveState(state, identity);
+    if (pruned > 0 || metaChanged || plan.retriesPruned) saveState(state, identity);
 
-    if (changedBuckets.length === 0 && changedSessions.length === 0 && changedActivity.length === 0) {
+    if (changedBuckets.length === 0 && changedSessions.length === 0 && changedActivity.length === 0
+      && !plan.send.length && !plan.held.length) {
       if (!quiet && final) {
         if (uploadedAnything()) printDashboardLink();
         else console.log(dim('无新增数据。'));
@@ -955,10 +1023,6 @@ async function runSyncPasses({
     let totalRejectedBuckets = 0;
     const rejectedSources = new Set();
     const droppedSources = new Set();
-    const bucketBatches = Math.ceil(allBucketsToSend.length / BATCH_SIZE);
-    const sessionBatches = Math.ceil(allSessionsToSend.length / SESSION_BATCH_SIZE);
-    const activityBatches = Math.ceil(allActivityToSend.length / ACTIVITY_BATCH_SIZE);
-    const totalBatches = Math.max(bucketBatches, sessionBatches, activityBatches, 1);
     // One syncId per runSync, shared by both passes.
     syncClient ??= createSyncClient({
       defaultSurface: surface,
@@ -966,13 +1030,21 @@ async function runSyncPasses({
       // Declared on every batch; undefined (no Codex in this sync) sends nothing.
       codexUltrafastStartAt: codexUltrafast.hold ? undefined : codexUltrafast.startAt,
     });
+    const batches = buildBatches({
+      buckets: changedBuckets, sessions: changedSessions, activity: changedActivity, client: syncClient, guard, plan,
+      bucketSize: BATCH_SIZE, sessionSize: SESSION_BATCH_SIZE, activitySize: ACTIVITY_BATCH_SIZE,
+    });
+    for (const unit of plan.held) noteWindow(unit, unit);
+    const totalBatches = batches.length;
+    if (!totalBatches) return 0;
+    const guardRows = batches.reduce((n, b) => n + b.units.reduce((sum, u) => sum + u.size, 0), 0);
 
     // Say up front how much is about to go up. A first sync (or one that
     // backfills after a parser was broken) can be thousands of batches, and with
     // only a per-batch progress line the user cannot tell a long upload from a
     // hung one -- which is exactly how a silently failing parser stayed hidden.
     if (!quiet) {
-      const pending = [`${allBucketsToSend.length} buckets`];
+      const pending = [`${allBucketsToSend.length + guardRows} buckets`];
       if (allSessionsToSend.length > 0) pending.push(`${allSessionsToSend.length} sessions`);
       if (allActivityToSend.length > 0) pending.push(`${allActivityToSend.length} activity`);
       const batchNote = totalBatches > 1 ? `，分 ${totalBatches} 批` : '';
@@ -984,13 +1056,11 @@ async function runSyncPasses({
 
     try {
       for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
-        const batch = allBucketsToSend.slice(batchIdx * BATCH_SIZE, (batchIdx + 1) * BATCH_SIZE);
-        const batchSessions = allSessionsToSend.slice(batchIdx * SESSION_BATCH_SIZE, (batchIdx + 1) * SESSION_BATCH_SIZE);
-        const batchActivity = activityUnacknowledged ? []
-          : allActivityToSend.slice(batchIdx * ACTIVITY_BATCH_SIZE, (batchIdx + 1) * ACTIVITY_BATCH_SIZE);
+        const { buckets: batch, sessions: batchSessions, activity, windowGuard, units } = batches[batchIdx];
+        const batchActivity = activityUnacknowledged ? [] : activity;
         // Batches that were there only for rows the server has stopped
         // acknowledging carry nothing left to send.
-        if (batchIdx > 0 && batch.length === 0 && batchSessions.length === 0 && batchActivity.length === 0) continue;
+        if (!units.length && batch.length === 0 && batchSessions.length === 0 && batchActivity.length === 0) continue;
         const batchNum = batchIdx + 1;
         const prefix = totalBatches > 1 ? `  ${dim(`[${batchNum}/${totalBatches}]`)} 上传中 ` : '  上传中 ';
 
@@ -1006,13 +1076,17 @@ async function runSyncPasses({
         let batchBytes = 0;
         const result = await ingest(apiUrl, config.apiKey, batch, {
           client: forBatch(syncClient, batchIdx, totalBatches),
+          windowGuard,
           onProgress(sent, total) {
             batchBytes = total;
             const pct = Math.round((sent / total) * 100);
             process.stdout.write(`\r${prefix}${dim(`${formatBytes(sent)}/${formatBytes(total)} (${pct}%)${etaNote}`)}\x1b[K`);
           },
         }, batchSessions.length > 0 ? batchSessions : undefined,
-        batchActivity.length > 0 ? batchActivity : undefined);
+        batchActivity.length > 0 ? batchActivity : undefined).catch(err => {
+          for (const unit of units) noteWindow(unit, { code: err.guardCode || 'upload_failed' });
+          throw err;
+        });
         uploadedBytes += batchBytes;
         totalIngested += result.ingested ?? batch.length;
         totalSessionsSynced += result.sessions ?? 0;
@@ -1041,7 +1115,27 @@ async function runSyncPasses({
         // the next batch: if a later upload fails or the process exits abruptly,
         // the next sync retries only the uncommitted suffix.
         let batchStateChanged = false;
+        if (windowGuard) {
+          const confirmed = receipts(windowGuard, result.windowGuard);
+          for (const unit of units) {
+            const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
+            noteWindow(unit, decision);
+            if (commitWindow(state, unit, decision)) batchStateChanged = true;
+            if (decision.status === 'accepted') markCommitted('w:' + unit.key);
+          }
+        }
         for (const b of batch) {
+          // The 409 gives a count, not the refused source names. Keep every
+          // possible legacy write pending. Other sources still committed.
+          if (result.code === 'window_guard_required' && guardSource(b.source)) {
+            const id = windowKey(b);
+            for (const [key, hash] of retired.get(id) || []) {
+              state.buckets[key] = hash;
+              batchStateChanged = true;
+            }
+            noteWindow({ source: b.source, key: id }, { code: result.code });
+            continue;
+          }
           // A source unknown to an older backend may become valid after deploy.
           // Leave those hashes uncommitted so the next sync retries them instead
           // of turning a temporary release-order mismatch into permanent loss.
@@ -1098,7 +1192,7 @@ async function runSyncPasses({
         record.flush();
       }
 
-      if (totalBatches > 1 || allBucketsToSend.length > 0) {
+      if (totalBatches > 1 || allBucketsToSend.length > 0 || guardRows > 0) {
         process.stdout.write('\r\x1b[K');
       }
       const syncParts = [`${totalIngested} buckets`];
@@ -1153,11 +1247,8 @@ async function runSyncPasses({
         if (throws) throw err;
         process.exit(1);
       }
-      if (uploadedAnything()) {
-        console.error(failure(`${partialLabel()}: ${err.message}`));
-      } else {
-        console.error(failure(`同步失败: ${err.message}`));
-      }
+      const detail = [err.message, windowNotice()].filter(Boolean).join('，');
+      console.error(failure((uploadedAnything() ? partialLabel() : '同步失败') + ': ' + detail));
       // Only the category (and an HTTP status number) is recorded, never the
       // message: it carries the server's response body.
       record.finish({ failure: syncFailureFromError(err) });

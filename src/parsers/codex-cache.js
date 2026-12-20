@@ -16,7 +16,9 @@ import { join } from 'node:path';
 // separate from ~/.vibe-usage/state.json, whose hashes are the authoritative
 // record of successful uploads and must remain backward-compatible.
 export const CODEX_CACHE_SCHEMA_VERSION = 1;
-export const CODEX_PARSER_ALGORITHM_VERSION = 9;
+export const CODEX_PARSER_ALGORITHM_VERSION = 10;
+// v10 retains the raw tool tier for Magpie. Replay, header, and native
+// accounting are unchanged. Read v9 entries in place, never v9 tails.
 // Version 9 reads a rollout's lines on raw 0x0a bytes instead of
 // `node:readline` (codex.js `jsonlLines()`), because Node 24's `readline` also
 // ends a line at U+2028 and U+2029 and Codex writes both unescaped inside JSON
@@ -87,17 +89,13 @@ const MAGPIE_FREE_COMPATIBLE_ALGORITHM_VERSIONS = new Set();
 // made of. Version 5 is not listed for exactly that reason: its headers and
 // indexes carry no model provider, and it fingerprinted durable usage records
 // without their response id.
-// Version 9: none -- every older index counts fewer records than version 9
-// reads (see the version-9 note above), so replaying from one would raise
-// "Codex rollout changed while syncing" on every run.
-const SAME_HEADER_AND_INDEX_ALGORITHM_VERSIONS = new Set();
-// Where each older version keeps its entries, newest first: version 7 in its
-// own folder, versions up to 6 in the per-home directory itself.
-// Version 9: none -- no entry of an older version is taken at all.
-const OLDER_ENTRY_FOLDERS = [];
+// Older-than-v9 indexes can count fewer records due to Unicode line splitting.
+const SAME_HEADER_AND_INDEX_ALGORITHM_VERSIONS = new Set([9]);
+// Only v9 has compatible headers and replay indexes.
+const OLDER_ENTRY_FOLDERS = ['v9'];
 
 function acceptedOlderSummaryAlgorithm(version, magpieFree) {
-  return MERGED_ULTRAFAST_SUMMARY_ALGORITHM_VERSIONS.has(version)
+  return version === 9 || MERGED_ULTRAFAST_SUMMARY_ALGORITHM_VERSIONS.has(version)
     || (magpieFree === true && MAGPIE_FREE_COMPATIBLE_ALGORITHM_VERSIONS.has(version));
 }
 
@@ -241,7 +239,10 @@ export function loadOlderCodexFileCache(codexHome, filePath, signature, { magpie
     if (!entry || !signatureMatches(entry.signature, signature)) continue;
     const parts = partsAccepted(entry.algorithmVersion);
     found ??= { signature: entry.signature, entry: null, header: null, index: null, copyOf: null };
-    if (!found.entry && summaryAccepted(entry.algorithmVersion)) found.entry = entry;
+    if (!found.entry && summaryAccepted(entry.algorithmVersion)
+      && Array.isArray(entry.result?.magpieEntries) && entry.result.magpieEntries.length === 0) {
+      found.entry = entry;
+    }
     if (parts) {
       found.header ??= entry.header || null;
       found.index ??= entry.index || null;
@@ -404,7 +405,7 @@ export function olderSummaryAccepted(version, { magpieFree = false } = {}) {
  * GPT-6.2-Astra review, 2026-11-20.)
  */
 export function olderEntryRecordable(version) {
-  return MERGED_ULTRAFAST_SUMMARY_ALGORITHM_VERSIONS.has(version);
+  return version === 9 || MERGED_ULTRAFAST_SUMMARY_ALGORITHM_VERSIONS.has(version);
 }
 
 /** Removes this version's entry only; an older collector's files are not ours to delete. */

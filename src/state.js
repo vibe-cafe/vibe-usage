@@ -75,6 +75,8 @@ export function loadState(identity) {
     const withMeta = (value) => ({
       ...value,
       ...(activity ? { activity } : {}),
+      ...(parsed.windowRetries && typeof parsed.windowRetries === 'object' && !Array.isArray(parsed.windowRetries)
+        ? { windowRetries: parsed.windowRetries } : {}),
       ...(Object.keys(parserMeta).length > 0 ? { parserMeta } : {}),
     });
     if (!isIdentity(identity) || !isIdentity(parsed.identity)) {
@@ -166,6 +168,8 @@ export function saveState(state, identity) {
     && Object.keys(state.parserMeta).length > 0) {
     payload.parserMeta = state.parserMeta;
   }
+  // Disposable hints only. Older collectors drop them on their next save.
+  if (state.windowRetries && Object.keys(state.windowRetries).length) payload.windowRetries = state.windowRetries;
   if (isIdentity(identity)) {
     payload.identity = {
       apiUrl: identity.apiUrl,
