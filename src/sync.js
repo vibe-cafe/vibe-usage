@@ -637,8 +637,7 @@ async function runSyncPasses({
     ]);
   }
 
-  const singlePass = deferredSettled;
-  if (singlePass) {
+  if (deferredSettled) {
     const bySource = new Map([...localOutcomes, ...await deferredOutcomes].map(o => [o.source, o]));
     status.stop();
     return finishPasses(await syncOutcomes(parserRegistry.map(([source]) => bySource.get(source))));
@@ -669,7 +668,8 @@ async function runSyncPasses({
         closeSync: true,
       }, []);
     } catch {
-      // Older servers ignore this marker. Its loss cannot undo an upload.
+      // A failed close only delays the server's completion time to the next
+      // upload; the data and this sync's result stay as they are.
     }
   }
   return finishPasses(firstPassIngested + secondPassIngested);
@@ -1116,6 +1116,7 @@ async function runSyncPasses({
     // The server marks a sync complete on its last batch. Reserve one slot
     // while Cursor is still reading, then use the actual total in pass two.
     const batchCount = batchesSent + totalBatches + (final ? 0 : 1);
+    const passStart = batchesSent;
     const guardRows = batches.reduce((n, b) => n + b.units.reduce((sum, u) => sum + u.size, 0), 0);
 
     // Say up front how much is about to go up. A first sync (or one that
@@ -1152,8 +1153,11 @@ async function runSyncPasses({
         });
         const etaNote = remaining === null ? '' : ` · 预计还需 ${formatDuration(remaining)}`;
 
-        // One pass keeps its original indexes even if an activity batch was skipped.
-        const batchIndex = singlePass ? batchIdx : batchesSent;
+        // A closing pass keeps each batch's planned index, so its last batch
+        // still closes the sync if an activity batch was skipped; a single pass
+        // (passStart 0) sends exactly what it did before. The first of two
+        // passes numbers what it sent, and the next pass continues from there.
+        const batchIndex = final ? passStart + batchIdx : batchesSent;
         let batchBytes = 0;
         const result = await ingest(apiUrl, config.apiKey, batch, {
           client: forBatch(syncClient, batchIndex, batchCount),

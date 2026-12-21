@@ -46,7 +46,7 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
 
 export function encodeIngestBody(buckets, opts, sessions, activity) {
   const payload = { buckets };
-  if (sessions?.length || opts?.closeSync) payload.sessions = sessions;
+  if (sessions?.length || opts?.closeSync) payload.sessions = sessions ?? [];
   if (activity && activity.length > 0) payload.activity = activity;
   if (opts?.client) payload.client = opts.client;
   if (opts?.windowGuard) payload.windowGuard = opts.windowGuard;
