@@ -23,8 +23,10 @@ function sleep(ms) {
 }
 
 export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) {
+  // The empty completion marker uses the same route, but has no data to retry.
+  const attempts = opts?.closeSync ? 1 : MAX_RETRIES;
   let lastError;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       return await _send(apiUrl, apiKey, buckets, opts, sessions, activity);
     } catch (err) {
@@ -33,7 +35,7 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
       if (err.message === 'UNAUTHORIZED' || err.statusCode >= 400 && err.statusCode < 500 || err.code === 'EPROXYUNRESOLVED') {
         throw err;
       }
-      if (attempt < MAX_RETRIES - 1) {
+      if (attempt < attempts - 1) {
         // `opts.sleep` / `opts.random`: test hooks, like fetchSettings' `retry`.
         await (opts?.sleep ?? sleep)(retryDelayMs(attempt, opts?.random));
       }
@@ -44,7 +46,7 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
 
 export function encodeIngestBody(buckets, opts, sessions, activity) {
   const payload = { buckets };
-  if (sessions && sessions.length > 0) payload.sessions = sessions;
+  if (sessions?.length || opts?.closeSync) payload.sessions = sessions ?? [];
   if (activity && activity.length > 0) payload.activity = activity;
   if (opts?.client) payload.client = opts.client;
   if (opts?.windowGuard) payload.windowGuard = opts.windowGuard;

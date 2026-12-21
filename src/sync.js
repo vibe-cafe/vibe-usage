@@ -564,6 +564,7 @@ async function runSyncPasses({
   // A sync may run as two passes (see below); these lines print once, and
   // the upload client (one syncId per runSync) is created once.
   let syncClient = null;
+  let batchesSent = 0;
   // What the server accepted so far in this runSync, across both passes. A
   // pass that uploaded only sessions (e.g. Qoder CLI) counts as an upload too.
   // The sync record owns the counter, so every failure records it as well.
@@ -653,10 +654,25 @@ async function runSyncPasses({
   const pendingSources = deferredEntries.map(([source]) => source).join(', ');
   if (!quiet) console.log(dim(`  ${pendingSources}: 仍在读取用量数据，先上传其他工具`));
   const firstPassIngested = await syncOutcomes(localOutcomes, { final: false });
+  const firstPassBatches = batchesSent;
   status.start(elapsedMs => `正在等待 ${pendingSources}${phaseElapsed(elapsedMs)}`);
   const lateOutcomes = await deferredOutcomes;
   status.stop();
-  return finishPasses(firstPassIngested + await syncOutcomes(lateOutcomes));
+  const secondPassIngested = await syncOutcomes(lateOutcomes);
+  // Any early return can leave the reserved last batch empty. Count requests,
+  // since a real batch can carry only sessions or have zero accepted buckets.
+  if (firstPassBatches > 0 && batchesSent === firstPassBatches) {
+    try {
+      await ingest(apiUrl, config.apiKey, [], {
+        client: forBatch(syncClient, batchesSent, batchesSent + 1),
+        closeSync: true,
+      }, []);
+    } catch {
+      // A failed close only delays the server's completion time to the next
+      // upload; the data and this sync's result stay as they are.
+    }
+  }
+  return finishPasses(firstPassIngested + secondPassIngested);
 
   // One diff-and-upload pass over a set of parser outcomes. `final` is false
   // only for the first of two passes (see above): that pass stays quiet about
@@ -1097,6 +1113,10 @@ async function runSyncPasses({
     for (const unit of plan.held) noteWindow(unit, unit);
     const totalBatches = batches.length;
     if (!totalBatches) return 0;
+    // The server marks a sync complete on its last batch. Reserve one slot
+    // while Cursor is still reading, then use the actual total in pass two.
+    const batchCount = batchesSent + totalBatches + (final ? 0 : 1);
+    const passStart = batchesSent;
     const guardRows = batches.reduce((n, b) => n + b.units.reduce((sum, u) => sum + u.size, 0), 0);
 
     // Say up front how much is about to go up. A first sync (or one that
@@ -1133,9 +1153,14 @@ async function runSyncPasses({
         });
         const etaNote = remaining === null ? '' : ` · 预计还需 ${formatDuration(remaining)}`;
 
+        // A closing pass keeps each batch's planned index, so its last batch
+        // still closes the sync if an activity batch was skipped; a single pass
+        // (passStart 0) sends exactly what it did before. The first of two
+        // passes numbers what it sent, and the next pass continues from there.
+        const batchIndex = final ? passStart + batchIdx : batchesSent;
         let batchBytes = 0;
         const result = await ingest(apiUrl, config.apiKey, batch, {
-          client: forBatch(syncClient, batchIdx, totalBatches),
+          client: forBatch(syncClient, batchIndex, batchCount),
           windowGuard,
           onProgress(sent, total) {
             batchBytes = total;
@@ -1147,6 +1172,7 @@ async function runSyncPasses({
           for (const unit of units) noteWindow(unit, { code: err.guardCode || 'upload_failed' });
           throw err;
         });
+        batchesSent++;
         uploadedBytes += batchBytes;
         totalIngested += result.ingested ?? batch.length;
         totalSessionsSynced += result.sessions ?? 0;

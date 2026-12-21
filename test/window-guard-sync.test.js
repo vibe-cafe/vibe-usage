@@ -811,6 +811,19 @@ test('three batches preserve confirmations across a hold and a later HTTP failur
   assert.equal(loadState().parserMeta[ag].revision, 1);
 });
 
+test('one pass keeps the original final index when the server stops acknowledging activity', async t => {
+  const f = await fixture(t);
+  f.settings.activity = true;
+  // A large window goes after both activity batches. The second is skipped.
+  f.rows = Array.from({ length: 101 }, (_, i) => bucket('m' + i, 1));
+  const activity = Array.from({ length: 501 }, (_, i) =>
+    [new Date(Date.parse(start) + i * 1800000).toISOString(), 1, 0, 0, 0, 0, 0]);
+  f.sessions = [{ source: ag, sessionHash: 'one', project: 'p', activeSeconds: 501, activity }];
+  f.modify = result => { delete result.activity; };
+  await f.sync();
+  assert.deepEqual(f.bodies.map(({ client }) => [client.batchIndex, client.batchCount]), [[0, 3], [2, 3]]);
+});
+
 test('two guarded passes keep each other’s full retries and ignore a throwing parser', async t => {
   const f = await fixture(t);
   const rows = source => [bucket('base', 10, start, 'p', source), bucket('growing', f.revision, start, 'p', source)];
@@ -872,6 +885,9 @@ test('a pending call in a deferred parser cannot mask a later substantive hold',
   };
   await f.fail();
   assert.deepEqual(history().tools.codex.windowGuard.reasons, { model_too_long: 1 });
+  // A fully held second pass still closes the sync without replaying the first pass's guard.
+  assert.equal(f.bodies.length, 2);
+  assert.deepEqual(f.bodies[1], { buckets: [], sessions: [], client: { ...f.bodies[0].client, batchIndex: 1 } });
   assert.equal(delayed.pending.length, 1);
   assert.equal(delayed.tooLong.length, 1);
   assert.deepEqual(local.pending, []);
