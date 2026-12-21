@@ -9,7 +9,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { createSyncClient, forBatch } from '../src/client-meta.js';
 import { bucketHash, bucketKey, stateIdentity } from '../src/state.js';
 
 const execFileAsync = promisify(execFile);
@@ -21,10 +22,7 @@ function readBody(req) {
   return new Promise((resolve) => {
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      resolve(req.headers['content-encoding'] === 'gzip' ? gunzipSync(raw) : raw);
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
   });
 }
 
@@ -48,7 +46,8 @@ async function withBackend(run, { fail } = {}) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/usage/ingest') {
-      const payload = JSON.parse((await readBody(req)).toString('utf8'));
+      const wire = await readBody(req);
+      const payload = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(wire) : wire);
       const sources = [...payload.buckets, ...(payload.sessions || [])].map(item => item.source);
       backend.requests++;
       const failure = fail?.({ sources, index: backend.requests });
@@ -58,6 +57,8 @@ async function withBackend(run, { fail } = {}) {
         return;
       }
       backend.ingests.push({
+        wire,
+        payload,
         sources,
         models: payload.buckets.map(b => b.model),
         syncId: payload.client?.syncId,
@@ -81,15 +82,16 @@ async function withBackend(run, { fail } = {}) {
   }
 }
 
-const bucket = (source, model = 'm') => `({
-  source: '${source}', model: '${model}', project: 'p', bucketStart: '${START}',
+const sampleBucket = (source, model = 'm') => ({
+  source, model, project: 'p', bucketStart: START,
   inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 2,
-})`;
+});
+const bucket = (source, model) => JSON.stringify(sampleBucket(source, model));
 const LOCAL_FAST = `parsers['local-fast'] = async () => ({ buckets: [${bucket('local-fast')}], sessions: [] });`;
-const cursorAfter = ms => `
+const cursorAfter = (ms, outcome = `return { buckets: [${bucket('cursor')}], sessions: [] };`) => `
   parsers['cursor'] = async () => {
     await new Promise(r => setTimeout(r, ${ms}));
-    return { buckets: [${bucket('cursor')}], sessions: [] };
+    ${outcome}
   };
 `;
 
@@ -161,10 +163,10 @@ test('a slow Cursor export no longer holds back the other tools\' upload', async
     await inSandbox(backend, async ({ run, state }) => {
       const { stdout } = await run(script(LOCAL_FAST + slowCursor()));
       assert.deepEqual(backend.ingests.map(i => i.sources), [['local-fast'], ['cursor']]);
-      // Two passes, one sync: the same syncId, each pass its own final batch.
+      // The server must not mark the sync complete while Cursor is still reading.
       assert.ok(backend.ingests[0].syncId);
       assert.equal(backend.ingests[1].syncId, backend.ingests[0].syncId);
-      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 1], [0, 1]]);
+      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 2], [1, 2]]);
       assert.match(stdout, /cursor: 仍在读取用量数据，先上传其他工具/);
       assert.equal(stdout.match(/已同步/g)?.length, 2);
       assert.equal(stdout.match(/前往 Dashboard 查看详情/g)?.length, 1);
@@ -181,8 +183,85 @@ test('a Cursor result inside the grace period keeps one pass and one summary', a
       assert.doesNotMatch(stdout, /先上传其他工具/);
       assert.equal(stdout.match(/已同步/g)?.length, 1);
       assert.deepEqual(backend.ingests.map(i => i.sources), [['local-fast', 'cursor']]);
+      // Reproduce the original one-pass wire body, substituting only the random syncId.
+      const [{ syncId, wire }] = backend.ingests;
+      const client = { ...createSyncClient({ hostname: HOST }), syncId };
+      assert.deepEqual(wire, gzipSync(JSON.stringify({
+        buckets: ['local-fast', 'cursor'].map(source => ({ ...sampleBucket(source), hostname: HOST })),
+        client: forBatch(client, 0, 1),
+      })));
     }, { env: { VIBE_USAGE_DEFERRED_GRACE_MS: '' } });
   });
+});
+
+const twoBatches = source => `Array.from({ length: 101 }, (_, i) => ({ ...${bucket(source)}, model: 'm' + i }))`;
+const LOCAL_TWO_BATCHES = `parsers['local-fast'] = async () => ${twoBatches('local-fast')};`;
+
+test('only the last Cursor batch closes a sync with multiple batches in each pass', async () => {
+  await withBackend(async backend => {
+    await inSandbox(backend, async ({ run }) => {
+      await run(script(LOCAL_TWO_BATCHES + cursorAfter(100, `return ${twoBatches('cursor')};`)));
+      assert.deepEqual(backend.ingests.map(i => i.sources.length), [100, 1, 100, 1]);
+      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 3], [1, 3], [2, 4], [3, 4]]);
+      assert.ok(backend.ingests[0].syncId);
+      assert.equal(new Set(backend.ingests.map(i => i.syncId)).size, 1);
+    });
+  });
+});
+
+test('unchanged Cursor usage closes the first pass with just the client and two empty arrays', async () => {
+  const key = bucketKey({ ...sampleBucket('cursor'), hostname: HOST });
+  const hash = bucketHash(sampleBucket('cursor'));
+  await withBackend(async backend => {
+    await inSandbox(backend, async ({ run, state }) => {
+      const { stdout } = await run(script(LOCAL_TWO_BATCHES + slowCursor()));
+      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 3], [1, 3], [2, 3]]);
+      assert.deepEqual(backend.ingests[2].payload, {
+        buckets: [], sessions: [], client: { ...backend.ingests[0].payload.client, batchIndex: 2 },
+      });
+      assert.equal(stdout.match(/已同步/g)?.length, 1);
+      assert.match(stdout, /已同步 101 buckets/);
+      assert.equal(state().buckets[key], hash);
+    }, { state: { buckets: { [key]: hash }, sessions: {} } });
+  });
+});
+
+test('a deferred parser error still closes the sync and keeps the parser warning', async () => {
+  await withBackend(async backend => {
+    await inSandbox(backend, async ({ run, state }) => {
+      const { stderr } = await run(script(LOCAL_FAST + cursorAfter(100, "throw new Error('fixture error');")));
+      assert.match(stderr, /cursor: fixture error/);
+      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 2], [1, 2]]);
+      assert.deepEqual(backend.ingests[1].sources, []);
+      assert.deepEqual(keySources(state()), ['local-fast']);
+    });
+  });
+});
+
+test('with no first-pass upload, Cursor starts at zero and a quiet repeat sends nothing', async () => {
+  await withBackend(async backend => {
+    await inSandbox(backend, async ({ run }) => {
+      const code = script(`parsers['local-fast'] = async () => [];` + cursorAfter(100));
+      assert.match((await run(code)).stdout, /先上传其他工具/);
+      assert.deepEqual(backend.ingests.map(i => i.sources), [['cursor']]);
+      assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 1]]);
+      assert.match((await run(code)).stdout, /先上传其他工具/);
+      assert.equal(backend.requests, 1);
+    });
+  });
+});
+
+test('a 500 on the empty closing request leaves the sync successful', async () => {
+  await withBackend(async backend => {
+    await inSandbox(backend, async ({ run, state }) => {
+      const { stdout, stderr } = await run(script(LOCAL_FAST + cursorAfter(100, 'return [];')));
+      assert.equal(backend.requests, 2);
+      assert.deepEqual(backend.ingests.map(i => i.sources), [['local-fast']]);
+      assert.deepEqual(keySources(state()), ['local-fast']);
+      assert.equal(stdout.match(/已同步/g)?.length, 1);
+      assert.doesNotMatch(stderr, /部分完成|同步失败|forced failure/);
+    });
+  }, { fail: ({ sources }) => sources.length === 0 && 500 });
 });
 
 test('a quiet two-pass sync prints only the result lines', async () => {
