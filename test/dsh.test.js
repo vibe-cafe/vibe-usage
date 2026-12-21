@@ -444,6 +444,7 @@ test('DSH counts DS Bot bot prompts as prompts and uses step/start as the reply 
     writeSession(sessions, 'proj-bot', 'session-bot', withSeq([
       sessionRecord('session-bot', '/home/me/.dsh/bot/workspace'),
       userRecord(1700000000000, 'bot'),
+      userRecord(1700000000010, 'runtime-context'),
       { type: 'step/start', time: 1700000040000, data: { turn: 1, step: 1 } },
       assistantRecord(1700000050000, 'model-a', { inputTokens: 5, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0 }),
     ]), true);
@@ -452,40 +453,52 @@ test('DSH counts DS Bot bot prompts as prompts and uses step/start as the reply 
     assert.equal(result.sessions.length, 1);
     assert.equal(result.sessions[0].activeSeconds, 10);
     assert.equal(result.sessions[0].project, 'workspace');
+    assert.equal(result.sessions[0].messageCount, 2);
+    assert.equal(result.sessions[0].userMessageCount, 1);
+    assert.equal(result.sessions[0].userPromptHours.reduce((a, b) => a + b, 0), 1);
   });
 });
 
-test('DSH attributes DS Bot sessions to their Bot name', { skip: !hasBuiltinZstd }, async () => {
+test('DSH keeps injected user messages as timing boundaries without counting them', { skip: !hasBuiltinZstd }, async () => {
   await withDshSessions(async (sessions) => {
-    const home = join(sessions, '..');
-    mkdirSync(join(home, 'bot'), { recursive: true });
-    writeFileSync(join(home, 'bot', 'state.json'), JSON.stringify({
-      bots: {
-        'session-bot-id': { id: 'session-bot-id', name: '测试 Bot', sessionId: 'session-bot-main' },
-      },
-    }));
-    const previousHome = process.env.DSH_HOME;
-    const previousBotProjects = process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
-    process.env.DSH_HOME = home;
-    process.env.VIBE_USAGE_DSH_BOT_PROJECTS = '1';
-    try {
-      writeSession(sessions, 'proj-bot', 'session-bot-main', withSeq([
-        sessionRecord('session-bot-main', '/home/me/.dsh/bot/workspace'),
-        userRecord(1700000000000, 'bot'),
-        assistantRecord(1700000010000, 'model-a', { inputTokens: 5, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0 }),
-      ]), true);
+    writeSession(sessions, 'proj-context', 'session-context', withSeq([
+      sessionRecord('session-context', '/home/me/proj-context'),
+      userRecord(1700000000000, 'user'),
+      userRecord(1700000030000, 'plugin'),
+      userRecord(1700000040000, 'time-context'),
+      userRecord(1700000050000, 'bot'),
+      assistantRecord(1700000060000, 'model-a', { inputTokens: 5, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0 }),
+    ]), true);
 
-      const result = await parse();
-      assert.equal(result.buckets.length, 1);
-      assert.equal(result.buckets[0].project, '测试 Bot');
-      assert.equal(result.sessions.length, 1);
-      assert.equal(result.sessions[0].project, '测试 Bot');
-    } finally {
-      if (previousHome === undefined) delete process.env.DSH_HOME;
-      else process.env.DSH_HOME = previousHome;
-      if (previousBotProjects === undefined) delete process.env.VIBE_USAGE_DSH_BOT_PROJECTS;
-      else process.env.VIBE_USAGE_DSH_BOT_PROJECTS = previousBotProjects;
-    }
+    const result = await parse();
+    assert.equal(result.sessions.length, 1);
+    assert.equal(result.sessions[0].activeSeconds, 10);
+    assert.equal(result.sessions[0].messageCount, 3);
+    assert.equal(result.sessions[0].userMessageCount, 2);
+    assert.equal(result.sessions[0].userPromptHours.reduce((a, b) => a + b, 0), 2);
+  });
+});
+
+test('DSH keeps cross-version fork dedup when inherited V3 tool results are user messages', { skip: !hasBuiltinZstd }, async () => {
+  await withDshSessions(async (sessions) => {
+    const inheritedParent = withSeq(identifiedTurn('parent', 100), 10);
+    const inheritedChild = withSeq([
+      ...identifiedTurn('parent', 100),
+      userRecord(1700000105000, 'tool'),
+    ], 20);
+    writeSession(sessions, 'project', 'parent-tools', [
+      versionedHeader('parent-tools', 4), ...inheritedParent,
+    ], true, 4);
+    writeSession(sessions, 'project', 'child-tools', [
+      versionedHeader('child-tools', 3, { parentSession: 'parent-tools', isSeeded: true }),
+      ...inheritedChild,
+      { ...endSeedRecord(23), data: { inherited: true } },
+      ...withSeq(identifiedTurn('child', 300, 1700000200000), 24),
+    ], true, 3);
+
+    const result = await parse();
+    assert.equal(result.skipped, undefined);
+    assert.equal(result.buckets.find((bucket) => bucket.project === 'child-tools').inputTokens, 307);
   });
 });
 

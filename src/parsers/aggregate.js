@@ -279,20 +279,25 @@ function closeRun(accumulator) {
 
 export function accumulateSessionEvent(accumulator, event) {
   const timestampMs = event.timestamp.getTime();
+  const timingOnly = event.timingOnly === true;
   if (accumulator.lastTimestampMs !== null && timestampMs < accumulator.lastTimestampMs) {
     accumulator.ordered = false;
   }
   const previousMs = accumulator.lastTimestampMs;
-  if (accumulator.first === null) accumulator.first = event;
-  accumulator.last = event;
+  if (!timingOnly && accumulator.first === null) accumulator.first = event;
+  if (!timingOnly) {
+    accumulator.last = event;
+    accumulator.messageCount++;
+  }
   accumulator.lastTimestampMs = timestampMs;
-  accumulator.messageCount++;
 
   if (event.role === 'user') {
     if (accumulator.replyMode === 'runs') closeRun(accumulator);
     accumulator.lastUserMs = timestampMs;
-    accumulator.userMessageCount++;
-    accumulator.userPromptHours[event.timestamp.getUTCHours()]++;
+    if (!timingOnly) {
+      accumulator.userMessageCount++;
+      accumulator.userPromptHours[event.timestamp.getUTCHours()]++;
+    }
     return;
   }
   if (accumulator.replyMode === 'runs') {

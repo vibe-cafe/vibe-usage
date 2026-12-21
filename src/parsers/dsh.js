@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import zlib from 'node:zlib';
-import { getDshHome, getDshSessionsDir } from '../tools.js';
+import { getDshSessionsDir } from '../tools.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import {
   commitFileEntries,
@@ -16,15 +15,15 @@ import {
   saveSourceSnapshot,
   statToken,
 } from './parser-cache.js';
-import { queryDbJson, withNodeSqliteSnapshotOnLock } from './sqlite.js';
 
 const SOURCE = 'dsh';
 // 2: cached models carry `project` instead of the session's full `cwd`.
 // 3: model time (2026-11-25) -- file entries keep each reply's output tokens,
 // zero included, and the whole-source snapshot holds sessions with 5-minute
 // cells. An earlier release keeps reading its own version.
-// 4: DS Bot/agent prompts are timing events, each reply uses its own step/start
-// as the request time, and DS Bot workspace sessions map to their Bot's name.
+// 4: DS Bot/agent prompts are real sessions, every user/message stays a timing
+// boundary without counting as a prompt, and each reply uses its own step/start
+// as the request time.
 const DSH_CACHE_ALGO = 4;
 
 // Verified against deepseek-ai/deepseek-harness, released formats V0-V4:
@@ -223,92 +222,6 @@ function isPromptSource(source) {
   return source.form === 'relay';
 }
 
-/**
- * Map DS Bot sessions to the Bot/room/agent that owns them.
- *
- * DS Bot keeps every Bot's working directory at the same workspace, so the
- * header cwd yields one project ("workspace") for every Bot. That makes the
- * dashboard's project filter and per-project active time attribute all Bots to
- * one bucket. DS Bot's own usage ledger records each Session's owner, and its
- * state file has the current names. Read both when present; non-DS-Bot
- * sessions keep their cwd project. A missing/unreadable ledger falls back to
- * the state file (current Bot sessions only) and never fails the DSH parser.
- */
-function loadDshBotProjects() {
-  // Project names feed the upload keys. Turning a Bot's whole existing history
-  // from `workspace` into its Bot name creates a parallel set of server rows
-  // (the server keeps both projects), so do not change it during a normal
-  // upgrade; enable only together with a reset/re-upload of the machine.
-  if (!process.env.VIBE_USAGE_DSH_BOT_PROJECTS) return null;
-  const botDir = join(getDshHome(), 'bot');
-  const statePath = join(botDir, 'state.json');
-  const dbPath = join(botDir, 'usage.sqlite');
-  if (!existsSync(statePath) && !existsSync(dbPath)) return null;
-
-  const ownerNames = new Map();
-  const bySession = new Map();
-
-  if (existsSync(statePath)) {
-    try {
-      const state = JSON.parse(readFileSync(statePath, 'utf8'));
-      if (state && typeof state === 'object') {
-        if (state.bots && typeof state.bots === 'object') {
-          for (const [id, bot] of Object.entries(state.bots)) {
-            const name = typeof bot?.name === 'string' ? bot.name.trim() : '';
-            if (!name) continue;
-            ownerNames.set(id, name);
-            if (typeof bot.sessionId === 'string' && bot.sessionId) {
-              bySession.set(bot.sessionId, name);
-            }
-          }
-        }
-        if (state.rooms && typeof state.rooms === 'object') {
-          for (const [id, room] of Object.entries(state.rooms)) {
-            const name = typeof room?.name === 'string' ? room.name.trim() : '';
-            if (name) ownerNames.set('room:' + (typeof room.id === 'string' && room.id ? room.id : id), name);
-          }
-        }
-        if (state.agents && typeof state.agents === 'object') {
-          for (const [id, agent] of Object.entries(state.agents)) {
-            const name = typeof agent?.name === 'string' ? agent.name.trim() : '';
-            if (name) ownerNames.set('agent:' + (typeof agent.id === 'string' && agent.id ? agent.id : id), name);
-          }
-        }
-      }
-    } catch {
-      // The state file is a live file for another app; read failures just mean
-      // this sync has no Bot names to add.
-    }
-  }
-
-  if (existsSync(dbPath)) {
-    let rows = [];
-    try {
-      const queried = withNodeSqliteSnapshotOnLock(dbPath, (db) =>
-        db.prepare('SELECT session, owner, name FROM owners').all(),
-      );
-      rows = queried.supported
-        ? queried.value
-        : queryDbJson(dbPath, 'SELECT session, owner, name FROM owners', { timeout: 5000 });
-    } catch {
-      rows = [];
-    }
-    for (const row of Array.isArray(rows) ? rows : []) {
-      const session = typeof row?.session === 'string' ? row.session : '';
-      if (!session) continue;
-      const owner = typeof row.owner === 'string' ? row.owner : '';
-      const storedName = typeof row.name === 'string' ? row.name.trim() : '';
-      const name = ownerNames.get(owner) || storedName;
-      if (name) bySession.set(session, name);
-    }
-  }
-
-  if (bySession.size === 0) return null;
-  const entries = [...bySession].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const sig = createHash('sha256').update(JSON.stringify(entries)).digest('hex').slice(0, 16);
-  return { bySession, sig };
-}
-
 function toCount(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : 0;
@@ -336,10 +249,12 @@ function isUserMessageRecord(rec) {
  * instead require isSeeded and use the LAST end-seed with data.inherited=true.
  * Only a proven inherited prefix also present in the parent is skipped.
  *
- * Only user/message (source.kind === 'user') and assistant/message records
- * are kept in the model — they are the only records that produce usage
- * entries or timing events. Their seq is retained so the header's seed
- * boundary can be applied without inspecting or hashing message content.
+ * Prompt-source user/message records and assistant/message records are kept
+ * in `messages` for replay matching and usage. Every user/message record is
+ * also kept in `timing` as a timing boundary; injected snapshots/notices are
+ * timing-only and never count as prompts or messages. Each record's seq is
+ * retained so the header's seed boundary can be applied without inspecting or
+ * hashing message content.
  *
  * usage.outputTokens includes reasoningTokens (verified against the
  * session_projcache totals DSH itself maintains), so reasoning is split out of
@@ -348,6 +263,7 @@ function isUserMessageRecord(rec) {
 function buildSessionModel(text, fileVersion) {
   let header = null;
   const messages = [];
+  const timing = [];
   let inheritedSeq = null;
   let invalidInheritedSeed = false;
   const stepStarts = new Map();
@@ -396,17 +312,22 @@ function buildSessionModel(text, fileVersion) {
 
     if (isUserMessageRecord(rec)) {
       // Keep every user-role message as a timing boundary (context messages
-      // land right before the request), but only prompt sources make the
-      // session count; snapshots/notices/plugin injections do not.
-      messages.push({
-        seq,
-        messageId: messageId(rec.data.id),
-        role: 'user',
-        timeMs,
-        usage: null,
-        model: null,
-        prompt: isPromptSource(rec.data.source),
-      });
+      // land right before the request), but only prompt sources enter the
+      // replay-matching model and count as prompts/messages. Keeping injected
+      // records out of `messages` keeps cross-version fork dedup identical to
+      // the prompt-only model.
+      const prompt = isPromptSource(rec.data.source);
+      timing.push({ seq, timeMs, prompt });
+      if (prompt) {
+        messages.push({
+          seq,
+          messageId: messageId(rec.data.id),
+          role: 'user',
+          timeMs,
+          usage: null,
+          model: null,
+        });
+      }
       continue;
     }
     if (!isUsageRecord(rec)) continue;
@@ -474,6 +395,7 @@ function buildSessionModel(text, fileVersion) {
     // parser cache never stores a session's full working directory.
     project: projectFromCwd(header.cwd),
     messages,
+    timing,
   };
 }
 
@@ -568,13 +490,29 @@ function replaySkipCount(child, parent) {
 }
 
 /** Fold a (possibly replay-trimmed) model into flat usage entries + timing events. */
-function modelToResult(model, skipCount, projectOverride) {
+function modelToResult(model, skipCount) {
   const sessionId = model.sessionId;
-  const project = projectOverride || model.project;
+  const project = model.project;
   const entries = [];
   const events = [];
+  // Context/injected user messages stay timing boundaries but not messages or
+  // prompts. When the parent proved the inherited prefix, skip prefixes of
+  // timing-only records as well (they sit below the same seed boundary).
+  for (const boundary of model.timing || []) {
+    if (skipCount > 0 && boundary.seq != null && boundary.seq < model.seedLength) continue;
+    events.push({
+      sessionId,
+      source: SOURCE,
+      project,
+      timestamp: new Date(boundary.timeMs),
+      role: 'user',
+      prompt: boundary.prompt === true,
+      ...(boundary.prompt === true ? {} : { timingOnly: true }),
+    });
+  }
   for (let i = skipCount; i < model.messages.length; i++) {
     const msg = model.messages[i];
+    if (msg.role === 'user') continue;
     const timestamp = new Date(msg.timeMs);
     // Model time: a reply's output (reasoning included) sets its cap; a reply
     // without usage is unknown (aggregate.js replySpan()).
@@ -583,7 +521,6 @@ function modelToResult(model, skipCount, projectOverride) {
       ? new Date(msg.requestAt)
       : undefined;
     events.push({ sessionId, source: SOURCE, project, timestamp, role: msg.role,
-      prompt: msg.prompt === true,
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       ...(requestAt ? { requestAt } : {}) });
     if (msg.usage) {
@@ -672,8 +609,6 @@ export async function parse() {
   const sessionsDir = getDshSessionsDir();
   if (!existsSync(sessionsDir)) return { buckets: [], sessions: [] };
 
-  const attribution = loadDshBotProjects();
-
   const warnings = [];
   let anyFailure = false;
   const recordFailure = (message) => {
@@ -723,12 +658,7 @@ export async function parse() {
   // One snapshot per source; the sessions directory is in the manifest.
   const snapshotKey = SOURCE;
   const manifest = canUseManifest
-    ? hashManifest([
-      `tz|${localTimeZoneToken()}`,
-      `dir|${sessionsDir}`,
-      `botmap|${attribution?.sig ?? 'none'}`,
-      ...fileStats.map((f) => `${f.file}|${f.sig}`),
-    ])
+    ? hashManifest([`tz|${localTimeZoneToken()}`, `dir|${sessionsDir}`, ...fileStats.map((f) => `${f.file}|${f.sig}`)])
     : null;
   if (manifest) {
     const snap = loadSourceSnapshot(snapshotKey, DSH_CACHE_ALGO, manifest);
@@ -817,9 +747,7 @@ export async function parse() {
     const parent =
       model.parentSessionId == null ? null : perSession.get(model.parentSessionId);
     const skip = parent ? replaySkipCount(model, parent.model) : 0;
-    const { entries: fileEntries, events: fileEvents } = modelToResult(
-      model, skip, attribution?.bySession.get(model.sessionId),
-    );
+    const { entries: fileEntries, events: fileEvents } = modelToResult(model, skip);
     for (const entry of fileEntries) entries.push(entry);
     for (const event of fileEvents) {
       if (!eventsBySession.has(event.sessionId)) eventsBySession.set(event.sessionId, []);
