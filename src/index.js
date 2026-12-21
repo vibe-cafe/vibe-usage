@@ -419,6 +419,7 @@ const FULL_HELP = `
     ${BARE} status       Show config and detected tools
     ${BARE} doctor       Diagnostic report to paste when asking for help (fixed fields and codes only)
     ${BARE} doctor --json  Same report as versioned JSON (schemaVersion 1) for the desktop apps
+    ${BARE} source discover --json  Detect usage sources locally
     ${BARE} quota discover --json  Detect subscription-quota products locally
     ${BARE} quota fetch --product <id> --json  Fetch only selected subscription quotas
     ${BARE} login cursor  Sign in to Cursor for Vibe Usage (as Cursor's CLI; used only to read usage)
@@ -506,6 +507,16 @@ export async function run(rawArgs) {
     case 'summary': {
       const { runSummary } = await import('./summary.js');
       await runSummary(args.slice(1));
+      break;
+    }
+    case 'source': {
+      const { runSource } = await import('./sources.js');
+      try {
+        await runSource(args.slice(1));
+      } catch (error) {
+        console.error(error?.message || String(error));
+        process.exitCode = 1;
+      }
       break;
     }
     case 'quota': {
