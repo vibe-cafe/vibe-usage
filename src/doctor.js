@@ -13,6 +13,9 @@ import { readSyncHistory, SYNC_FAILURE_CODES, windowSummary } from './sync-histo
 import { WARNING_CODES } from './warning-codes.js';
 import { daemonSummary } from './daemon-service.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
+import { MERGED_SOURCES, toolDetected } from './sources.js';
+
+export { MERGED_SOURCES };
 
 /**
  * `doctor` / `doctor --json` (approved 2026-11-09 by the maintainer, Hogan;
@@ -37,10 +40,6 @@ const PROBE_TIMEOUT_MS = 10_000;
 // Cursor re-reads only recent windows and marks every result `skipped` by
 // design (#131): for it a skip is the normal partial view, not a failure.
 const PARTIAL_VIEW_SOURCES = new Set(['cursor']);
-
-// Tools without a parser of their own: their rows are merged into these
-// sources' uploads (cindy-ledger.js). Never zero-filled as "ran, no data".
-export const MERGED_SOURCES = Object.freeze({ cindy: Object.freeze(['codex', 'pi-coding-agent']) });
 
 const TOOL_NAMES = new Map(TOOLS.map(tool => [tool.id, tool.name]));
 
@@ -148,14 +147,6 @@ function extraRootCount(config, source) {
   let count = extraRootList(config?.extraRoots?.[source]).length;
   if (source === 'codex' && typeof config?.codexExtraHome === 'string' && config.codexExtraHome.trim()) count++;
   return count;
-}
-
-function toolDetected(tool, options) {
-  try {
-    return tool.detectDataDirs ? tool.detectDataDirs(options).length > 0 : existsSync(tool.dataDir);
-  } catch {
-    return false;
-  }
 }
 
 function historySummary(entry) {

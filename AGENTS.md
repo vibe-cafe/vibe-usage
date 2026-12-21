@@ -8,7 +8,7 @@ AI agent guidance for the vibe-usage CLI. See [README.md](./README.md) for user-
 vibe-usage/
 ├── bin/vibe-usage.js          # CLI entry point → src/index.js
 ├── src/
-│   ├── index.js               # Command router (init, sync, summary, daemon, reset, skill, status, doctor, config, login/logout cursor, help); short help by default, `help --all` for the full list; legacy spellings print a TTY-only hint
+│   ├── index.js               # Command router (init, sync, summary, daemon, reset, skill, status, doctor, source, quota, config, login/logout cursor, help); short help by default, `help --all` for the full list; legacy spellings print a TTY-only hint
 │   ├── parsers/               # One parser per tool, all export async parse() → { buckets, sessions }
 │   │   ├── index.js           # Parser registry
 │   │   ├── aggregate.js       # aggregateToBuckets() / extractSessions() (kept out of index.js to avoid the registry import cycle)
@@ -66,6 +66,7 @@ vibe-usage/
 │   ├── qoder-roots.js         # Qoder / Qoder CN edition table, CLI config dir + IDE data dir resolution, detection
 │   ├── workbuddy-roots.js     # WorkBuddy default and fixture/relocation roots
 │   ├── tools.js               # TOOLS[] registry + detectInstalledTools()
+│   ├── sources.js             # `source discover --json`: local-only usage-source detection contract (schemaVersion 1); JSON contract in docs/source-discover-json.md
 │   ├── sync.js                # Orchestrator: parse all → diff vs state → batch upload only new/changed
 │   ├── window-guard.js        # Server scopes, canonical UTC half hours, proof and receipt validation
 │   ├── window-guard-batches.js # Whole-window packing with row, id and wire-size limits
