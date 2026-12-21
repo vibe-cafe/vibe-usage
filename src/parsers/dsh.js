@@ -21,7 +21,10 @@ const SOURCE = 'dsh';
 // 3: model time (2026-11-25) -- file entries keep each reply's output tokens,
 // zero included, and the whole-source snapshot holds sessions with 5-minute
 // cells. An earlier release keeps reading its own version.
-const DSH_CACHE_ALGO = 3;
+// 4: DS Bot/agent prompts are real sessions, every user/message stays a timing
+// boundary without counting as a prompt, and each reply uses its own step/start
+// as the request time.
+const DSH_CACHE_ALGO = 4;
 
 // Verified against deepseek-ai/deepseek-harness, released formats V0-V4:
 // packages/session/session-format/src/filename.ts, session-format-v0-to-v1,
@@ -196,6 +199,29 @@ function projectFromCwd(cwd) {
   return name || 'unknown';
 }
 
+// DSH user-role messages come from several sources. Most context injections
+// (runtime/time/skill/memory snapshots and notices) and plugin-sourced user
+// messages must not make a session look like a real conversation. Harness
+// prompts, however, are real turns: a human message, a DS Bot's own chat or
+// work assignment, a scheduled reminder, a reply to a user question, a message
+// from another agent, and a goal round all start work and count as timing.
+const PROMPT_SOURCE_KINDS = new Set([
+  'user',
+  'bot',
+  'schedule',
+  'agent-message',
+  'user-question-reply',
+  'goal',
+]);
+
+function isPromptSource(source) {
+  if (!source || typeof source !== 'object') return false;
+  const kind = source.kind;
+  if (typeof kind === 'string' && kind.startsWith('plugin')) return false;
+  if (PROMPT_SOURCE_KINDS.has(kind)) return true;
+  return source.form === 'relay';
+}
+
 function toCount(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : 0;
@@ -206,12 +232,7 @@ function isUsageRecord(rec) {
 }
 
 function isUserMessageRecord(rec) {
-  return (
-    rec.type === 'user/message' &&
-    rec.data &&
-    typeof rec.data === 'object' &&
-    rec.data.source?.kind === 'user'
-  );
+  return rec.type === 'user/message' && rec.data && typeof rec.data === 'object';
 }
 
 /**
@@ -228,10 +249,12 @@ function isUserMessageRecord(rec) {
  * instead require isSeeded and use the LAST end-seed with data.inherited=true.
  * Only a proven inherited prefix also present in the parent is skipped.
  *
- * Only user/message (source.kind === 'user') and assistant/message records
- * are kept in the model — they are the only records that produce usage
- * entries or timing events. Their seq is retained so the header's seed
- * boundary can be applied without inspecting or hashing message content.
+ * Prompt-source user/message records and assistant/message records are kept
+ * in `messages` for replay matching and usage. Every user/message record is
+ * also kept in `timing` as a timing boundary; injected snapshots/notices are
+ * timing-only and never count as prompts or messages. Each record's seq is
+ * retained so the header's seed boundary can be applied without inspecting or
+ * hashing message content.
  *
  * usage.outputTokens includes reasoningTokens (verified against the
  * session_projcache totals DSH itself maintains), so reasoning is split out of
@@ -240,8 +263,10 @@ function isUserMessageRecord(rec) {
 function buildSessionModel(text, fileVersion) {
   let header = null;
   const messages = [];
+  const timing = [];
   let inheritedSeq = null;
   let invalidInheritedSeed = false;
+  const stepStarts = new Map();
 
   let start = 0;
   const len = text.length;
@@ -276,14 +301,44 @@ function buildSessionModel(text, fileVersion) {
       }
     }
 
+    if (rec.type === 'step/start') {
+      const turn = rec.data?.turn;
+      const step = rec.data?.step;
+      if (Number.isSafeInteger(turn) && Number.isSafeInteger(step)) {
+        stepStarts.set(`${turn}:${step}`, timeMs);
+      }
+      continue;
+    }
+
     if (isUserMessageRecord(rec)) {
-      messages.push({ seq, messageId: messageId(rec.data.id), role: 'user', timeMs, usage: null, model: null });
+      // Keep every user-role message as a timing boundary (context messages
+      // land right before the request), but only prompt sources enter the
+      // replay-matching model and count as prompts/messages. Keeping injected
+      // records out of `messages` keeps cross-version fork dedup identical to
+      // the prompt-only model.
+      const prompt = isPromptSource(rec.data.source);
+      timing.push({ seq, timeMs, prompt });
+      if (prompt) {
+        messages.push({
+          seq,
+          messageId: messageId(rec.data.id),
+          role: 'user',
+          timeMs,
+          usage: null,
+          model: null,
+        });
+      }
       continue;
     }
     if (!isUsageRecord(rec)) continue;
 
     // Every assistant/message marks the end of a billable step, even when its
     // usage block is missing; the model keeps it so timing survives.
+    const turn = rec.data.turn;
+    const step = rec.data.step;
+    const requestAt = Number.isSafeInteger(turn) && Number.isSafeInteger(step)
+      ? stepStarts.get(`${turn}:${step}`)
+      : undefined;
     messages.push({
       seq,
       messageId: messageId(rec.data.message?.id),
@@ -297,6 +352,7 @@ function buildSessionModel(text, fileVersion) {
         typeof rec.data.message?.source?.model === 'string' && rec.data.message.source.model
           ? rec.data.message.source.model
           : 'unknown',
+      ...(requestAt != null ? { requestAt } : {}),
     });
   }
 
@@ -339,6 +395,7 @@ function buildSessionModel(text, fileVersion) {
     // parser cache never stores a session's full working directory.
     project: projectFromCwd(header.cwd),
     messages,
+    timing,
   };
 }
 
@@ -438,14 +495,34 @@ function modelToResult(model, skipCount) {
   const project = model.project;
   const entries = [];
   const events = [];
+  // Context/injected user messages stay timing boundaries but not messages or
+  // prompts. When the parent proved the inherited prefix, skip prefixes of
+  // timing-only records as well (they sit below the same seed boundary).
+  for (const boundary of model.timing || []) {
+    if (skipCount > 0 && boundary.seq != null && boundary.seq < model.seedLength) continue;
+    events.push({
+      sessionId,
+      source: SOURCE,
+      project,
+      timestamp: new Date(boundary.timeMs),
+      role: 'user',
+      prompt: boundary.prompt === true,
+      ...(boundary.prompt === true ? {} : { timingOnly: true }),
+    });
+  }
   for (let i = skipCount; i < model.messages.length; i++) {
     const msg = model.messages[i];
+    if (msg.role === 'user') continue;
     const timestamp = new Date(msg.timeMs);
     // Model time: a reply's output (reasoning included) sets its cap; a reply
     // without usage is unknown (aggregate.js replySpan()).
     const outputTokens = msg.role === 'assistant' ? msg.outputTokens : undefined;
+    const requestAt = msg.role === 'assistant' && Number.isFinite(msg.requestAt)
+      ? new Date(msg.requestAt)
+      : undefined;
     events.push({ sessionId, source: SOURCE, project, timestamp, role: msg.role,
-      ...(outputTokens !== undefined ? { outputTokens } : {}) });
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(requestAt ? { requestAt } : {}) });
     if (msg.usage) {
       entries.push({
         source: SOURCE,
@@ -678,11 +755,11 @@ export async function parse() {
     }
   }
 
-  // Only sessions with at least one real user prompt are meaningful timing
-  // data; assistant-only logs (e.g. plugin-driven sessions) are skipped.
+  // Only sessions with at least one real prompt are meaningful timing data;
+  // assistant-only logs and plugin-context-only sessions are skipped.
   const events = [];
   for (const sessionEvents of eventsBySession.values()) {
-    if (sessionEvents.some((event) => event.role === 'user')) {
+    if (sessionEvents.some((event) => event.role === 'user' && event.prompt)) {
       for (const event of sessionEvents) events.push(event);
     }
   }
