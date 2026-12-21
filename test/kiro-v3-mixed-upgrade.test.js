@@ -30,6 +30,8 @@ async function localIngest(t, uploadProject = true) {
   const config = join(root, 'config');
   for (const dir of [sessions, archives, config]) mkdirSync(dir);
   const uploads = [];
+  const rejected = [];
+  let offline = false;
   const server = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url.split('?')[0] === '/api/usage/settings') return res.end(JSON.stringify({ uploadProject }));
@@ -37,6 +39,10 @@ async function localIngest(t, uploadProject = true) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { buckets } = JSON.parse(gunzipSync(Buffer.concat(chunks)));
+      if (offline) {
+        rejected.push(buckets.map(bucketKey));
+        return res.writeHead(503).end(JSON.stringify({ error: 'unavailable' }));
+      }
       uploads.push(...buckets);
       return res.end(JSON.stringify({ ingested: buckets.length, sessions: 0 }));
     }
@@ -59,7 +65,7 @@ async function localIngest(t, uploadProject = true) {
     VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: config, VIBE_USAGE_STATE_DIR: join(root, 'state'),
   };
   const sync = cwd => exec(process.execPath, ['--input-type=module', '-e', nodeRunner], { cwd, env });
-  return { sessions, archives, env, sync, uploads };
+  return { sessions, archives, env, sync, uploads, rejected, setOffline(value) { offline = value; } };
 }
 
 const windows = 'C:\\fixtures\\classic';
@@ -347,6 +353,33 @@ test('an existing IDE user keeps shared credits through a v3 upgrade and log rot
     'kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z',
   ]);
   assert.equal(uploads[0].totalTokens, 5);
+});
+
+test('a failed upload after complete IDE log rotation cannot reset the confirmed credit basis', async t => {
+  const { sessions, env, sync, uploads, rejected, setOffline } = await localIngest(t);
+  const prefix = 'kiro|kiro-credits|unknown|kiro-mixed-fixture|';
+  const old = prefix + '2026-10-30T10:30:00.000Z';
+  const replacement = prefix + '2026-10-31T10:30:00.000Z';
+  const stateKeys = () => Object.keys(JSON.parse(readFileSync(join(env.VIBE_USAGE_STATE_DIR, 'state.json'))).buckets);
+
+  writeNative(sessions, 'sess_old', [1]);
+  writeCredits(env, [1, 3]);
+  await sync();
+  assert.deepEqual(uploads.splice(0).map(b => [bucketKey(b), b.totalTokens]), [[old, 2]]);
+
+  writeCredits(env, [10, 13], ['2026-10-31T10:05:00Z', '2026-10-31T10:35:00Z']);
+  setOffline(true);
+  await assert.rejects(sync(), /503/);
+  assert.deepEqual(rejected, [[replacement], [replacement], [replacement]]);
+  assert.deepEqual(stateKeys(), [old], 'never replace an acknowledged key with an unacknowledged one');
+
+  writeNative(sessions, 'sess_later', [0], 'later', ['2026-11-10T10:05:00Z']);
+  setOffline(false);
+  await sync();
+  assert.deepEqual(uploads.splice(0).map(b => [bucketKey(b), b.totalTokens]), [[replacement, 3]]);
+  assert.deepEqual(stateKeys(), [replacement]);
+  await sync();
+  assert.deepEqual(uploads, [], 'neither CLI tokens nor already accepted credits are re-sent');
 });
 
 test('a v3-only installation never adds a second measure when shared credits appear later', async t => {

@@ -1075,6 +1075,17 @@ async function runSyncPasses({
         retired.get(id).push([key, state.buckets[key]]);
       }
     }
+    // Kiro's confirmed hashes also record the target's billing unit (IDE
+    // credits vs CLI tokens). If rotation replaces every key, losing the last
+    // one before ingest succeeds would make the next sync choose a unit anew.
+    let kiroBasisKey;
+    if (completeSources.has('kiro') && changedBuckets.some(b => b.source === 'kiro')) {
+      const previous = Object.keys(state.buckets).filter(k => k.startsWith('kiro|'));
+      if (previous.length && !previous.some(k => liveBucketKeys.has(k))) {
+        kiroBasisKey = previous.find(k => k.startsWith('kiro|kiro-credits|')) ?? previous[0];
+        liveBucketKeys.add(kiroBasisKey);
+      }
+    }
     pruneState(state, liveBucketKeys, liveSessionKeys, completeSources, liveActivityKeys);
     const pruned = before - stateSize();
     if (pruned > 0 || metaChanged || plan.retriesPruned) saveState(state, identity);
@@ -1241,6 +1252,11 @@ async function runSyncPasses({
           const entry = pendingBucketState.get(key);
           if (entry) {
             state.buckets[key] = entry;
+            if (b.source === 'kiro' && kiroBasisKey) {
+              // Retire the old key in the same durable save as its replacement.
+              delete state.buckets[kiroBasisKey];
+              kiroBasisKey = undefined;
+            }
             batchStateChanged = true;
             markCommitted(`b:${key}`);
           }
