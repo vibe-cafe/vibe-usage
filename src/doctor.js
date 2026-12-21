@@ -9,7 +9,7 @@ import { loadState, inspectStateIdentity, stateIdentity } from './state.js';
 import { TOOLS } from './tools.js';
 import { EXTRA_ROOT_SOURCES, extraRootList } from './extra-roots.js';
 import { COLLECTOR_VERSION, resolveSurface } from './client-meta.js';
-import { readSyncHistory, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
+import { readSyncHistory, retainedHistorySummary, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
 import { WARNING_CODES } from './warning-codes.js';
 import { daemonSummary } from './daemon-service.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
@@ -448,7 +448,10 @@ function toolLine(tool, nameWidth) {
     if (healthy) parts.push('正常');
   }
   if (last?.serverDropped) parts.push(`服务端丢弃 ${formatCount(last.serverDropped)}（服务端还没收录这个来源）`);
-  if (windowSummary(last?.windowGuard)) parts.push(windowSummary(last.windowGuard));
+  const retained = retainedHistorySummary(last?.windowGuard);
+  if (retained) parts.push(retained);
+  const summary = windowSummary(last?.windowGuard);
+  if (summary) parts.push(summary);
   if (tool.uploaded.buckets || tool.uploaded.sessions) parts.push(`累计已上传 ${counts(tool.uploaded)}`);
   return `  ${tool.name.padEnd(nameWidth)}  ${parts.join(' · ')}`;
 }
@@ -507,8 +510,8 @@ export function renderDoctorText(report) {
   if (report.syncHistory.entries.length === 0) lines.push('  暂无同步记录');
   for (const entry of report.syncHistory.entries) lines.push(`  ${syncLine(entry)}`);
 
-  const shown = report.tools.filter(tool => tool.detected || hasProblem(tool));
-  lines.push('工具（只列检测到的和有问题的）：');
+  const shown = report.tools.filter(tool => tool.detected || hasProblem(tool) || tool.lastSync?.windowGuard?.retainedHistory);
+  lines.push('工具（只列检测到的或有诊断信息的）：');
   if (shown.length === 0) lines.push('  未检测到任何工具');
   const width = Math.max(0, ...shown.map(tool => tool.name.length));
   for (const tool of shown) lines.push(toolLine(tool, width));

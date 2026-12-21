@@ -387,9 +387,14 @@ This supersedes the earlier local flip heuristic only for participating sources
 on v1. Preserve the local migration rules above for legacy servers.
 
 - `fetchSettings` adds `windowGuard=1` alongside the upload hostname. Use only
-  that sync's v1 answer. No local server cuts. Absent capability (including a
-  cached privacy answer) uses the legacy parsers and #282 guards. The existing
-  missing native Ultrafast answer still holds Codex. Invalid v1 settings,
+  that sync's v1 answer. No local server cuts. A confirmed answer without
+  the capability uses the legacy parsers and #282 guards. With only cached
+  privacy, defer Antigravity and locally identified Magpie participants and
+  preserve their upload state. Count `invalid_settings` only for windows with
+  a new or changed bucket after hostname and project mapping, excluding
+  matching retained targets. Session-only changes wait without failing.
+  A missing native Ultrafast answer still holds
+  Codex independently. Invalid v1 settings,
   paused enrollment or missing candidates never authorize guessed cuts.
 - Antigravity uses `ag-call-v1` across all history on enrollment or check.
   Merge the same identities as before, retain the richest usage and use all
@@ -435,8 +440,9 @@ on v1. Preserve the local migration rules above for legacy servers.
   cache creation 5m and 1h. Preserve raw quarter-hour starts for native Codex.
   Keep a DB window together, with at most 100 ids, normally 100 changes,
   1,000 changes for one large window, 4 MiB compressed and 8 MiB raw.
-- Validate the entire receipt before committing `applied` or `already_current`.
-  Retain every old hash and hold parser progress until confirmation. A removed
+- Validate the entire receipt before committing any window. Keep every old
+  hash and hold parser progress until `applied`, `already_current` or the
+  final Antigravity decision below. A removed
   key in a live window can send an empty delta. Fully vanished windows still
   prune locally on complete reads. Keys and hashes stay unchanged. Optional
   `state.windowRetries` maps hashed coordinates to target digest and retry mode
@@ -446,6 +452,26 @@ on v1. Preserve the local migration rules above for legacy servers.
   Fail after both passes for substantive holds or refusals. Waiting for the
   index or recent ledger entries is progress. Diagnostics use only counts
   and fixed codes in `docs/doctor-json.md`.
+- **Antigravity upgrade (approved 2026-12-20 by Hogan).** Through 0.15.18,
+  a call without model evidence could inherit the preceding call's model.
+  Since `ag-call-v1` covers all history, that difference can persist forever.
+  Only for `antigravity`, treat a validated `held` receipt with `retained_rows`
+  or `row_regression` as final. The server keeps the entire original half hour.
+  Leave every uploaded key and hash in `state.buckets` unchanged. A 0.15.18
+  daemon still compares its original attribution against those hashes and
+  would otherwise get a 409 that stops its remaining batches. Record
+  `{ targetSha256, mode: 'retained' }` in `state.windowRetries` and advance
+  parser progress as for an accepted window. Protect the old keys from
+  pruning while the window is live, including when a matching target skips
+  the comparison. A changed target or a hint lost to an older writer goes
+  through the ordinary comparison again. Only a fresh retained receipt
+  increments `windowGuard.retainedHistory` for sync history, `status` and
+  `doctor`. It adds no upload, hold, warning or failure. The same codes for
+  Magpie sources still fail and retry. `snapshot_mismatch` and `missing_base`
+  still fail and trigger the usual full comparison on the next sync.
+  New usage in a conflicting half hour also stays off the server, typically
+  only when Antigravity is in use during the upgrade. An explicit `reset`
+  clears cloud data and re-uploads available logs with per-call attribution.
 - A successful explicit reset rewinds registered server cuts and rebuilds
   an existing local Magpie cut as `none` on v1 even with a working daemon.
   Optional `state.rebuildMagpie` survives retries until settings are confirmed,
@@ -468,9 +494,10 @@ generation and each source's rule, enroll/check action and applicable cut,
 along with the window fields above. The proof contains no credentials,
 conversations, ledger rows, upstream addresses or call identifiers. Requests
 authenticate to our server with the existing key.
-(6) Other tools, sessions and activity keep syncing. Conflicting history
-remains visible at the old value with a per-tool explanation, including in
-quiet runs. See `test/window-guard*.test.js` and the parser and cache suites.
+(6) Other tools, sessions and activity keep syncing. Retained Antigravity
+history is visible in local diagnostics. Outstanding holds still get a
+per-tool explanation even in quiet runs. See `test/window-guard*.test.js`
+and the parser and cache suites.
 
 ## Kiki source proposal
 
@@ -1084,6 +1111,7 @@ node --test test/cli.test.js test/codex-roots.test.js test/grok.test.js test/pi-
 
 Test hooks (env vars honored at module load, set them before importing):
 - Magpie: `VIBE_USAGE_MAGPIE_TEST_FILE` selects the live ledger in isolated tests, with `usage-archive/` beside it. It is not a supported user setting or service environment variable. Pass a shared `createMagpieContext()` to parser tests; production `runSync()` creates one per invocation. New tests isolate HOME, config/state/cache and every participating parser root before imports.
+- Antigravity: set `VIBE_USAGE_AG_OLDER_CHECKOUT` to a local 0.15.18 checkout (`70edfda`) to exercise its daemon sync in `test/window-guard-sync.test.js`. Without it, the test uses legacy attribution and simulates the older state writer dropping retry hints.
 - Cursor stand-ins: `CURSOR_WEB_BASE_URL` (cursor.com, sync parser and quota) and `VIBE_USAGE_CURSOR_API_BASE_URL` (api2.cursor.sh: sign-in poll, renewal, current-period quota and plan info; loopback addresses only, anything else is ignored). `VIBE_USAGE_SYSTEM_PROXY` answers `system-proxy.js` without asking the OS: `0` no system proxy, `1` one whose settings cannot be read, `scutil:<file>` / `reg:<file>` that file as the `scutil --proxy` / `reg query` answer. Any test that reads Cursor with a local token or a stored sign-in sets it, since terminal runs now route by it (an app's sign-in on stdin does not consult it), and so does any test that reads Kimi, ZCode or OpenCode Go through `fetchQuotaProducts()` (#260), and any test whose CLI child process (`run()` calls `setupSystemProxy()`) reaches a host other than loopback (#261; loopback is never routed). `VIBE_USAGE_CONFIG_DIR` also moves `cursor-login.json`, so any test that runs the Cursor parser or quota provider sets it to a temporary directory (or the developer's own sign-in is read)
 - `VIBE_USAGE_STATE_DIR` / `VIBE_USAGE_CONFIG_DIR` — redirect `state.js` / `config.js` away from the real `~/.vibe-usage` (used by `test/state.test.js`, `test/reset.test.js`). `VIBE_USAGE_STATE_DIR` also moves `sync-history.json`: any test that runs a configured `runSync` writes a history entry, so it must set it (or `HOME`) to a temporary directory
 - Sync status line: `VIBE_USAGE_FORCE_PROGRESS=1` renders the TTY-only live status line through a pipe and `VIBE_USAGE_PROGRESS_INTERVAL_MS` overrides its redraw interval (used by `test/sync.test.js`)

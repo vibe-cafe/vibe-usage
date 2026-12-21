@@ -7,8 +7,10 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import zlib, { gunzipSync } from 'node:zlib';
 
+const execFileAsync = promisify(childProcess.execFile);
 const home = mkdtempSync(join(tmpdir(), 'window-guard-'));
 const saved = { ...process.env };
 for (const key of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'APPDATA', 'LOCALAPPDATA',
@@ -19,7 +21,7 @@ const { parsers } = await import('../src/parsers/index.js');
 const { createMagpieContext } = await import('../src/parsers/magpie.js');
 const { runSync, DEFERRABLE_SOURCES } = await import('../src/sync.js');
 const { runReset } = await import('../src/reset.js');
-const { loadState, clearState } = await import('../src/state.js');
+const { bucketHash, bucketKey, loadState, saveState, stateIdentity, clearState } = await import('../src/state.js');
 const { readSyncHistory, sanitizeSyncEntry } = await import('../src/sync-history.js');
 const { saveConfig, loadConfig } = await import('../src/config.js');
 const { collectDoctorReport, renderDoctorText } = await import('../src/doctor.js');
@@ -170,42 +172,228 @@ async function fixture(t) {
 for (const [before, after, code] of [
   [44095, [['unknown', 44095]], 'retained_rows'],
   [100, [['High', 60], ['unknown', 40]], 'row_regression'],
-]) test('upgrade preserves ' + before + ' and advances an unrelated half hour', async t => {
+]) test('upgrade preserves ' + before + ' on ' + code + ' and advances an unrelated half hour', async t => {
   const f = await fixture(t);
   delete f.settings.windowGuard;
   f.rows = [bucket('High', before)];
   await f.sync();
   assert.equal(f.callModels, undefined);
-  const old = loadState().buckets;
+  const hashes = rows => Object.fromEntries(rows.map(b => [bucketKey({ ...b, hostname: 'machine' }), bucketHash(b)]));
+  const uploaded = hashes([...f.rows, bucket('Medium', 33, next)]);
   f.settings.windowGuard = f.guard;
   f.revision++;
   f.rows = [...after.map(([m, n]) => bucket(m, n)), bucket('Medium', 33, next)];
-  await f.fail();
+  const decisions = [];
+  f.modify = result => decisions.push(result.windowGuard.windows[0].code);
+  assert.equal(await f.sync(), 1);
   assert.equal(f.callModels, true);
+  assert.deepEqual(decisions, [code]);
+  assert.deepEqual([...f.table.get(ag + start).values()].map(row => row[1]), ['High']);
   assert.equal(f.total(), before);
   assert.equal(f.total(ag, next), 33);
-  assert.equal(history().result, 'partial');
-  assert.deepEqual(history().tools.antigravity.windowGuard, { accepted: 1, held: 1, rejected: 0, reasons: { [code]: 1 } });
-  assert.match(f.stderr.trim().split('\n').at(-1), /已上传 1 buckets.*暂未更新的时间段 1 个/);
+  assert.equal(history().result, 'success');
+  assert.equal(history().failure, null);
+  assert.equal(history().uploaded.buckets, 1);
+  assert.equal(history().tools[ag].warnings, undefined);
+  assert.deepEqual(history().tools[ag].windowGuard, { accepted: 1, retainedHistory: 1, held: 0, rejected: 0, reasons: {} });
+  assert.doesNotMatch(f.stderr, /暂未更新|部分完成|同步未完成/);
   const state = loadState();
-  assert.equal(state.parserMeta[ag].revision, 1);
-  assert.equal(state.buckets[Object.keys(old)[0]], Object.values(old)[0]);
-  assert.equal(Object.keys(state.buckets).length, 2);
+  assert.equal(state.parserMeta[ag].revision, 2);
+  assert.deepEqual(state.buckets, uploaded);
+  const marker = () => ({ mode: 'retained', targetSha256: f.bodies.at(-1).windowGuard.windows[0].targetSha256 });
+  assert.deepEqual(Object.values(state.windowRetries), [marker()]);
   assert.equal(f.bodies[1].buckets.length, 0);
   assert.equal(f.bodies[1].windowGuard.scopes[0].action, 'enroll');
   const doctor = () => collectDoctorReport({ probe: async () => ({ ok: true, latencyMs: 1 }),
     daemon: () => ({ installed: false, platform: 'test' }) });
   const report = await doctor();
   assert.deepEqual(report.tools.find(tool => tool.id === ag).lastSync.windowGuard, history().tools[ag].windowGuard);
-  assert.match(renderDoctorText(report), /暂未更新的时间段 1 个/);
+  assert.equal(report.tools.find(tool => tool.id === ag).uploaded.buckets, 2);
+  assert.match(renderDoctorText(report), /Antigravity.*云端沿用原值的时间段 1 个/);
+  assert.doesNotMatch(renderDoctorText(report), /暂未更新|部分完成|upload_withheld/);
   assert.ok(f.queries.every(q => q === '?hostname=machine&windowGuard=1'));
-  f.rows = [bucket('High', before + 1), bucket('Medium', 33, next)];
-  await f.sync();
+  assert.equal(await f.sync(), 0);
+  assert.equal(history().result, 'success');
+  assert.equal(history().tools[ag].windowGuard, undefined);
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(f.bodies.length, 2);
+
+  // A late token in this half hour cannot land while the attribution conflicts.
+  f.rows[0] = bucket(after[0][0], after[0][1] + 1);
+  assert.equal(await f.sync(), 0);
   assert.equal(f.bodies[2].windowGuard.scopes[0].action, 'check');
-  assert.equal(f.bodies[2].windowGuard.windows.length, 1);
+  assert.deepEqual(f.bodies[2].windowGuard.windows.map(w => w.bucketStart), [start]);
+  assert.deepEqual(decisions, [code, code]);
+  assert.equal(f.total(), before, 'the extra token is missing from the retained cloud total');
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.deepEqual(Object.values(loadState().windowRetries), [marker()]);
+  assert.notDeepEqual(loadState().windowRetries, state.windowRetries);
+  assert.equal(history().result, 'success');
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  await f.sync();
+  assert.equal(f.bodies.length, 3);
+  f.modify = null;
+  await resetLocal();
+  assert.equal(loadState().windowRetries, undefined);
+  assert.deepEqual(loadState().buckets, hashes(f.rows));
+  assert.deepEqual([...f.table.get(ag + start).values()].map(row => row[1]), after.map(([model]) => model));
+  assert.equal(f.total(), before + 1);
+  assert.equal(f.total(ag, next), 33);
+});
+
+test('a permanent Antigravity split exits cleanly on upgrade and three more CLI syncs', async t => {
+  const f = await fixture(t);
+  mkdirSync(join(home, '.gemini', ag), { recursive: true });
+  delete f.settings.windowGuard;
+  // Each invocation starts a new CLI process. Only the synthetic calls are visible.
+  const command = `
+    import { run } from './src/index.js';
+    import { parsers } from './src/parsers/index.js';
+    import { aggregateToBuckets } from './src/parsers/aggregate.js';
+    import { mergeCascadeUsage } from './src/parsers/antigravity.js';
+    for (const id of Object.keys(parsers)) delete parsers[id];
+    parsers.antigravity = async ({ callModels }) => {
+      const calls = mergeCascadeUsage([{ displayName: 'High', inputTokens: 60, responseId: 'a' }],
+        { usages: [{ usage: { inputTokens: 40, responseId: 'b' }, retryUsages: [] }] }, callModels);
+      return aggregateToBuckets(calls.map(call => ({ ...call, source: 'antigravity',
+        project: 'p', timestamp: new Date('${start}') })));
+    };
+    await run(['sync']);
+  `;
+  const sync = () => execFileAsync(process.execPath, ['--input-type=module', '-e', command]);
+  await sync();
+  f.settings.windowGuard = f.guard;
+  const { stderr } = await sync();
+  assert.doesNotMatch(stderr, /暂未更新|部分完成|同步未完成/);
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  const { stdout } = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
+  assert.match(stdout, /Antigravity.*云端沿用原值的时间段 1 个/);
+  assert.match(stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
+  assert.equal(history().uploaded.buckets, 0);
+  assert.doesNotMatch(stdout, /暂未更新|! .*Antigravity/);
+  for (let i = 0; i < 3; i++) {
+    await sync();
+    assert.equal(history().result, 'success');
+    assert.equal(history().tools[ag].windowGuard, undefined);
+    assert.equal(f.bodies.length, 2);
+    assert.equal(f.total(), 100);
+  }
+  const status = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
+  assert.doesNotMatch(status.stdout, /云端沿用/);
+  assert.match(status.stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
+});
+
+for (const scenario of ['split', 'split and rename', 'split and Cursor progress']) {
+  test('0.15.18 daemon and current CLI share retained history: ' + scenario, async t => {
+    const f = await fixture(t);
+    const rename = scenario === 'split and rename';
+    const cursor = scenario === 'split and Cursor progress';
+    const original = [bucket('High', 100)];
+    const target = [bucket('High', 60), bucket('unknown', 40)];
+    if (rename) {
+      original.push(bucket('Medium', 23, next));
+      target.push(bucket('unknown', 23, next));
+    }
+    // Optional real 0.15.18 checkout. Otherwise use the legacy sync path
+    // and emulate the fields its state writer drops on an unrelated save.
+    const older = process.env.VIBE_USAGE_AG_OLDER_CHECKOUT;
+    async function sync(legacy, round) {
+      if (legacy) delete f.settings.windowGuard;
+      else f.settings.windowGuard = f.guard;
+      const command = `
+        import { parsers } from './src/parsers/index.js';
+        import { runSync } from './src/sync.js';
+        for (const id of Object.keys(parsers)) delete parsers[id];
+        parsers.antigravity = async () => ${JSON.stringify(legacy ? original : target)};
+        if (${round > 0}) parsers.hermes = async () => Array.from({ length: 103 }, (_, i) => ({
+          source: 'hermes', project: 'p', model: 'm' + i, bucketStart: '${start}', inputTokens: 1, totalTokens: 1,
+        }));
+        if (${legacy && cursor}) parsers.cursor = async () => ({ buckets: [], info: { revision: ${round} } });
+        await runSync({ quiet: true, surface: '${legacy ? 'daemon' : 'cli'}' });
+      `;
+      await execFileAsync(process.execPath, ['--input-type=module', '-e', command], {
+        cwd: legacy && older ? older : process.cwd(),
+      });
+      if (legacy && !older && (round === 1 || cursor)) {
+        const state = loadState();
+        delete state.windowRetries;
+        saveState(state, stateIdentity(loadConfig()));
+      }
+      assert.equal(history().result, 'success');
+    }
+    await sync(true, 0);
+    await sync(false, 0);
+    assert.equal(history().tools[ag].windowGuard.retainedHistory, original.length);
+    for (let round = 1; round <= 4; round++) {
+      const offset = f.bodies.length;
+      await sync(true, round);
+      const batches = f.bodies.slice(offset);
+      assert.deepEqual(batches.map(b => b.buckets.length), round === 1 ? [100, 3] : []);
+      assert.ok(batches.every(b => b.buckets.every(row => row.source === 'hermes')));
+      assert.equal(f.total('hermes'), 103);
+      const rewritten = round === 1 || cursor;
+      assert.equal(loadState().windowRetries === undefined, rewritten);
+      await sync(false, round);
+      assert.equal(f.bodies.length, offset + batches.length + Number(rewritten));
+      assert.equal(history().tools[ag].windowGuard?.retainedHistory, rewritten ? original.length : undefined);
+      assert.equal(history().uploaded.buckets, 0);
+      for (const b of original) {
+        assert.equal(f.total(ag, b.bucketStart), b.totalTokens);
+        assert.deepEqual([...f.table.get(ag + b.bucketStart).values()].map(row => row[1]), [b.model]);
+      }
+    }
+  });
+}
+
+test('growth in a split half hour is rechecked against the original cloud rows', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  const uploaded = loadState().buckets;
+  for (const tokens of [40, 41]) {
+    f.rows = [bucket('High', 60), bucket('unknown', tokens)];
+    assert.equal(await f.sync(), 0);
+    assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+    assert.deepEqual(loadState().buckets, uploaded);
+    assert.equal(f.total(), 100);
+  }
+  f.rows[0] = bucket('High', 120);
+  assert.equal(await f.sync(), 2);
+  assert.equal(f.total(), 161);
+  assert.equal(loadState().windowRetries, undefined);
+  await f.sync();
+  assert.equal(f.bodies.length, 4);
+});
+
+test('a retained half hour and a retryable delta in the same batch stay separate', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100), bucket('High', 60, next), bucket('unknown', 40, next)];
+  await f.sync();
+  // A separate writer grew High. Only unknown changed locally, so the
+  // server detects the regression on the full retry after a digest mismatch.
+  const cloud = f.table.get(ag + next);
+  cloud.get(rowKey(['project', 'High']))[2] = 100;
+  f.rows[0] = bucket('unknown', 100);
+  f.rows[2] = bucket('unknown', 41, next);
+  f.revision++;
+  await f.fail();
+  assert.deepEqual(history().tools[ag].windowGuard, {
+    accepted: 0, retainedHistory: 1, held: 1, rejected: 0, reasons: { snapshot_mismatch: 1 },
+  });
+  assert.equal(history().tools[ag].warnings.upload_withheld, 1);
+  assert.equal(loadState().parserMeta[ag].revision, 1);
+  const modes = () => Object.values(loadState().windowRetries).map(hint => hint.mode).sort();
+  assert.deepEqual(modes(), ['full', 'retained']);
+  assert.match(f.stderr, /暂未更新的时间段 1 个/);
+  assert.equal(await f.sync(), 0);
+  const { windows } = f.bodies.at(-1).windowGuard;
+  assert.deepEqual(windows.map(w => w.bucketStart), [next]);
+  assert.equal(windows[0].changed.length, 2);
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  assert.equal(history().result, 'success');
   assert.equal(loadState().parserMeta[ag].revision, 2);
-  assert.equal(history().tools[ag].windowGuard.held, 0);
-  assert.doesNotMatch(renderDoctorText(await doctor()), /暂未更新的时间段 1 个/);
+  assert.deepEqual(modes(), ['retained', 'retained']);
+  assert.equal(f.total(ag, next), 140);
   await f.sync();
   assert.equal(f.bodies.length, 3);
 });
@@ -244,7 +432,8 @@ test('already duplicated history gains no third row, real independent growth is 
   await f.sync();
   f.settings.windowGuard = f.guard;
   f.rows = [bucket('unknown', 44095), bucket('High', 100, next), bucket('Medium', 40, next)];
-  await f.fail();
+  await f.sync();
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
   assert.equal(f.total(), 88190);
   assert.equal(f.total(ag, next), 140);
   assert.equal(f.bodies[1].windowGuard.windows[1].changed.length, 1);
@@ -269,17 +458,25 @@ test('lost response, replay, missing base and full retry, then removal only', as
   await f.sync();
   assert.equal(f.bodies.at(-1).windowGuard.windows[0].changed.length, 2);
   assert.equal(loadState().windowRetries, undefined);
+  const uploaded = loadState().buckets;
   f.rows.pop();
-  await f.fail();
+  await f.sync();
   assert.deepEqual(f.bodies.at(-1).windowGuard.windows[0].changed, []);
-  assert.equal(Object.keys(loadState().buckets).length, 2);
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(f.total(), 123);
+  await f.sync();
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(history().tools[ag].windowGuard, undefined);
   f.extra = { skipped: true };
   f.rows = [];
   await f.fail();
-  assert.equal(Object.keys(loadState().buckets).length, 2);
+  assert.deepEqual(loadState().buckets, uploaded);
+  assert.equal(Object.values(loadState().windowRetries)[0].mode, 'retained');
   f.extra = {};
   await f.sync();
   assert.deepEqual(loadState().buckets, {});
+  assert.equal(loadState().windowRetries, undefined);
 });
 
 for (const fault of ['legacy', 'T3', 'Orca', 'extra', 'missing', 'official']) {
@@ -356,8 +553,10 @@ test('privacy mapping precedes proof, no local evidence in body or diagnostics',
   assert.deepEqual(body.windowGuard.windows[0].changed, [['unknown', 'High', 100, 0, 0, 0, 0, 0]]);
   assert.doesNotMatch(JSON.stringify([body, history(), f.stderr]), /private-|response_id|tier_sent|ledger.jsonl|vbu_fixture/);
   const raw = structuredClone(history());
-  raw.tools[ag].windowGuard = { accepted: -3, held: 1, rejected: 'oops', reasons: { invalid_window: 1,
-    'private-code': 10, ledger_pending: -1 }, private: 'private-value' };
+  raw.tools[ag].windowGuard = { accepted: -3, retainedHistory: 'private-value', held: 1, rejected: 'oops',
+    reasons: { invalid_window: 1, 'private-code': 10, ledger_pending: -1 }, private: 'private-value' };
+  raw.tools.codex = { windowGuard: { retainedHistory: 12 } };
+  assert.equal(sanitizeSyncEntry(raw).tools.codex.windowGuard.retainedHistory, undefined);
   assert.deepEqual(sanitizeSyncEntry(raw).tools[ag].windowGuard,
     { accepted: 0, held: 1, rejected: 0, reasons: { invalid_window: 1 } });
 });
@@ -372,7 +571,7 @@ test('no participating tools, no change to ordinary uploads or idle runs', async
   assert.equal(f.bodies.length, 1);
 });
 
-test('legacy transport including cached privacy gets 409 after enrollment, other data commits', async t => {
+test('a confirmed legacy response can still get 409 after enrollment, other data commits', async t => {
   const f = await fixture(t);
   f.rows = [bucket('High', 100)];
   await f.sync();
@@ -387,15 +586,186 @@ test('legacy transport including cached privacy gets 409 after enrollment, other
   assert.equal(loadState().buckets[Object.keys(old)[0]], Object.values(old)[0]);
   assert.equal(Object.keys(loadState().sessions).length, 1);
   assert.ok(Object.keys(loadState().buckets).some(k => k.startsWith('grok|')));
-  f.settingsStatus = 400;
-  await f.fail();
-  assert.equal(f.bodies.at(-1).buckets.length, 1);
-  assert.equal(f.bodies.at(-1).sessions, undefined);
-  f.settingsStatus = 200;
   f.settings.windowGuard = f.guard;
   f.rows[0] = bucket('High', 103);
   await f.sync();
   assert.equal(f.total(), 103);
+});
+
+for (const uploadProject of [true, false]) {
+  test('cached privacy counts changed windows only, uploadProject=' + uploadProject, async t => {
+    const f = await fixture(t);
+    f.settings.uploadProject = uploadProject;
+    f.rows = [bucket('High', 60, start, 'a'), bucket('High', 40, start, 'b'), bucket('Medium', 25, next)];
+    f.sessions = [{ source: ag, sessionHash: 'one', project: 'a', activeSeconds: 1 }];
+    await f.sync();
+    const before = loadState();
+    f.settingsStatus = 400;
+    f.revision++;
+    f.sessions = [{ ...f.sessions[0], activeSeconds: 2 }];
+    assert.equal(await f.sync(), 0);
+    assert.equal(history().result, 'success');
+    assert.equal(history().tools[ag].windowGuard, undefined);
+    assert.equal(history().tools[ag].warnings, undefined);
+    assert.deepEqual(loadState(), before);
+    assert.equal(f.bodies.length, 1);
+
+    f.rows[0] = bucket('High', 61, start, 'a');
+    f.rows[1] = bucket('High', 41, start, 'b');
+    await f.fail();
+    assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 1 });
+    assert.match(f.stderr, /暂未更新的时间段 1 个（上传设置不可用 1）/);
+    assert.deepEqual(loadState(), before);
+    assert.equal(f.bodies.length, 1);
+
+    f.settingsStatus = 200;
+    await f.sync();
+    assert.deepEqual(f.bodies[1].windowGuard.windows.map(w => w.bucketStart), [start]);
+    assert.equal(f.total(), 102);
+    assert.equal(f.bodies[1].sessions[0].activeSeconds, 2);
+    assert.equal(loadState().parserMeta[ag].revision, 2);
+    await f.sync();
+    assert.equal(f.bodies.length, 2);
+  });
+}
+
+test('a settled target stays quiet during a settings outage until it changes', async t => {
+  const f = await fixture(t);
+  f.rows = [bucket('High', 100)];
+  await f.sync();
+  f.rows = [bucket('High', 60), bucket('unknown', 40)];
+  await f.sync();
+  const before = loadState();
+  f.settingsStatus = 400;
+  await f.sync();
+  assert.equal(history().tools[ag].windowGuard, undefined);
+  assert.deepEqual(loadState(), before);
+  f.rows[1] = bucket('unknown', 41);
+  await f.fail();
+  assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 1 });
+  assert.equal(f.bodies.length, 2);
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  assert.equal(f.total(), 100);
+});
+
+test('cached privacy defers session-only changes without failing or advancing progress', async t => {
+  const f = await fixture(t);
+  await f.sync();
+  const before = loadState();
+  f.settingsStatus = 400;
+  f.revision++;
+  f.sessions = [{ source: ag, sessionHash: 'one', activeSeconds: 3 }];
+  assert.equal(await f.sync(), 0);
+  assert.equal(history().result, 'success');
+  assert.equal(f.bodies.length, 0);
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.equal(f.bodies[0].sessions[0].activeSeconds, 3);
+  assert.equal(loadState().parserMeta[ag].revision, 2);
+});
+
+for (const failIngest of [false, true]) {
+  test('cached privacy holds enrolled Antigravity when ingest ' + (failIngest ? 'fails' : 'succeeds'), async t => {
+    const f = await fixture(t);
+    parsers[ag] = async ({ callModels }) => ({
+      buckets: [bucket(callModels ? 'unknown' : 'High', 100), ...f.rows],
+      sessions: [{ source: ag, sessionHash: 'one', activeSeconds: f.revision }],
+      info: { revision: f.revision },
+    });
+    await f.sync();
+    assert.equal(f.guard.antigravity.enabled, true);
+    const before = loadState();
+    assert.deepEqual(Object.keys(before.buckets), [ag + '|unknown|project|machine|' + start]);
+
+    f.settingsStatus = 400;
+    f.rows.push(bucket('Medium', 10, next));
+    f.revision++;
+    parsers.grok = async () => [bucket('grok-4-fast', 17, start, 'x', 'grok')];
+    if (failIngest) {
+      f.error = { status: 400, body: {} };
+      await assert.rejects(f.sync(), /HTTP 400/);
+    } else {
+      await f.fail();
+      assert.equal(history().result, 'partial');
+      assert.equal(history().uploaded.buckets, 1);
+    }
+    assert.equal(f.bodies.length, 2);
+    assert.deepEqual(f.bodies[1].buckets.map(b => b.source), ['grok']);
+    assert.equal(f.bodies[1].windowGuard, undefined);
+    assert.equal(f.bodies[1].sessions, undefined);
+    assert.deepEqual(history().tools[ag].windowGuard.reasons, { invalid_settings: 2 });
+    assert.doesNotMatch(f.stderr, /请升级采集器/);
+    const during = loadState();
+    const keys = Object.entries(during.buckets).filter(([key]) => key.startsWith(ag + '|'));
+    assert.deepEqual(Object.fromEntries(keys), before.buckets);
+    assert.deepEqual(during.sessions, before.sessions);
+    assert.deepEqual(during.parserMeta, before.parserMeta);
+
+    f.settingsStatus = 200;
+    f.error = null;
+    await f.sync();
+    assert.deepEqual(f.bodies[2].windowGuard.windows.map(w => w.bucketStart), [next]);
+    assert.deepEqual(f.bodies[2].buckets.map(b => b.source), failIngest ? ['grok'] : []);
+    assert.equal(f.bodies[2].sessions[0].activeSeconds, 2);
+    assert.equal(loadState().parserMeta[ag].revision, 2);
+    await f.sync();
+    assert.equal(f.bodies.length, 3);
+  });
+}
+
+test('cached privacy holds both a current Magpie match and a previous local Magpie model', async t => {
+  const f = await fixture(t);
+  const write = claudeFiles(t);
+  write('call', start, 'actual');
+  priorityLedger('claude');
+  parsers.omp = async () => [bucket('magpie/openai/actual', 10, start, 'p', 'omp')];
+  await f.sync();
+  const before = loadState();
+  assert.ok(Object.keys(before.buckets).some(k => k.startsWith('claude-code|actual-priority|')));
+
+  f.settingsStatus = 400;
+  parsers.omp = async () => [bucket('native', 20, next, 'p', 'omp')];
+  await f.fail();
+  for (const source of ['claude-code', 'omp']) {
+    assert.deepEqual(history().tools[source].windowGuard.reasons, { invalid_settings: 1 });
+  }
+  assert.deepEqual(loadState(), before);
+  assert.equal(f.bodies.length, 1);
+
+  // No live rows at all must not take the empty-pass pruning shortcut.
+  delete parsers['claude-code'];
+  parsers.omp = async () => [];
+  await f.sync();
+  assert.deepEqual(loadState(), before);
+  f.settingsStatus = 200;
+  parsers.omp = async () => [bucket('native', 20, next, 'p', 'omp')];
+  await f.sync();
+  assert.equal(f.total('omp', next), 20);
+});
+
+test('cached privacy leaves native Claude uploads and the separate Codex Ultrafast hold unchanged', async t => {
+  const f = await fixture(t);
+  const write = claudeFiles(t);
+  parsers.codex = async () => [bucket('native', f.revision, start, 'p', 'codex')];
+  await f.sync();
+  assert.equal(f.bodies[0].windowGuard, undefined);
+  f.revision++;
+  write('direct', start, 'claude-sonnet-4-5');
+  f.settingsStatus = 400;
+  await assert.rejects(f.sync(), { code: 'CODEX_HELD' });
+  assert.deepEqual(f.bodies[1].buckets.map(b => b.source), ['claude-code']);
+  assert.equal(f.bodies[1].windowGuard, undefined);
+  assert.equal(history().failure.code, 'codex_held');
+  assert.equal(history().tools.codex.windowGuard, undefined);
+  assert.equal(f.total('codex'), 1);
+  f.settingsStatus = 200;
+  await f.sync();
+  assert.deepEqual(f.bodies[2].buckets.map(b => b.source), ['codex']);
+  assert.equal(f.total('codex'), 2);
 });
 
 test('a rejected window does not advance progress or suppress the other window', async t => {
@@ -787,6 +1157,14 @@ test('real Codex parser: late ledger would split 100 into 60+40, new Ultrafast w
   await f.fail();
   assert.equal(f.total('codex', next), 40);
   assert.equal(history().tools.codex.windowGuard.reasons.retained_rows, 1);
+  const pending = loadState().buckets;
+  await f.fail();
+  assert.equal(history().result, 'failed');
+  assert.equal(history().tools.codex.warnings.upload_withheld, 1);
+  assert.deepEqual(history().tools.codex.windowGuard, { accepted: 0, held: 1, rejected: 0, reasons: { retained_rows: 1 } });
+  assert.deepEqual(f.bodies[3].windowGuard.windows, f.bodies[2].windowGuard.windows);
+  assert.deepEqual(loadState().buckets, pending);
+  assert.equal(f.total('codex', next), 40);
 });
 
 test('blocked enrollment, pending ledger, failed ledger and incomplete indexing keep the whole window', async t => {
@@ -828,6 +1206,66 @@ function claudeFiles(t) {
     type: 'assistant', timestamp, message: { id, model, usage: { input_tokens: input, output_tokens: 18 } },
   }) + '\n');
 }
+
+test('an unfinished bridge check preserves pre-cut Claude state and shared activity until the ledger resumes', async t => {
+  const f = await fixture(t);
+  f.settings.activity = true;
+  saveConfig({ ...loadConfig(), magpieStartAt: '2026-11-05T10:00:00.000Z' });
+  claudeFiles(t);
+  const dir = join(process.env.VIBE_USAGE_CLAUDE_DIRS, 'projects', 'fixture');
+  const reply = (id, at, seconds, requestId) => {
+    const timestamp = new Date(Date.parse(at) + seconds * 1000).toISOString();
+    fs.appendFileSync(join(dir, id + '.jsonl'), [
+      { type: 'user', timestamp: at },
+      { type: 'assistant', timestamp, requestId, message: { id: id + timestamp, model: 'claude-sonnet-4-5',
+        usage: { input_tokens: 100, output_tokens: 18 } } },
+    ].map(JSON.stringify).join('\n') + '\n');
+  };
+  reply('direct', '2026-11-05T08:31:00Z', 6);
+  reply('direct', start, 7);
+  reply('held', start, 5, 'first');
+  reply('held', next, 4, 'second');
+  await f.sync();
+  const before = loadState();
+  assert.equal(Object.keys(before.sessions).length, 2);
+  assert.equal(Object.keys(before.buckets).length, 3);
+  assert.equal(Object.keys(before.activity).length, 3);
+  assert.equal(f.bodies[0].buckets.find(b => b.bucketStart === start).totalTokens, 236);
+  assert.equal(f.bodies[0].activity.find(a => a.bucketStart === start).outputSeconds[0], 12);
+
+  // The initial no-ledger snapshot must not be replaced by a partial view.
+  const { parserCacheAvailable, parserCachePath } = await import('../src/parsers/parser-cache.js');
+  let snapshot;
+  if (parserCacheAvailable()) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(parserCachePath(), { readOnly: true });
+    t.after(() => db.close());
+    snapshot = db.prepare("SELECT * FROM source_snapshots WHERE source = 'claude-code'");
+  }
+  const baseline = snapshot?.get();
+  if (snapshot) assert.ok(baseline);
+  reply('held', '2026-11-05T09:31:00Z', 3, 'third');
+  const ledger = process.env.VIBE_USAGE_MAGPIE_TEST_FILE;
+  writeFileSync(ledger, '{"rid":"unrelated"');
+  await f.sync();
+  const tool = history().tools['claude-code'];
+  assert.equal(tool.skipped, true);
+  assert.equal(tool.buckets, 1, 'only the unshared earlier half hour is complete');
+  assert.equal(tool.sessions, 1);
+  assert.equal(tool.warnings.upload_withheld, 1);
+  assert.match(f.stderr, /暂缓上传无法核对桥接的会话/);
+  assert.deepEqual(loadState(), before);
+  assert.equal(f.bodies.length, 1);
+  assert.deepEqual(snapshot?.get(), baseline);
+
+  fs.appendFileSync(ledger, '}\n');
+  await f.sync();
+  assert.deepEqual(f.bodies[1].buckets.map(b => [b.bucketStart, b.totalTokens]), [[next, 236]]);
+  assert.deepEqual(f.bodies[1].sessions.map(s => s.activeSeconds), [12]);
+  assert.deepEqual(f.bodies[1].activity.map(a => [a.bucketStart, a.outputSeconds[0]]), [[next, 7]]);
+  await f.sync();
+  assert.equal(f.bodies.length, 2);
+});
 
 function piFiles(t) {
   const dir = mkdtempSync(join(home, 'pi-reset-'));
@@ -941,10 +1379,11 @@ test('reset with only cached settings holds concrete Pi models until the tier cu
   await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
   assert.equal(history().tools[source].windowGuard.reasons.invalid_settings, 1);
   assert.equal(f.table.has(source + start), false);
-  assert.equal(f.total(), 2);
+  assert.equal(f.table.has(ag + start), false);
   assert.equal(loadState().rebuildMagpie, true);
   f.settingsStatus = 200;
   await f.sync();
+  assert.equal(f.total(), 2);
   assert.equal([...f.table.get(source + start).values()][0][1], 'magpie/openai/actual-priority');
   assert.equal(loadState().rebuildMagpie, undefined);
 });

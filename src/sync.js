@@ -23,7 +23,9 @@ import {
 import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
-import { commitWindow, guardSource, planWindows, readWindowSettings, receipts, windowKey } from './window-guard.js';
+import {
+  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
+} from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
 import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
@@ -524,7 +526,7 @@ async function runSyncPasses({
     if (seenWindows.has(key)) return;
     seenWindows.add(key);
     record.noteWindow(source, status, code);
-    if (status === 'accepted') return;
+    if (status === 'accepted' || status === 'retainedHistory') return;
     if (!['ledger_pending', 'indexing'].includes(code)) windowFailure = true;
     if (!windowIssues.has(source)) {
       record.noteWarning(source, 'upload_withheld');
@@ -661,10 +663,10 @@ async function runSyncPasses({
   // "no new data" and leaves the dashboard link to the last pass.
   async function syncOutcomes(parserOutcomes, { final = true } = {}) {
     let allBuckets = [];
-    const allSessions = [];
+    let allSessions = [];
     const parserResults = [];
     const parserProgress = [];
-    const parserInfos = [];
+    let parserInfos = [];
     let cursorWindowSources = new Map();
     // Valid partial results participate in planning too. Only a complete
     // view may prune old keys or contribute activity.
@@ -779,6 +781,31 @@ async function runSyncPasses({
         parserResults.push({ source, buckets: buckets.length, sessions: sessions.length });
       }
     }
+    // Compare the same keys and sums even when only cached privacy is
+    // available. Cloud parsers such as Cursor supply their own hostname.
+    for (const b of allBuckets) if (!b.hostname) b.hostname = host;
+    for (const s of allSessions) if (!s.hostname) s.hostname = host;
+    if (!uploadProject) {
+      for (const b of allBuckets) b.project = 'unknown';
+      for (const s of allSessions) s.project = 'unknown';
+      allBuckets = reaggregateHiddenProjectBuckets(allBuckets);
+    }
+
+    // Cached privacy says nothing about enrollment. Exclude these sources
+    // before either pruning path, even when the parser returned no rows.
+    const hasWindowSources = [...okSources].some(guardSource);
+    if (!confirmedSettings && hasWindowSources) {
+      const { sources: held, ordinary, changed } = deferWindowSources(allBuckets, state, host, magpie);
+      for (const source of held) {
+        okSources.delete(source);
+        completeSources.delete(source);
+      }
+      allBuckets = ordinary;
+      for (const unit of changed) noteWindow(unit, { code: 'invalid_settings' });
+      allSessions = allSessions.filter(s => !held.has(s.source));
+      parserInfos = parserInfos.filter(info => !held.has(info.source));
+      magpie.pending = magpie.pending.filter(b => !held.has(b.source));
+    }
     // Saved before any upload, so a sync a desktop app kills at its 120s
     // timeout still leaves this pass's per-tool counts and index progress.
     record.notePassDone(parserOutcomes.map(({ source }) => source));
@@ -797,7 +824,7 @@ async function runSyncPasses({
       ? planMagpieMigration(buckets, state, { ...options, okSources, incompleteThrough, replayWindows })
       : { buckets, preserveBuckets: new Set(), withheld: [] });
 
-    const guardInPass = guard && [...okSources].some(guardSource);
+    const guardInPass = guard && hasWindowSources;
     const guardPending = guardInPass && (replayWindows.length || magpie.pending.length
       || magpie.tooLong.length || magpie.incomplete || incomplete.size || rebuildMagpie || state.windowRetries);
     if (!guardPending && allBuckets.length === 0 && allSessions.length === 0) {
@@ -840,11 +867,6 @@ async function runSyncPasses({
       }
     }
 
-    // Cloud-sourced parsers (e.g. cursor) pre-set their own hostname sentinel so
-    // the same account data isn't stored as separate rows per machine.
-    for (const b of allBuckets) if (!b.hostname) b.hostname = host;
-    for (const s of allSessions) if (!s.hostname) s.hostname = host;
-
     if (!quiet && !projectNoticeShown) {
       projectNoticeShown = true;
       if (uploadProject) {
@@ -852,11 +874,6 @@ async function runSyncPasses({
       } else {
         console.log(dim('  项目名: 已隐藏'));
       }
-    }
-    if (!uploadProject) {
-      for (const b of allBuckets) b.project = 'unknown';
-      for (const s of allSessions) s.project = 'unknown';
-      allBuckets = reaggregateHiddenProjectBuckets(allBuckets);
     }
 
     // Incremental upload diff: parsers above emit a complete view of live local
@@ -868,13 +885,11 @@ async function runSyncPasses({
     // incremental forever after.
     announceIdentityChange();
     for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
-    // Cached privacy cannot confirm the tier cut, even for known models.
-    const holdMagpieSources = !confirmedSettings || magpie.incomplete;
-    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || holdMagpieSources)) {
+    if (rebuildMagpie && !guard && (magpie.ledgerWindows.size || magpie.incomplete)) {
       allBuckets = allBuckets.filter(b => {
         const key = windowKey(b);
-        if (!magpie.ledgerWindows.has(key) && !(holdMagpieSources && magpie.sources.has(b.source))) return true;
-        noteWindow({ source: b.source, key }, { code: confirmedSettings ? 'ledger_unavailable' : 'invalid_settings' });
+        if (!magpie.ledgerWindows.has(key) && !(magpie.incomplete && magpie.sources.has(b.source))) return true;
+        noteWindow({ source: b.source, key }, { code: 'ledger_unavailable' });
         completeSources.delete(b.source);
         return false;
       });
@@ -1164,9 +1179,10 @@ async function runSyncPasses({
           const confirmed = receipts(windowGuard, result.windowGuard);
           for (const unit of units) {
             const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
-            noteWindow(unit, decision);
+            const retained = isRetainedHistory(unit.source, decision);
+            noteWindow(unit, retained ? { status: 'retainedHistory' } : decision);
             if (commitWindow(state, unit, decision)) batchStateChanged = true;
-            if (decision.status === 'accepted') markCommitted('w:' + unit.key);
+            if (decision.status === 'accepted' || retained) markCommitted('w:' + unit.key);
           }
         }
         for (const b of batch) {

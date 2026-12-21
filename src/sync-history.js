@@ -256,10 +256,10 @@ export function beginSyncRecord({ surface: defaultSurface = 'cli', now = () => D
     },
 
     noteWindow(source, status, code) {
-      if (finished || !['accepted', 'held', 'rejected'].includes(status)) return;
+      if (finished || !['accepted', 'held', 'rejected', 'retainedHistory'].includes(status)) return;
       const stats = tool(source).windowGuard ??= { accepted: 0, held: 0, rejected: 0, reasons: {} };
-      stats[status]++;
-      if (status !== 'accepted' && windowReasons.has(code)) {
+      stats[status] = count(stats[status]) + 1;
+      if ((status === 'held' || status === 'rejected') && windowReasons.has(code)) {
         stats.reasons[code] = count(stats.reasons[code]) + 1;
       }
     },
@@ -317,7 +317,7 @@ function versionOrNull(value) {
   return typeof value === 'string' && VERSION_RE.test(value) ? value : null;
 }
 
-function sanitizeTool(raw) {
+function sanitizeTool(source, raw) {
   if (!raw || typeof raw !== 'object') return null;
   const tool = { buckets: count(raw.buckets), sessions: count(raw.sessions) };
   if (raw.skipped === true) tool.skipped = true;
@@ -336,6 +336,7 @@ function sanitizeTool(raw) {
     const reasons = {};
     for (const code of windowReasons) if (count(stats.reasons?.[code])) reasons[code] = count(stats.reasons[code]);
     tool.windowGuard = { accepted: count(stats.accepted), held: count(stats.held), rejected: count(stats.rejected), reasons };
+    if (source === 'antigravity' && count(stats.retainedHistory)) tool.windowGuard.retainedHistory = stats.retainedHistory;
   }
   return tool;
 }
@@ -348,12 +349,16 @@ const reasonLabels = {
   ledger_pending: '等待 Magpie 账本配对', ledger_unavailable: '请检查 Magpie 账本是否可读',
   indexing: '索引未完成，下次继续', incomplete_read: '本地数据读取不完整',
   window_guard_required: '请升级采集器并重启后台服务', invalid_receipt: '未收到完整确认',
-  invalid_settings: '无法确认服务端起点', window_too_large: '时间段超出上传限制',
+  invalid_settings: '上传设置不可用', window_too_large: '时间段超出上传限制',
   model_too_long: '模型名称过长', upload_failed: '上传未确认',
   unsupported_window_guard_version: '服务端不支持此核对版本', invalid_window_guard: '服务端拒绝核对请求',
   rule_mismatch: '归属规则不匹配', codex_ultrafast_cut: 'Ultrafast 起点不匹配',
   invalid_window: '汇总数据无效', implausible: '用量超出合理范围', future_window: '时间超前',
 };
+
+export function retainedHistorySummary(stats) {
+  return stats?.retainedHistory ? `云端沿用原值的时间段 ${stats.retainedHistory} 个` : '';
+}
 
 export function windowSummary(stats) {
   if (!stats || !(stats.held + stats.rejected)) return '';
@@ -379,7 +384,7 @@ export function sanitizeSyncEntry(raw) {
   if (raw.tools && typeof raw.tools === 'object') {
     for (const [source, value] of Object.entries(raw.tools)) {
       if (!SOURCE_RE.test(source)) continue;
-      const tool = sanitizeTool(value);
+      const tool = sanitizeTool(source, value);
       if (tool) tools[source] = tool;
     }
   }
