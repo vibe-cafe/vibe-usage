@@ -1074,6 +1074,43 @@ Every completed output matched all four uncached reads byte for byte, including 
 
 Against the copied `state.json` (3,559 Codex buckets, 5,147 sessions and 2,410 activity rows, projects hidden), both versions' first upgrade runs would send one changed bucket, two new sessions, one changed session and one changed activity row. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs four, with the same session changes and activity deferred until completion. Every series would send the same one bucket (498,446 tokens) and three sessions for the day on its first run, and no further changes for that day. No upload was performed. The machine had no Magpie participation, so this measurement covers the native Codex upgrade and candidate-cut path only.
 
+**Window guard, before release (2026-12-21, 0.15.19 candidate `39058a0`, against 0.15.18 `70edfda`).** The maintainer's cache was copied on 2026-12-20 at 23:45:06–23:45:25 +08:00, with `v7`, `v8` and `v9` present and no `v10`. All configured homes and `~/.codex` alone were the same input (zero Codex extra roots). Both versions read the same 5,182 rollout paths to the byte lengths captured at 23:46:34 +08:00 (451 plain, 4,731 compressed), with independent writable caches, non-TTY, the default 45 s budget, an empty Magpie ledger and no local cut, and the previously recorded Ultrafast cut `2026-11-18T09:30:00.000Z`. The candidate used v1 with enrollment enabled, a candidate cut and no registered Codex Magpie scope (`codexGuarded: false`). Node 24.24.0 was the Mac app's runtime. Local Node 22.19.0 stood in for the Windows app's 22.23.1. Each start ran both versions and runtimes side by side. The table labels `39058a0` as 0.15.19 even though its package version was still 0.15.18; the later #287 commits (`fd50719`, `390864f`) do not touch Codex parsing, caching or discovery.
+
+Each entry gives one run's completed rollouts out of 5,182 and elapsed seconds (`count@s`). The complete column gives the final run's seconds. Each simulated reboot started from a separate copy of the cache 0.15.18 completed on that runtime, with every stat's device number shifted by 1,000. The four uncached references ran without a work budget.
+
+| Start | Node | Code | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
+|---|---:|---|---|---|---|---:|---:|
+| Current | 24 | 0.15.18 | — | — | — | 0.236 | 169 |
+| Current | 24 | 0.15.19 | — | — | — | 1.262 | 251 |
+| Current | 22 | 0.15.18 | — | — | — | 0.228 | 173 |
+| Current | 22 | 0.15.19 | — | — | — | 1.339 | 162 |
+| Without `v7` | 24 | 0.15.18 | — | — | — | 0.405 | 172 |
+| Without `v7` | 24 | 0.15.19 | — | — | — | 1.481 | 240 |
+| Without `v7` | 22 | 0.15.18 | — | — | — | 0.394 | 174 |
+| Without `v7` | 22 | 0.15.19 | — | — | — | 1.756 | 163 |
+| Without `v9` | 24 | 0.15.18 | 311@45.11, 348@45.15, 450@37.65 | 458@47.10 | 1764@30.09, 3731@30.31, 3996@33.29, 5169@30.08 | 0.40 | 4308 |
+| Without `v9` | 24 | 0.15.19 | 311@45.13, 348@45.15, 450@37.64 | 458@47.18 | 1779@30.13, 3731@30.20, 3996@33.31, 5175@30.09 | 0.37 | 4278 |
+| Without `v9` | 22 | 0.15.18 | 311@45.13, 348@45.17, 450@37.66 | 456@32.45, 465@38.00 | 3285@30.09, 3973@30.23, 4690@30.09 | 10.30 | 2365 |
+| Without `v9` | 22 | 0.15.19 | 311@45.11, 348@45.17, 450@37.66 | 456@32.43, 465@38.04 | 3297@30.09, 3973@30.19, 4690@30.08 | 10.30 | 2368 |
+| Simulated reboot | 24 | 0.15.18 | — | — | — | 0.187 | 148 |
+| Simulated reboot | 24 | 0.15.19 | — | — | — | 1.547 | 235 |
+| Simulated reboot | 22 | 0.15.18 | — | — | — | 0.190 | 155 |
+| Simulated reboot | 22 | 0.15.19 | — | — | — | 1.526 | 160 |
+| Empty | 24 | 0.15.18 | 302@45.05, 343@46.02, 450@37.59 | 458@44.02 | 1696@30.09, 3731@31.22, 3996@33.58, 5175@30.08 | 0.38 | 4277 |
+| Empty | 24 | 0.15.19 | 302@45.04, 343@46.02, 450@37.58 | 458@44.01 | 1696@30.09, 3731@31.20, 3996@33.61, 5176@30.10 | 0.35 | 4271 |
+| Empty | 22 | 0.15.18 | 302@45.05, 343@46.11, 450@37.56 | 458@51.45 | 1319@30.11, 3727@30.15, 4022@30.14 | 27.46 | 2391 |
+| Empty | 22 | 0.15.19 | 302@45.05, 343@46.11, 450@37.56 | 458@51.38 | 1320@30.11, 3727@30.19, 4022@30.15 | 27.46 | 2375 |
+| Uncached reference | 24 | 0.15.18 | — | — | — | 319.456 | 4294 |
+| Uncached reference | 24 | 0.15.19 | — | — | — | 319.452 | 4291 |
+| Uncached reference | 22 | 0.15.18 | — | — | — | 319.517 | 2407 |
+| Uncached reference | 22 | 0.15.19 | — | — | — | 319.483 | 2440 |
+
+Across 82 budgeted runs, zero returned `skipped`. The longest took 51.447 s on 0.15.18 and 51.383 s on the candidate, both in the fourth empty-cache run on Node 22. The upgrade completed in run 1 on both runtimes (1.262 / 1.339 s on Node 24 / 22), with 5,180 header hits, 5,167 result hits and four raw rollout reads each. All four simulated reboots completed in run 1 without a raw rollout read. Removing `v7` made no material difference. Without `v9` neither version had a compatible cache, and both completed in nine runs on both runtimes. From empty caches both completed in nine runs on Node 24 and eight on Node 22.
+
+Every completed output matched all four uncached reads byte for byte, including row order, with 4,932 parser buckets, 5,169 sessions and 1,103,616,172 tokens. No partial run exceeded the complete result in any token field. The runs crossed midnight, so the day was fixed to the input snapshot's local date (2026-12-20, UTC+8). Every run matched the reference keys and hashes for all 27 of that day's upload buckets (11,736,890 tokens across 21 half hours, 20 closed) and all 73 sessions active that day.
+
+Against the copied `state.json` keys and hashes (23:43:15 +08:00, 3,564 Codex buckets, 5,167 sessions and 2,415 activity rows, projects hidden), both versions' first runs from the current cache, without `v7` and after a simulated reboot would send one changed bucket, two new sessions and one changed activity row. Both sessions started after the state write. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs 15, with the same two new sessions and activity deferred until completion. All additional changes were lower totals under existing historical keys whose complete hashes matched the copied state. Every series would send the same one bucket (564,195 tokens) and two sessions for the day in run 1, with no further bucket or session changes for that day. No upload was performed. There was no Magpie participation, so the measurement covers native Codex and the candidate-cut path only.
+
 ## Development & Testing
 
 ```bash
