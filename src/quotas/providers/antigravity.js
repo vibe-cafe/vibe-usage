@@ -138,6 +138,9 @@ export function supportsAntigravityUsage(output) {
   return patch > 11 || (patch === 11 && !match[4]);
 }
 
+// The desktop engine's answer without a sign-in: HTTP 500, code "internal" (2.42.0, #296).
+const SIGNED_OUT = /You are not logged into Antigravity\b/;
+
 const isGeminiGroup = group => Array.isArray(group?.buckets)
   && group.buckets.some(bucket => bucket?.bucketId === 'gemini-5h' || bucket?.bucketId === 'gemini-weekly');
 
@@ -291,7 +294,7 @@ export async function readAntigravityQuota({
   const version = desktop ? desktopVersion(desktop, platform) : undefined;
   // A desktop that said "sign in" decides; a desktop that merely failed means
   // this was not a sign-in problem, whatever agy said earlier.
-  let agyLogin = skipAgy && agyLoggedOut, desktopLogin = false, desktopTried = false;
+  let agyLogin = skipAgy && agyLoggedOut, desktopLogin = false, desktopTried = false, signedOut = false;
 
   // 1. The official, documented command.
   if (binary && !skipAgy) {
@@ -380,14 +383,16 @@ export async function readAntigravityQuota({
       outcome.tried = true;
       return done('ok', { meters: await sessionImpl(desktop, readMeters, engineOptions) });
     } catch (error) {
-      if (error instanceof LoginRequired) desktopLogin = true;
+      const saidSignedOut = signedOut && error instanceof TimedOut;
+      // An agy that only failed or hung may be signed in on its own: its last numbers and retries stay.
+      if (error instanceof LoginRequired || (saidSignedOut && (!binary || agyLogin))) desktopLogin = true;
       else if (error instanceof Interrupted) return done('retryable_error', RETRY);
       else {
         if (engineMs) desktopTried = true;
         // Only agy's round can owe the desktop, so agy is never left out twice in a row for this.
         // After an agy sign-in answer nothing is owed: agy is skipped anyway until it is used
         // again, and then it is the one to ask.
-        outcome.desktopOwed = !skipAgy && !agyLogin && engineMs < DESKTOP_READ_MS;
+        outcome.desktopOwed = !skipAgy && !agyLogin && !saidSignedOut && engineMs < DESKTOP_READ_MS;
       }
     }
   }
@@ -397,6 +402,8 @@ export async function readAntigravityQuota({
   async function readMeters(endpoint) {
     let response;
     try { response = await requestImpl(endpoint); } catch { return undefined; }
+    // An engine may say this before it has loaded the sign-in, so only its last answer counts.
+    signedOut = SIGNED_OUT.test(response.payload?.message);
     if ([401, 403].includes(response.status) || response.payload?.code === 'unauthenticated') {
       throw new LoginRequired();
     }
