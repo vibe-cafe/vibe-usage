@@ -59,8 +59,8 @@ async function showStatus() {
     console.log(`  API URL: ${currentApiUrl(config.apiUrl)}`);
     // 数据算在谁名下,是这里最该回答、以前偏偏答不出的一件事。
     await printBoundAccount(currentApiUrl(config.apiUrl), config.apiKey);
-    // The newest sync could not work out the system proxy's route to the
-    // server (#261): say so, it is why nothing new arrived.
+    // The newest sync had no route to the server by the user's proxy settings
+    // (#261, #290): say so, it is why nothing new arrived.
     const { entries } = readSyncHistory();
     for (const { id, name } of TOOLS) {
       const last = entries.find(e => e.tools[id] || (e.parsed && !e.pending.includes(id)));
@@ -71,7 +71,7 @@ async function showStatus() {
       if (summary) console.log(warn('  ' + id + ' ' + summary));
     }
     if (entries[0]?.failure?.code === 'proxy_unresolved') {
-      console.log(warn('最近一次同步: 读不到系统代理的线路，本次未上传（下次自动重试；可在终端设置 HTTPS_PROXY）'));
+      console.log(warn('最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传（下次自动重试；可在终端把 HTTPS_PROXY 设成 http:// 代理地址）'));
     }
     if (config.codexExtraHome) {
       console.log(`  Extra Codex Home: ${config.codexExtraHome}`);

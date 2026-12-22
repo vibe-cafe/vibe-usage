@@ -57,8 +57,9 @@ export const SYNC_FAILURE_CODES = Object.freeze({
   window_guard_held: '有暂未更新的时间段',
   // A terminal or background run could not work out the system proxy's route
   // to the server (PAC the system could not evaluate, automatic discovery,
-  // unreadable settings, Bun): nothing was sent, the next sync retries (#261).
-  proxy_unresolved: '按系统代理算不出发往服务器的线路，本次未上传',
+  // unreadable settings, Bun; #261), or the environment names a proxy the CLI
+  // cannot follow (SOCKS4; #290): nothing was sent, the next sync retries.
+  proxy_unresolved: '按代理设置找不到发往服务器的线路，本次未上传',
   unexpected_error: '意外错误',
 });
 

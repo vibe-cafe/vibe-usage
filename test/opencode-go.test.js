@@ -9,6 +9,7 @@ import { fetchOpenCodeGoQuota, openCodeDataRoots, openCodeDbPath, parseOpenCodeG
 import { quotaResult } from '../src/quotas/schema.js';
 
 const require = createRequire(import.meta.url);
+const hasNodeSqlite = (() => { try { return Boolean(require('node:sqlite').DatabaseSync); } catch { return false; } })();
 
 const usagePayload = {
   usage: {
@@ -22,6 +23,17 @@ function quote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
+function execSql(path, sql) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { /* Node 20 uses the CLI. */ }
+  if (DatabaseSync) {
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+  } else {
+    execFileSync('sqlite3', [path], { input: sql });
+  }
+}
+
 /** Writes an OpenCode-shaped credential database at `<root>/opencode.db`. */
 function credentialFixture(root, rows = [{ integrationId: 'opencode-go', value: { type: 'key', key: 'sk-test-key' } }], { migrations } = {}) {
   mkdirSync(root, { recursive: true });
@@ -31,14 +43,7 @@ function credentialFixture(root, rows = [{ integrationId: 'opencode-go', value: 
       + `${quote(typeof row.value === 'string' ? row.value : JSON.stringify(row.value))},${row.active ?? 1},${index});`).join('')
     + (migrations ? 'CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);'
       + migrations.map(id => `INSERT INTO migration VALUES (${quote(id)}, 1);`).join('') : '');
-  let DatabaseSync;
-  try { ({ DatabaseSync } = require('node:sqlite')); } catch { /* Node 20 uses the CLI. */ }
-  if (DatabaseSync) {
-    const db = new DatabaseSync(path);
-    try { db.exec(sql); } finally { db.close(); }
-  } else {
-    execFileSync('sqlite3', [path], { input: sql });
-  }
+  execSql(path, sql);
   return path;
 }
 
@@ -264,27 +269,6 @@ test('OpenCode Go prefers the Go-specific credential row over auth.json', async 
   assert.equal(authorization, 'Bearer sk-go-row-key');
 }));
 
-test('OpenCode Go falls back to auth.json when the credential store cannot be read', async () => withFixture(async dataRoot => {
-  mkdirSync(dataRoot, { recursive: true });
-  writeFileSync(openCodeDbPath(dataRoot), 'not a sqlite database');
-  writeFileSync(join(dataRoot, 'auth.json'), JSON.stringify({
-    opencode: { type: 'api', key: 'sk-auth-file-key' },
-  }));
-
-  let authorization;
-  const result = await fetchOpenCodeGoQuota({
-    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
-    home: '/definitely/missing-home',
-    fetchImpl: async (_url, options) => {
-      authorization = options.headers.Authorization;
-      return jsonResponse(usagePayload);
-    },
-  });
-
-  assert.equal(result.status, 'ok');
-  assert.equal(authorization, 'Bearer sk-auth-file-key');
-}));
-
 test('OpenCode Go reports missing credentials when neither store holds an OpenCode key', async () => withFixture(async dataRoot => {
   credentialFixture(dataRoot, [{ integrationId: 'anthropic', value: { type: 'oauth', access: 'x' } }]);
   writeFileSync(join(dataRoot, 'auth.json'), JSON.stringify({
@@ -495,6 +479,73 @@ test('OpenCode Go ignores auth.json once OpenCode 2.x has imported it', async ()
   const fromFile = await fetchWith(legacy);
   assert.equal(fromFile.result.status, 'ok');
   assert.equal(fromFile.requests[0].headers.Authorization, 'Bearer sk-go-file-key');
+}));
+
+test('OpenCode Go does not fall back to auth.json when the database cannot be read (#278)', async () => withFixture(async dataRoot => {
+  // 2.x leaves the imported auth.json behind: after signing out or switching
+  // accounts it holds the previous login, and an unreadable database cannot
+  // say whether that happened.
+  const unread = async (root, label) => {
+    writeFileSync(join(root, 'auth.json'), JSON.stringify({
+      'opencode-go': { type: 'api', key: 'sk-previous-login' }, opencode: { type: 'api', key: 'sk-previous-login' },
+    }));
+    const { result, requests } = await fetchWith(root);
+    assert.deepEqual(requests, [], label);
+    assert.equal(result.status, 'retryable_error', label);
+    assert.equal(result.failureReason, 'credentialsUnreadable', label);
+  };
+
+  const broken = join(dataRoot, 'broken');
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(openCodeDbPath(broken), 'not a sqlite database');
+  await unread(broken, 'broken file');
+
+  const noSqlite = join(dataRoot, 'no-sqlite');
+  mkdirSync(openCodeDbPath(noSqlite), { recursive: true });
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = noSqlite;
+    await unread(noSqlite, 'SQLite unavailable');
+  } finally {
+    process.env.PATH = originalPath;
+  }
+
+  // The credential table reads, but whether auth.json was imported does not.
+  const migrations = join(dataRoot, 'migrations');
+  execSql(credentialFixture(migrations, []), "CREATE VIEW migration AS SELECT json_extract('not json', '$') AS id;");
+  await unread(migrations, 'migration table');
+
+  // 2.x with a credential table this version does not know.
+  const unknown = join(dataRoot, 'unknown');
+  const path = credentialFixture(unknown, [], { migrations: ['20260805200742_import_legacy_credentials'] });
+  execSql(path, 'ALTER TABLE credential RENAME COLUMN integration_id TO other_id;');
+  await unread(unknown, 'unknown schema');
+}));
+
+test('OpenCode Go does not fall back to auth.json while another process locks the database (#278)', { skip: !hasNodeSqlite && 'needs node:sqlite' }, async () => withFixture(async dataRoot => {
+  const path = credentialFixture(dataRoot, [], { migrations: ['20260805200742_import_legacy_credentials'] });
+  writeFileSync(join(dataRoot, 'auth.json'), JSON.stringify({ 'opencode-go': { type: 'api', key: 'sk-previous-login' } }));
+  const { DatabaseSync } = require('node:sqlite');
+  const other = new DatabaseSync(path);
+  try {
+    other.exec('BEGIN EXCLUSIVE');
+    const locked = await fetchWith(dataRoot);
+    assert.deepEqual(locked.requests, []);
+    assert.equal(locked.result.failureReason, 'credentialsUnreadable');
+  } finally {
+    other.close();
+  }
+  // Read again once it is free: this login was removed in OpenCode 2.x.
+  assert.equal((await fetchWith(dataRoot)).result.status, 'missing_credentials');
+}));
+
+test('OpenCode Go still uses auth.json where an older database has no credential table (1.x)', async () => withFixture(async dataRoot => {
+  mkdirSync(dataRoot, { recursive: true });
+  execSql(openCodeDbPath(dataRoot), 'CREATE TABLE session (id TEXT PRIMARY KEY);');
+  writeFileSync(join(dataRoot, 'auth.json'), JSON.stringify({ 'opencode-go': { type: 'api', key: 'sk-go-file-key' } }));
+  const { result, requests } = await fetchWith(dataRoot);
+  assert.equal(result.status, 'ok');
+  assert.equal(requests[0].headers.Authorization, 'Bearer sk-go-file-key');
 }));
 
 test('OpenCode Go sends an OpenCode key only to its own Console', async () => withFixture(async dataRoot => {

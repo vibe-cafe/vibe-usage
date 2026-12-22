@@ -1,7 +1,7 @@
 import { hostname as osHostname } from 'node:os';
 import { currentApiUrl, sameApiServer } from './api-url.js';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { loadConfig, saveConfig, persistApiUrlMigration } from './config.js';
+import { loadConfig, patchConfig, persistApiUrlMigration } from './config.js';
 import {
   loadState, saveState, pruneState, stateIdentity, migrateStateIdentityApiUrl,
   bucketKey, bucketHash, sessionKey, sessionHash, activityKey, activityHash,
@@ -28,7 +28,7 @@ import {
 } from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
-import { beginSystemProxyRound, systemProxyServerBlock } from './system-route.js';
+import { beginSystemProxyRound, serverRouteBlock } from './system-route.js';
 import { classifyParserError, countWarningCodes } from './warning-codes.js';
 
 const BATCH_SIZE = 100;
@@ -336,10 +336,12 @@ async function runSyncPasses({
   codexExtraHome,
 } = {}, config, record) {
 
+  // Every write below changes only its own fields in the file as it is now, and
+  // is dropped once the key was reset or replaced during this sync (#266).
   // Migration: remove deprecated lastSync field from config
   if ('lastSync' in config) {
     delete config.lastSync;
-    saveConfig(config);
+    patchConfig(config.apiKey, { lastSync: undefined });
   }
 
   // Privacy is a required input, not an optional hint. If the settings API is
@@ -355,7 +357,7 @@ async function runSyncPasses({
   if (!host) {
     host = osHostname().replace(/\.local$/, '');
     config.hostname = host;
-    saveConfig(config);
+    patchConfig(config.apiKey, { hostname: host });
   }
   // state.json records what was already uploaded to *this* account on *this*
   // server. Passing the identity into loadState() makes state left by a
@@ -367,12 +369,13 @@ async function runSyncPasses({
   // A terminal or background run follows the system proxy, read again for
   // every sync (#261). Where its route to the server cannot be worked out
   // (PAC the system could not evaluate, automatic discovery, unreadable
-  // settings, Bun), nothing is sent: no parsing, no state change, the next
-  // sync uploads what this one did not.
+  // settings, Bun), or the environment names a proxy this process cannot
+  // follow (SOCKS4, #290), nothing is sent: no parsing, no state change, the
+  // next sync uploads what this one did not.
   beginSystemProxyRound();
-  const proxyBlocked = systemProxyServerBlock(apiUrl);
+  const proxyBlocked = serverRouteBlock(apiUrl);
   if (proxyBlocked) {
-    console.error(failure(`${proxyBlocked.cause}，本次未上传，下次自动重试；可在终端设置 HTTPS_PROXY`));
+    console.error(failure(`${proxyBlocked.cause}，本次未上传，下次自动重试；${proxyBlocked.hint}`));
     record.finish({ failure: { code: 'proxy_unresolved' } });
     if (throws) throw proxyBlocked;
     process.exit(1);
@@ -401,7 +404,7 @@ async function runSyncPasses({
     ) {
       config.lastUploadProject = uploadProject;
       config.lastUploadProjectApiUrl = apiUrl;
-      saveConfig(config);
+      patchConfig(config.apiKey, { lastUploadProject: uploadProject, lastUploadProjectApiUrl: apiUrl });
     }
   } catch (err) {
     status.stop();
@@ -432,11 +435,14 @@ async function runSyncPasses({
   const rebuildMagpie = state.rebuildMagpie === true;
   let rebuildIncomplete = false;
   const guard = readWindowSettings(confirmedSettings, host);
-  if (guard?.valid && rebuildMagpie && config.magpieStartAt !== 'none') {
+  // A Magpie cut counts only once it is in the file: one that could not be
+  // written is forgotten, and the next sync would upload the windows after it
+  // again under their original names.
+  if (guard?.valid && rebuildMagpie && config.magpieStartAt !== 'none'
+    && patchConfig(config.apiKey, { magpieStartAt: 'none' })) {
     // The explicit DELETE rewound the server cuts. A working daemon must
     // not delay attribution of the immediate all-history rebuild.
     config.magpieStartAt = 'none';
-    saveConfig(config);
   }
   // Asked by both cut rules below, at most once per sync and only if one of
   // them needs it: on Windows the answer is a PowerShell call. Only a service
@@ -464,8 +470,8 @@ async function runSyncPasses({
     onPossible() {
       const startAt = chooseMagpieStartAt(state, { daemonInstalled: daemonInstalled(), surface });
       if (startAt !== undefined) {
+        if (!patchConfig(config.apiKey, { magpieStartAt: startAt })) return undefined;
         config.magpieStartAt = startAt;
-        saveConfig(config);
         process.stderr.write(`${dim(`  Magpie: 已确定切点 ${startAt}，${startAt === 'none' ? '全部本地历史可还原模型' : '切点之前保持原名，之后的新用量可还原模型'}。`)}\n`);
       }
       return startAt;

@@ -165,7 +165,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `invalid_response` | 服务器返回无法解析 |
 | `codex_held` | Codex 本次未上传（服务端没有答复 Ultrafast 档位起点）。其他工具已同步；`result` 是 `partial`（有别的数据上传了）或 `failed`（没有）。下次同步拿到答复后自动补传，不需要用户操作 |
 | `window_guard_held` | 有暂未更新的时间段。其他已确认的上传保留。仅等待索引或最近十分钟的账本配对时仍为正常进度。 |
-| `proxy_unresolved` | 按系统代理算不出发往服务器的线路，本次未上传（终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现、读不懂的设置，或在 Bun 下需要走代理）。没有发送任何请求，本机进度不变，下次同步自动补传；`result` 是 `failed` |
+| `proxy_unresolved` | 按代理设置找不到发往服务器的线路，本次未上传。两种情况：终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现、读不懂的设置，或在 Bun 下需要走代理；或者代理变量里的代理 CLI 跟不了（SOCKS4、无法识别的地址，或 Bun 下不是完整的 `HTTPS_PROXY=http://…`；#290）。没有发送任何请求，本机进度不变，下次同步自动补传；`result` 是 `failed` |
 | `unexpected_error` | 意外错误 |
 
 ### Probe errors
@@ -178,7 +178,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `connection_reset` | 连接被重置 |
 | `tls_failed` | TLS 证书校验失败 |
 | `network_failed` | 网络失败 |
-| `proxy_unresolved` | 读不到系统代理的线路，没有发送（终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现或读不懂的设置；#261） |
+| `proxy_unresolved` | 按代理设置找不到线路，没有发送（终端或后台服务、没有代理变量，系统代理是系统也算不出的 PAC、自动发现或读不懂的设置，#261；或者代理变量里的代理 CLI 跟不了，#290） |
 
 ## Example
 

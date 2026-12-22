@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { currentApiUrl } from './api-url.js';
 import { hostname as getHostname } from 'node:os';
-import { loadConfig, saveConfig } from './config.js';
+import { loadConfig, patchConfig } from './config.js';
 import { deleteAllData } from './api.js';
 import { runSync } from './sync.js';
 import { clearState, loadState, saveState, stateIdentity } from './state.js';
@@ -95,8 +95,8 @@ export async function runReset(args = [], deps = {}) {
   // the delete above already rewound it (to "all history") in the same
   // transaction that removed the rows -- only when that delete succeeded.
   if (config.magpieStartAt !== undefined) {
-    delete config.magpieStartAt;
-    saveConfig(config);
+    // Asking and deleting take a while: a key replaced meanwhile stays (#266).
+    patchConfig(config.apiKey, { magpieStartAt: undefined });
   }
 
   console.log();

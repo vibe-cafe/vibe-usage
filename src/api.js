@@ -2,7 +2,7 @@ import https from 'node:https';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { systemProxyServerBlock } from './system-route.js';
+import { serverRouteBlock } from './system-route.js';
 
 const MAX_RETRIES = 3;
 const INITIAL_DELAY = 1000;
@@ -84,9 +84,10 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
  */
 function sendRequest(url, options, { timeoutMessage, write }) {
   return new Promise((resolve, reject) => {
-    // The system proxy's route for our server cannot be worked out this
-    // round (#261): not sent, never direct.
-    const blocked = systemProxyServerBlock(url);
+    // The environment's proxy cannot be followed (#290), or the system
+    // proxy's route for our server cannot be worked out this round (#261):
+    // not sent, never direct.
+    const blocked = serverRouteBlock(url);
     if (blocked) {
       reject(blocked);
       return;
@@ -378,7 +379,7 @@ export async function fetchAccount(apiUrl, apiKey) {
     // keeps the window (and the scan) small.
     data = await getJson(apiUrl, apiKey, '/api/usage?days=1&bucketsOnly=true', { timeoutMs: 10_000 });
   } catch (err) {
-    // A route the system proxy cannot give (#261) is said, not hidden.
+    // A route the user's proxy cannot give (#261, #290) is said, not hidden.
     if (err.message === 'UNAUTHORIZED' || err.code === 'EPROXYUNRESOLVED') throw err;
     return null;
   }

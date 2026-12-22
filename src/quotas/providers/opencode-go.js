@@ -129,27 +129,24 @@ const CREDENTIAL_FIELDS = [
 // behind (`20260805200742_import_legacy_credentials`).
 const LEGACY_IMPORT_MIGRATION = '20260805200742_import_legacy_credentials';
 
+// A schema without the table or column asked for, as opposed to a read that failed.
+function isOtherSchema(error) {
+  return /no such table|no such column/i.test(error?.message || '');
+}
+
 function legacyLoginsImported(dbPath) {
   try {
     const rows = queryDbJson(dbPath, `SELECT 1 AS imported FROM migration
       WHERE id = '${LEGACY_IMPORT_MIGRATION}' LIMIT 1`);
     return rows.length > 0;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isOtherSchema(error)) return false;
+    throw error;
   }
 }
 
-/**
- * Reads the current `opencode-go` and `opencode` rows from OpenCode's
- * credential table (2.x): one row per integration, active first, then newest,
- * as OpenCode picks it. Nothing else in the database is selected, logged,
- * cached, or uploaded. `authoritative` says the table, not `auth.json`, holds
- * this OpenCode's logins: it has a row for either integration, or 2.x has
- * imported `auth.json`, whose copy is then a stale leftover.
- */
-function readCredentialTable(root, now) {
-  const dbPath = openCodeDbPath(root);
-  if (!existsSync(dbPath)) return { status: 'missing', candidates: [], authoritative: false };
+/** The current row of either integration, or null where the schema has no such table or columns. */
+function credentialRows(dbPath, now) {
   const candidates = [];
   try {
     for (const id of [GO_INTEGRATION_ID, OPENCODE_INTEGRATION_ID]) {
@@ -160,15 +157,34 @@ function readCredentialTable(root, now) {
       if (row) candidates.push(credentialFromFields(row, id, now));
     }
   } catch (error) {
-    if (isSqliteUnavailableError(error)) return { status: 'unavailable', candidates: [], authoritative: false };
-    // An older/newer schema without the credential table simply has no login.
-    if (/no such table|no such column/i.test(error?.message || '')) {
-      return { status: 'missing', candidates: [], authoritative: false };
-    }
-    return { status: 'error', candidates: [], authoritative: false };
+    if (isOtherSchema(error)) return null;
+    throw error;
   }
-  const authoritative = candidates.length > 0 || legacyLoginsImported(dbPath);
-  return { status: 'missing', candidates, authoritative };
+  return candidates;
+}
+
+/**
+ * Reads the current `opencode-go` and `opencode` rows from OpenCode's
+ * credential table (2.x): one row per integration, active first, then newest,
+ * as OpenCode picks it. Nothing else in the database is selected, logged,
+ * cached, or uploaded. `authoritative` says `auth.json` must not be used: the
+ * table has a row for either integration, 2.x has imported `auth.json`, whose
+ * copy is then a stale leftover, or the database could not be read, so nobody
+ * can tell whether that copy still is the user's login (#278).
+ */
+function readCredentialTable(root, now) {
+  const dbPath = openCodeDbPath(root);
+  if (!existsSync(dbPath)) return { status: 'missing', candidates: [], authoritative: false };
+  try {
+    const candidates = credentialRows(dbPath, now);
+    if (candidates?.length) return { status: 'missing', candidates, authoritative: true };
+    // An older schema without the credential table simply has no login there.
+    // One that has imported `auth.json` keeps its logins where we cannot read.
+    const imported = legacyLoginsImported(dbPath);
+    return { status: !candidates && imported ? 'error' : 'missing', candidates: [], authoritative: imported };
+  } catch (error) {
+    return { status: isSqliteUnavailableError(error) ? 'unavailable' : 'error', candidates: [], authoritative: true };
+  }
 }
 
 /**
@@ -202,11 +218,11 @@ function readAuthFile(root, now) {
  * The Go login for one data root, or a failure to report. The credential
  * table (2.x) comes first: `opencode-go`, then the `opencode` account or
  * service-account key. `auth.json` (1.x: `opencode-go`, then `opencode`) is
- * read only when the table holds no OpenCode login and 2.x has not imported
- * the file. The first usable login wins. Otherwise an expired account sign-in
- * is reported — nothing is sent with an older login then — and a table read
- * failure only when `auth.json` had nothing either, so an unreadable database
- * cannot hide a good 1.x login.
+ * read only when the table was read, holds no OpenCode login and 2.x has not
+ * imported the file. The first usable login wins. Otherwise an expired account
+ * sign-in or a failed read is reported, and nothing is sent with an older
+ * login: after signing out or switching accounts in OpenCode 2.x, `auth.json`
+ * still holds the previous one.
  */
 function readCredential(root, now) {
   const table = readCredentialTable(root, now);
