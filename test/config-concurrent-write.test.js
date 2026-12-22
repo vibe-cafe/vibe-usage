@@ -136,6 +136,8 @@ test('reset neither deletes nor uploads for an account linked while it was askin
       const { exit, printed } = await reset(t, args, { answer: () => write(meanwhile) });
       assert.equal(exit, 'exit 1');
       assert.match(printed, /没有删除任何数据/);
+      // A plain `reset` after `reset --local` would delete the whole account.
+      assert.match(printed, args.length ? /再运行一次刚才的 reset --local 命令/ : /再运行一次刚才的 reset 命令/);
       assert.deepEqual(h.requests, []);
       assert.deepEqual(read(), meanwhile);
     }
@@ -149,7 +151,7 @@ test('reset stops after the delete when another account was linked meanwhile, an
   const old = stateIdentity({ apiUrl: h.apiUrl, apiKey: linked.apiKey });
   // What the new account's own sync may have saved before the delete returned.
   const theirs = { buckets: { theirs: 'hash' }, sessions: {} };
-  for (const syncedMeanwhile of [false, true]) {
+  for (const [args, syncedMeanwhile] of [[['--local'], false], [['--local'], true], [[], false]]) {
     clearState();
     write({ ...linked, magpieStartAt: '2026-12-01T09:00:00.000Z' });
     h.before = () => {};
@@ -161,13 +163,16 @@ test('reset stops after the delete when another account was linked meanwhile, an
       write(other);
       if (syncedMeanwhile) saveState(theirs, stateIdentity({ apiUrl: h.apiUrl, apiKey: other.apiKey }));
     };
-    const { exit, printed } = await reset(t, ['--local']);
+    const { exit, printed } = await reset(t, args);
     // One delete with the old key, and nothing at all with the new one.
     assert.deepEqual(h.requests, ['DELETE ingest vbu_old_account']);
     assert.equal(exit, 'exit 1');
     assert.match(printed, /没有重新上传/);
-    assert.match(printed, /原账号（API key vbu_old_\.\.\.，http:\/\/127\.0\.0\.1:\d+）在当前机器（h）的云端数据/);
-    assert.match(printed, /重新链接原账号，下一次同步会从这台电脑的本地日志自动补传/);
+    assert.match(printed, args.length
+      ? /原账号（API key vbu_old_\.\.\.，http:\/\/127\.0\.0\.1:\d+）在当前机器（h）的云端数据/
+      : /原账号（API key vbu_old_\.\.\.，http:\/\/127\.0\.0\.1:\d+）的云端数据/);
+    assert.match(printed, /重新链接原账号，下一次同步会从这台电脑的本地日志补传用量/);
+    assert.match(printed, args.length ? /在原账号下再运行一次刚才的 reset --local 命令/ : /在原账号下再运行一次刚才的 reset 命令/);
     assert.deepEqual(read(), other);
     if (syncedMeanwhile) {
       assert.deepEqual(loadState(stateIdentity({ apiUrl: h.apiUrl, apiKey: other.apiKey })), theirs);

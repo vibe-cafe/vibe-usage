@@ -440,10 +440,10 @@ async function runSyncPasses({
     // not delay attribution of the immediate all-history rebuild.
     if (!patchConfig(config.apiKey, { magpieStartAt: 'none' })) {
       // Reset or linked to another account meanwhile (#266). Without the cut
-      // the whole history would go up under its original names, for good: stop
-      // and keep the rebuild for this account's next sync.
+      // the whole history would go up under its original names, until another
+      // reset: stop and keep the rebuild for this key's next sync.
       status.stop();
-      console.error(failure('同步期间配置被重置或换了账号，本次未上传；reset 后要补传的数据还没有上传，重新链接原账号后，下一次同步会自动补传'));
+      console.error(failure('同步期间配置被重置或换了账号，本次未上传。reset 删掉的用量，重新链接原账号后下一次同步会补传；Magpie 的模型名不对时，在原账号下再运行一次同样的 reset 命令'));
       record.finish({ failure: { code: 'config_changed' } });
       if (throws) throw Object.assign(new Error('config.json was reset or linked to another account during the sync'), { code: 'CONFIG_CHANGED' });
       process.exit(1);

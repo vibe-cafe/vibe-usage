@@ -46,9 +46,12 @@ export async function runReset(args = [], deps = {}) {
   // an answer given for the old one (#266).
   const stillLinked = latest => latest?.apiKey === config.apiKey
     && sameApiServer(currentApiUrl(latest.apiUrl), apiUrl);
+  // The remedies name the scope: a plain `reset` after `reset --local` would
+  // delete the whole account.
+  const sameReset = `刚才的 ${hostOnly ? 'reset --local' : 'reset'} 命令`;
   const stopIfReplaced = () => {
     if (stillLinked(loadConfig())) return;
-    console.error(failure('等待确认期间配置被重置或换了账号，没有删除任何数据。请核对账号后重新运行 reset。'));
+    console.error(failure(`等待确认期间配置被重置或换了账号，没有删除任何数据。请核对账号后，再运行一次${sameReset}。`));
     process.exit(1);
   };
 
@@ -114,7 +117,7 @@ export async function runReset(args = [], deps = {}) {
   if (replaced) {
     console.error(failure('删除期间配置被重置或换了账号，没有重新上传。'));
     console.error(`  已删除、还没有重新上传：原账号（API key ${config.apiKey.slice(0, 8)}...，${apiUrl}）${hostOnly ? `在当前机器（${currentHost}）` : ''}的云端数据。`);
-    console.error('  补传办法：重新链接原账号，下一次同步会从这台电脑的本地日志自动补传。现在配置里的账号没有改动。');
+    console.error(`  补传办法：重新链接原账号，下一次同步会从这台电脑的本地日志补传用量。没补全，或 Magpie 的模型名不对时，在原账号下再运行一次${sameReset}。`);
     process.exit(1);
   }
   // The Codex Ultrafast cut is not cleared here: it lives on the server, and
