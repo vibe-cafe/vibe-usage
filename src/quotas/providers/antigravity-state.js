@@ -29,7 +29,7 @@ const isHash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value
 
 export function emptyAntigravityState() {
   return { version: VERSION, reading: null, seen: null, attemptAt: null, failures: 0, failure: null,
-    agyVersion: null, agyLoginBlocked: null };
+    agyVersion: null, agyLoginBlocked: null, desktopFirst: false };
 }
 
 /** A missing, unreadable or malformed file is a first run: every field is checked on its own. */
@@ -63,6 +63,8 @@ export function loadAntigravityState(path) {
       hangs: Number.isInteger(hangs) && hangs > 0 ? hangs : 1,
       retry: typeof retry === 'boolean' ? retry : Boolean(state.failure) };
   }
+  // Not part of the agy block: using agy must not take the desktop's turn away.
+  state.desktopFirst = raw.desktopFirst === true;
   if (!state.failure) state.failures = 0;
   return state;
 }
