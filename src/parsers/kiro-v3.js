@@ -2,6 +2,7 @@ import { createReadStream, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { projectFromCwd, readJsonSafe } from './fs-utils.js';
+import { estimateKiroInput } from './kiro-context.js';
 
 function childDirectories(path) {
   try {
@@ -48,6 +49,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
   const contextBefore = new Map();
   let pendingInput = 0;
   let cumulative = 0;
+  let previousContext;
   let call = null;
 
   function callTokens() {
@@ -56,9 +58,11 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
 
   function flush() {
     if (!call) return;
-    const { key, timestamp, inputTokens, outputTokens, reasoningOutputTokens } = call;
-    const cachedInputTokens = cumulative + overhead;
-    if (inputTokens || outputTokens || reasoningOutputTokens) {
+    const { key, timestamp, outputTokens, reasoningOutputTokens } = call;
+    previousContext = estimateKiroInput(call.contextUsage, call.model, previousContext,
+      call.inputTokens, cumulative, overhead, timestamp);
+    const { inputTokens, cachedInputTokens, calibrated } = previousContext;
+    if (inputTokens || outputTokens || reasoningOutputTokens || calibrated) {
       calls.push({ key, entry: {
         source: 'kiro',
         model: call.model || 'kiro-token-estimate',
@@ -98,6 +102,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       flush();
       const boundary = payload.effectiveFromMessageId;
       cumulative = contextBefore.get(boundary) ?? 0;
+      previousContext = { model: previousContext?.model };
       promptId = undefined;
       pendingInput = 0;
       // Checkpoints in the removed suffix can no longer be rewind targets.
@@ -113,6 +118,7 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
     }
     if (payload.type === 'assistant' && payload.operationType === 'Summary') {
       flush();
+      previousContext = { model: previousContext?.model };
       cumulative += estimateTokens(payload.content);
       continue;
     }
@@ -131,6 +137,16 @@ async function readSession({ path, meta, size }, estimateTokens, imageTokens, ov
       if (payload.type !== 'turn_start') {
         promptId = undefined;
         pendingInput = 0;
+      }
+      continue;
+    }
+    if (payload.type === 'session_metadata' && payload.key === 'contextUsage') {
+      // executionId identifies the turn, not the individual response. After
+      // a tool result the next snapshot may precede the next assistant row.
+      if (call && !call.receivedInput && typeof payload.executionId === 'string' &&
+        payload.executionId && payload.executionId === call.executionId &&
+        (!payload.responseMessageId || payload.responseMessageId === call.responseMessageId)) {
+        call.contextUsage ??= payload.value;
       }
       continue;
     }

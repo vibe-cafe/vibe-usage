@@ -411,3 +411,229 @@ test('truncated v2 and SQLite data cannot enable an archive fallback', async t =
   writeFileSync(process.env.KIRO_CLI_DB_PATH, '');
   assert.deepEqual((await parse()).buckets, []);
 });
+
+test('Kiro v3 calibrates the recorded model and includes output after its context snapshot', async t => {
+  const { sessions } = fixture(t);
+  const first = '2026-10-30T10:05:00Z';
+  const second = '2026-10-31T10:42:00Z';
+  writeSession(sessions, 'workspace', 'sess_calibrated', [
+    event('user-1', first, 'user', { content: 'abcdefgh' }),
+    event('reasoning-1', first, 'assistant', {
+      executionId: 'turn-1', responseMessageId: 'r-1', operationType: 'Reasoning',
+      reasoningModelId: 'claude-sonnet-4.5', content: 'ijkl',
+    }),
+    event('wrong-snapshot', first, 'session_metadata', { executionId: 'other-turn', key: 'contextUsage', value: { usagePercentage: 80 } }),
+    event('snapshot-1', first, 'session_metadata', { executionId: 'turn-1', key: 'contextUsage', value: { usagePercentage: 5 } }),
+    event('answer-1', first, 'assistant', { executionId: 'turn-1', responseMessageId: 'r-1', content: 'abcdefgh' }),
+    event('end-1', first, 'turn_end', { executionId: 'turn-1' }),
+    event('user-2', second, 'user', { content: 'abcdefgh' }),
+    event('reasoning-2', second, 'assistant', {
+      executionId: 'turn-2', responseMessageId: 'r-2', operationType: 'Reasoning',
+      reasoningModelId: 'claude-sonnet-5.5', content: 'ijkl',
+    }),
+    event('snapshot-2', second, 'session_metadata', { executionId: 'turn-2', key: 'contextUsage', value: { usagePercentage: 5 } }),
+    event('answer-2', second, 'assistant', { executionId: 'turn-2', responseMessageId: 'r-2', content: 'abcdefgh' }),
+    event('end-2', second, 'turn_end'),
+  ]);
+  const result = await parse();
+  assert.deepEqual(result.buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens, b.outputTokens, b.reasoningOutputTokens]), [
+    ['claude-sonnet-4.5', 10_000, 0, 2, 1],
+    ['claude-sonnet-5.5', 50_000, 0, 2, 1],
+  ]);
+});
+
+test('Kiro v3 cannot calibrate a response using missing execution ids or the final session model', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-30T10:05:00Z';
+  writeSession(sessions, 'workspace', 'sess_no_execution', [
+    event('u-1', timestamp, 'user', { content: 'abcdefgh' }),
+    event('a-1', timestamp, 'assistant', { reasoningModelId: 'claude-sonnet-5.5', content: 'ijklmnop' }),
+    event('s-1', timestamp, 'session_metadata', { key: 'contextUsage', value: { usagePercentage: 50 } }),
+    event('end-1', timestamp, 'turn_end'),
+  ]);
+  writeSession(sessions, 'workspace', 'sess_no_model', [
+    event('u-2', timestamp, 'user', { content: 'abcdefgh' }),
+    event('a-2', timestamp, 'assistant', { executionId: 'turn-2', content: 'ijklmnop' }),
+    event('s-2', timestamp, 'session_metadata', { executionId: 'turn-2', key: 'contextUsage', value: { usagePercentage: 50 } }),
+    event('end-2', timestamp, 'turn_end'),
+  ]);
+  const result = await parse();
+  assert.deepEqual(result.buckets.map(b => [b.model, b.inputTokens, b.outputTokens]), [
+    ['claude-sonnet-5.5', 2, 2],
+    ['kiro-token-estimate', 2, 2],
+  ]);
+});
+
+test('v3 model changes and compaction bound cache reuse with and without matched snapshots', async t => {
+  const { sessions } = fixture(t);
+  const first = 'qdev::claude-sonnet-4.5';
+  const second = 'qdev::claude-haiku-5.5';
+  const rows = [];
+  function turn(index, model, snapshot) {
+    const timestamp = `2026-10-30T0${index}:00:00Z`;
+    const executionId = 'turn-' + index;
+    rows.push(event('u' + index, timestamp, 'user', { content: 'abcd' }),
+      event('r' + index, timestamp, 'assistant', { executionId, operationType: 'Reasoning',
+        reasoningModelId: model, content: 'abcd' }));
+    if (snapshot) rows.push(event('s' + index, timestamp, 'session_metadata', {
+      executionId, key: 'contextUsage', value: snapshot,
+    }));
+    rows.push(event('done' + index, timestamp, 'turn_end', { executionId }));
+  }
+  turn(1, first, { usagePercentage: 5 });
+  turn(2, second, { modelId: first, usagePercentage: 5 });
+  turn(3, first);
+  turn(4, first, { usagePercentage: 5 });
+  rows.push(event('compact', '2026-10-30T04:01:00Z', 'tombstone', {
+    kind: 'summarization', effectiveFromMessageId: 'u1',
+  }), event('summary', '2026-10-30T04:01:00Z', 'assistant', { operationType: 'Summary', content: 'abcdefgh' }));
+  turn(5, first, { usagePercentage: 5 });
+  writeSession(sessions, 'workspace', 'sess_switch', rows);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens]), [
+    [first, 10000, 0], [second, 3, 0], [first, 5, 0], [first, 9994, 6], [first, 9998, 2],
+  ]);
+});
+
+test('Kiro v2 cannot apply the final window of an unverified model retroactively', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = Date.parse('2026-10-30T10:05:00Z') / 1000;
+  const model = 'future-model';
+  writeFileSync(join(sessions, 'classic.jsonl'), [
+    { kind: 'Prompt', data: { message_id: 'prompt', meta: { timestamp }, content: [{ kind: 'text', data: 'abcdefgh' }] } },
+    { kind: 'AssistantMessage', data: { message_id: 'response', content: [{ kind: 'text', data: 'ijklmnop' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  const metadata = (turn) => writeFileSync(join(sessions, 'classic.json'), JSON.stringify({
+    session_state: {
+      rts_model_state: { model_info: { model_id: model, context_window_tokens: 1_000_000 } },
+      conversation_metadata: { user_turn_metadatas: [{ model, message_ids: ['prompt', 'response'], final_context_usage_percentage: 5, ...turn }] },
+    },
+  }));
+  metadata({});
+  assert.equal((await parse()).buckets[0].inputTokens, 2);
+  metadata({ context_window_tokens: 200_000 });
+  assert.equal((await parse()).buckets[0].inputTokens, 10_000);
+});
+
+test('v3 ignores a turn-level snapshot between a tool result and the next response', async t => {
+  const { sessions } = fixture(t);
+  const first = '2026-09-01T10:29:58Z';
+  const second = '2026-09-01T10:30:02Z';
+  const executionId = 'shared';
+  const reasoningModelId = 'gpt-5.6-sol';
+  writeSession(sessions, 'workspace', 'sess_approval', [
+    event('user', first, 'user', { content: 'abcd' }),
+    event('first', first, 'assistant', { executionId, responseMessageId: 'r1', reasoningModelId, content: 'abcd' }),
+    event('tool', first, 'tool_call', { executionId, responseMessageId: 'r1', toolName: 'read', args: {} }),
+    event('result', first, 'tool_result', { executionId, content: 'abcd'.repeat(3) }),
+    event('early', second, 'session_metadata', { executionId, key: 'contextUsage',
+      value: { usagePercentage: 5, contextWindowTokens: 200_000 } }),
+    event('second', second, 'assistant', { executionId, responseMessageId: 'r2', reasoningModelId, content: 'abcd' }),
+    event('done', second, 'turn_end', { executionId }),
+  ]);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => b.inputTokens), [1, 3]);
+});
+
+test('v3 keeps a dated same-model snapshot across a gap and drops it on rewind', async t => {
+  const { sessions } = fixture(t);
+  const rows = [];
+  for (let i = 1; i <= 4; i++) {
+    const timestamp = `2026-09-01T0${i}:00:00Z`;
+    const executionId = 'turn-' + i;
+    if (i === 4) rows.push(event('rewind', timestamp, 'tombstone', {
+      kind: 'checkpoint_revert', effectiveFromMessageId: 'u1',
+    }));
+    rows.push(event('u' + i, timestamp, 'user', { content: 'abcd' }),
+      event('a' + i, timestamp, 'assistant', { executionId, reasoningModelId: 'gpt-5.6-sol', content: 'abcd' }));
+    if (i !== 2) rows.push(event('s' + i, timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+      value: i === 1 ? { usagePercentage: 5 } : { usagePercentage: 7, contextWindowTokens: 200_000 } }));
+    rows.push(event('done' + i, timestamp, 'turn_end', { executionId }));
+  }
+  writeSession(sessions, 'workspace', 'sess_gaps', rows);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.inputTokens, b.cachedInputTokens]), [
+    [13_600, 0], [1, 2], [399, 13_601], [14_000, 0],
+  ]);
+});
+
+test('v3 an unlabeled tool iteration does not erase or inherit the last measured model', async t => {
+  const { sessions } = fixture(t);
+  // Atuin compacted.jsonl order: result, unlabelled call + tool, result,
+  // reasoning + context. The execution id is the same throughout.
+  const executionId = 'shared';
+  const reasoningModelId = 'qdev::claude-sonnet-5.5';
+  const first = '2026-10-08T15:01:00Z';
+  const last = '2026-10-08T15:32:00Z';
+  const tool = { executionId, toolName: 'read', args: {} };
+  const reasoning = { executionId, operationType: 'Reasoning', reasoningModelId, content: 'abcd' };
+  const snapshot = usagePercentage => ({ executionId, key: 'contextUsage', value: { usagePercentage } });
+  writeSession(sessions, 'workspace', 'sess_tool_gap', [
+    event('user', first, 'user', { content: 'abcd' }),
+    event('r1', first, 'assistant', reasoning),
+    event('s1', first, 'session_metadata', snapshot(1.3359)),
+    event('tool1', first, 'tool_call', tool),
+    event('result1', first, 'tool_result', { executionId, content: 'abcd'.repeat(30_000) }),
+    event('say', first, 'assistant', { executionId, operationType: 'Say', content: 'abcd' }),
+    event('tool2', first, 'tool_call', tool),
+    event('result2', first, 'tool_result', { executionId, content: 'abcd' }),
+    event('r3', last, 'assistant', reasoning),
+    event('s3', last, 'session_metadata', snapshot(4.3601)),
+    event('done', last, 'turn_end', { executionId }),
+  ]);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens]), [
+    [reasoningModelId, 13_359, 0], ['kiro-token-estimate', 30_000, 3], [reasoningModelId, 242, 43_359],
+  ]);
+});
+
+test('v3 unlabeled and auto calls use text even when the context window is recorded', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-08T15:01:00Z';
+  const content = 'abcd'.repeat(100);
+  const rows = [];
+  for (let i = 0; i < 5; i++) {
+    const executionId = 'turn-' + i;
+    rows.push(
+      event('u' + i, timestamp, 'user', { content }),
+      event('a' + i, timestamp, 'assistant', { executionId, content,
+        ...(i % 2 ? { operationType: 'Reasoning', reasoningModelId: 'qdev::auto' } : { operationType: 'Say' }) }),
+      event('s' + i, timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+        value: { usagePercentage: 5 + i / 10, contextWindowTokens: 200_000 } }),
+      event('end' + i, timestamp, 'turn_end'),
+    );
+  }
+  writeSession(sessions, 'workspace', 'sess_auto', rows);
+  const { buckets } = await parse();
+  assert.deepEqual(buckets.map(b => [b.model, b.inputTokens, b.cachedInputTokens]), [
+    ['kiro-token-estimate', 500, 2_000],
+  ]);
+});
+
+test('v3 first model label after two tool calls reuses their text history', async t => {
+  const { sessions } = fixture(t);
+  const timestamp = '2026-10-08T15:01:00Z';
+  const executionId = 'shared';
+  const reasoningModelId = 'claude-sonnet-5.5';
+  const content = 'abcd'.repeat(100);
+  const tool = { executionId, toolName: 'read', args: {} };
+  for (const labeled of [false, true]) {
+    const say = { executionId, operationType: 'Say', content, reasoningModelId: labeled ? reasoningModelId : undefined };
+    writeSession(sessions, 'workspace', 'sess_late_model', [
+      event('user', timestamp, 'user', { content }),
+      event('say1', timestamp, 'assistant', say),
+      event('tool1', timestamp, 'tool_call', tool),
+      event('result1', timestamp, 'tool_result', { executionId, content: 'abcd'.repeat(30_000) }),
+      event('say2', timestamp, 'assistant', say),
+      event('tool2', timestamp, 'tool_call', tool),
+      event('result2', timestamp, 'tool_result', { executionId, content }),
+      event('r3', timestamp, 'assistant', { executionId, operationType: 'Reasoning', reasoningModelId, content }),
+      event('s3', timestamp, 'session_metadata', { executionId, key: 'contextUsage',
+        value: { usagePercentage: 4.0302, contextWindowTokens: 1_000_000 } }),
+      event('done', timestamp, 'turn_end'),
+    ]);
+    const { buckets } = await parse();
+    const sum = key => buckets.reduce((n, b) => n + b[key], 0);
+    assert.deepEqual([sum('inputTokens'), sum('cachedInputTokens')], [40_100, 30_503]);
+  }
+});
