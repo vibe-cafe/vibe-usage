@@ -149,7 +149,8 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
   }
   const read = async ({
     version = output('1.5.13'), command = output(JSON.stringify(usage)), running = [],
-    answer = () => ({ status: 404 }), hub = rpc, onAttempt = () => {}, skipAgy, agyLoggedOut, agyVersion,
+    answer = () => ({ status: 404 }), hub = rpc, onAttempt = () => {}, skipAgy, agyRetry, agyLoggedOut, agyVersion,
+    discover = async () => structuredClone(running),
   } = {}) => {
     const calls = [];
     const record = (name, limit) => {
@@ -158,8 +159,8 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
     };
     const outcome = await readAntigravityQuota({
       environment, platform, binary: cli ? agy : undefined, desktop: desktop ? engine : undefined,
-      skipAgy, agyLoggedOut, agyVersion,
-      discoverImpl: async () => structuredClone(running),
+      skipAgy, agyRetry, agyLoggedOut, agyVersion,
+      discoverImpl: discover,
       commandImpl: async (binary, args, options) => {
         assert.equal(binary, agy);
         const probe = args[0] === '--version';
@@ -393,19 +394,22 @@ test('all steps share one deadline, including version detection and cleanup', as
     const cli = install(t, { platform, desktop: false });
     const desktop = install(t, { platform, cli: false });
     const reserve = 4000 + 5000 + cleanupMs;
-    // With no running desktop found, the time held for it goes back to /usage.
-    const idleReserve = 5000 + cleanupMs;
+    // With no running desktop found, the engine keeps its 5s only if /usage still has 10s.
+    const idle = budget => (budget - 5000 - cleanupMs >= 10000
+      ? [['usage', budget - 5000 - cleanupMs], ['desktop', 5000]] : [['usage', budget]]);
     const running = [{ pid: '7', token: 'running-token', ports: [1111] }];
     const version = ['version', 2000];
     for (const [read, spent, expected, extra = {}] of [
       [desktop, {}, [['desktop', readMs]]],
       [cli, { version: 500 }, [version, ['usage', readMs - 1000]]],
-      [dual, { version: 500 }, [version, ['usage', readMs - 1000 - idleReserve], ['desktop', 5000]]],
+      [dual, { version: 500 }, [version, ...idle(readMs - 1000)]],
       // A hanging desktop port still leaves the engine its 5s.
       [dual, { version: 500 }, [version, ['usage', readMs - 1000 - reserve], ['https:1111', 4000], ['desktop', 5000]],
         { running }],
-      // A slow version check: /usage only if 3s remain beyond the desktop's share.
-      [dual, {}, [version, ['usage', readMs - 2000 - cleanupMs - idleReserve], ['desktop', 5000]]],
+      // A retry follows a round in which the desktop could not answer: /usage gets everything.
+      [dual, { version: 500 }, [version, ['usage', readMs - 1000]], { running, agyRetry: true }],
+      [dual, {}, [version, ...idle(readMs - 2000 - cleanupMs)]],
+      // A slow version check: /usage only if 3s remain beyond the running desktop's share.
       [dual, {}, readMs - 2000 - cleanupMs - reserve >= 3000
         ? [version, ['usage', readMs - 2000 - cleanupMs - reserve], ['https:1111', 4000], ['desktop', 5000]]
         // No time for /usage: the running desktop gets what the engine does not need, over both schemes.
@@ -427,6 +431,67 @@ test('all steps share one deadline, including version detection and cleanup', as
       assert.ok(elapsed <= 20000, `${platform} exceeded deadline at ${elapsed}ms`);
       assert.equal(result.status, 'retryable_error');
     }
+  }
+});
+
+/** A process scan still running (as on Windows, about 2 s) until `finish()`; the timer stands in for its child process. */
+function pendingScan(servers) {
+  const scan = { finish() {} };
+  scan.discover = () => new Promise(resolve => {
+    const alive = setInterval(() => {}, 1000);
+    scan.finish = () => { clearInterval(alive); resolve(servers); };
+  });
+  return scan;
+}
+
+test('a /usage that takes 9s is read when no running desktop is found, however long the scan takes (#292)', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  for (const platform of ['win32', 'darwin']) {
+    const read = install(t, { platform });
+    for (const slowScan of [true, false]) {
+      elapsed = 0;
+      const scan = pendingScan([]);
+      const limits = {};
+      const { calls, result, agyUnusable } = await read({
+        discover: slowScan ? scan.discover : async () => [],
+        onAttempt(name, limit) {
+          limits[name] = limit;
+          const needs = { version: 500, usage: 9400 }[name] ?? 0;
+          elapsed += Math.min(needs, limit);
+          if (elapsed >= 2000) scan.finish();
+          if (needs > limit) throw new TimedOut();
+        },
+      });
+      const label = `${platform}, scan ${slowScan ? 'takes 2s' : 'done'}: ${JSON.stringify(limits)}`;
+      assert.deepEqual(calls, ['version', 'usage'], label);
+      assert.equal(result.status, 'ok', label);
+      assert.deepEqual(result.meters, usageMeters);
+      assert.equal(agyUnusable, null);
+      assert.ok(limits.usage >= 10000, label);
+    }
+  }
+});
+
+test('a running desktop found while /usage hangs is still asked, inside the same 20s (#292)', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  for (const [cleanup, expected] of [[600, ['https:1111', 2500]], [3100, null]]) {
+    elapsed = 0;
+    const scan = pendingScan([{ pid: '7', token: 'running-token', ports: [1111] }]);
+    const attempts = [];
+    const { result, agyUnusable } = await install(t)({
+      command: new TimedOut(), answer: () => rpc, discover: scan.discover,
+      onAttempt(name, limit) {
+        attempts.push([name, limit]);
+        elapsed += name === 'version' ? 500 : name === 'usage' ? limit + cleanup : limit;
+        if (name === 'usage') scan.finish();
+      },
+    });
+    assert.deepEqual(attempts, [['version', 2000], ['usage', 16400], ...(expected ? [expected] : [])]);
+    assert.ok(elapsed <= 20000, `${elapsed}ms`);
+    assert.equal(result.status, expected ? 'ok' : 'retryable_error');
+    assert.equal(agyUnusable, 'hang');
   }
 });
 
@@ -699,13 +764,13 @@ test('agy is skipped after it asked for sign-in until agy itself is used or repl
   await m.fetch(m.at(25), { environment: { ...m.environment, ANTIGRAVITY_CLI_PATH: replaced } });
   assert.equal(m.reads.at(-1).skipAgy, false);
 
-  // A hang retires agy too, but is not remembered as a sign-in answer, and keeps the numbers.
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
-    agyUnusable: 'hang' }));
+  // A hang in a round that still read the quota retires agy too, but is not remembered as a
+  // sign-in answer, and a later failure keeps the numbers.
+  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'hang' }));
   m.use('desktop', 'fourth.db');
-  const hung = await m.fetch(m.at(30));
-  assert.equal(hung.source, 'cache');
+  assert.equal((await m.fetch(m.at(30))).source, 'live');
   m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
+  m.use('desktop', 'fifth.db');
   const next = await m.fetch(m.at(35));
   assert.equal(m.reads.at(-1).skipAgy, true);
   assert.equal(m.reads.at(-1).agyLoggedOut, false);
@@ -717,24 +782,27 @@ test('a round that could try nothing neither counts as an attempt nor lengthens 
   const m = machine(t);
   await m.fetch(m.at(0));
   m.use();
-  // agy hung; nothing else to ask on this machine.
+  // agy hung as often as it is asked in a row; nothing else to ask on this machine.
   m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
     agyUnusable: 'hang' }));
-  await m.fetch(m.at(5));
+  for (const minutes of [5, 10, 20]) {
+    await m.fetch(m.at(minutes));
+    assert.equal(m.reads.at(-1).skipAgy, false);
+  }
   m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
     tried: false }));
-  for (const minutes of [10, 20, 40, 80]) {
+  for (const minutes of [40, 50, 80, 120]) {
     const result = await m.fetch(m.at(minutes));
     assert.equal(result.source, 'cache');
     assert.equal(m.reads.at(-1).skipAgy, true);
   }
   const record = JSON.parse(readFileSync(m.statePath, 'utf8'));
-  assert.equal(record.failures, 1);
-  assert.equal(record.attemptAt, m.at(5).toISOString());
+  assert.equal(record.failures, 3);
+  assert.equal(record.attemptAt, m.at(20).toISOString());
   // Back online and agy used again: asked at once, not an hour later.
   m.answer(options => ({ result: m.reading(options.now) }));
   m.use('cli', 'back.db');
-  const back = await m.fetch(m.at(81));
+  const back = await m.fetch(m.at(121));
   assert.equal(m.reads.at(-1).skipAgy, false);
   assert.equal(back.source, 'live');
 
@@ -762,6 +830,139 @@ test('a round that could try nothing neither counts as an attempt nor lengthens 
   assert.equal(idle.tried, false);
   assert.deepEqual(idle.calls, []);
   assert.equal((await read()).tried, true);
+});
+
+/** Whole rounds on one Windows machine: real record, backoff and read; only launches, requests and the clock are fake. */
+function rounds(t, { desktop = true } = {}) {
+  const m = machine(t);
+  const environment = { ...m.environment, LOCALAPPDATA: m.home };
+  if (desktop) {
+    const [engine] = antigravityDesktopPaths(environment, m.home, 'win32');
+    for (const [path, body] of [[engine, ''], [join(dirname(engine), '..', 'app', 'package.json'), '{"version":"2.42.0"}']]) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, body);
+    }
+  }
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const r = { ...m, usageMs: Infinity, engine: { status: 503 }, running: [], calls: [] };
+  r.fetch = async minutes => {
+    elapsed = 0;
+    r.calls = [];
+    const result = await fetchAntigravityQuota({
+      environment, home: m.home, platform: 'win32', now: m.at(minutes),
+      discoverImpl: async () => structuredClone(r.running),
+      commandImpl: async (_, args, { timeoutMs }) => {
+        if (args[0] === '--version') return output('1.5.14');
+        r.calls.push('agy');
+        elapsed += Math.min(r.usageMs, timeoutMs);
+        if (r.login) throw new LoginRequired();
+        if (r.usageMs > timeoutMs) throw new TimedOut();
+        return output(JSON.stringify(usage));
+      },
+      sessionImpl: async (_, callback) => {
+        r.calls.push('engine');
+        const meters = await callback({ port: 1235, token: 'engine-token' });
+        if (!meters) throw new Error('fixture engine has no quota');
+        return meters;
+      },
+      requestImpl: async ({ port }) => (port === 1235 ? r.engine : { status: 404 }),
+    });
+    assert.ok(elapsed <= 20000, `${elapsed}ms`);
+    return result;
+  };
+  // A client that asks every 5 minutes: at which minutes each program was started.
+  r.poll = async (from, to) => {
+    const started = { agy: [], engine: [] };
+    for (let minutes = from; minutes <= to; minutes += 5) {
+      await r.fetch(minutes);
+      for (const name of r.calls) started[name].push(minutes);
+    }
+    return started;
+  };
+  return r;
+}
+
+test('an agy that keeps hanging is asked three times in a row at most, inside the usual backoff (#292)', async t => {
+  // With a desktop, every retry waits until the desktop alone could not read either.
+  const both = rounds(t);
+  assert.deepEqual(await both.poll(0, 300), { agy: [0, 15, 75], engine: [5, 35, 135, 195, 255] });
+  // agy used again: it is asked again, and the count starts over.
+  both.use('cli');
+  assert.deepEqual((await both.poll(305, 700)).agy, [315, 435, 555]);
+
+  const cliOnly = rounds(t, { desktop: false });
+  assert.deepEqual(await cliOnly.poll(0, 600), { agy: [0, 5, 15], engine: [] });
+
+  // A desktop that answers in its turn: agy is left alone, however long the desktop keeps working.
+  const covered = rounds(t);
+  covered.engine = rpc;
+  assert.equal((await covered.fetch(0)).status, 'retryable_error');
+  for (let minutes = 5; minutes <= 60; minutes += 5) {
+    const result = await covered.fetch(minutes);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.source, 'live');
+    assert.ok(!covered.calls.includes('agy'));
+    covered.use('desktop', `chat-${minutes}.db`);
+  }
+});
+
+test('an agy that asked for sign-in is never retried by time alone (#292)', async t => {
+  for (const desktop of [true, false]) {
+    const r = rounds(t, { desktop });
+    r.login = true;
+    r.usageMs = 1000;
+    // Without a desktop nothing is asked until Antigravity is used; with a failing one only the desktop is.
+    assert.deepEqual((await r.poll(0, 600)).agy, [0]);
+    r.use('desktop');
+    assert.deepEqual((await r.poll(605, 1200)).agy, []);
+    const { agyLoginBlocked } = JSON.parse(readFileSync(r.statePath, 'utf8'));
+    assert.equal(agyLoginBlocked.reason, 'login');
+  }
+});
+
+test('one slow /usage does not keep the quota away: the next chance reads it with all the time there is (#292)', async t => {
+  for (const [desktop, recovered] of [[true, 15], [false, 5]]) {
+    const r = rounds(t, { desktop });
+    assert.equal((await r.fetch(0)).status, 'retryable_error');
+    // Slow, not stuck. A desktop that opened meanwhile but has no quota service takes nothing away from the retry.
+    r.usageMs = 14000;
+    r.running = [{ pid: '7', token: 'running-token', ports: [1111] }];
+    for (let minutes = 1; minutes < recovered; minutes += 1) {
+      assert.equal((await r.fetch(minutes)).status, 'retryable_error');
+      assert.ok(!r.calls.includes('agy'), `${minutes} min`);
+    }
+    const result = await r.fetch(recovered);
+    assert.deepEqual(r.calls, ['agy']);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.source, 'live');
+    assert.deepEqual(result.meters, usageMeters);
+    const record = JSON.parse(readFileSync(r.statePath, 'utf8'));
+    assert.equal(record.agyLoginBlocked, null);
+    assert.equal(record.failures, 0);
+  }
+});
+
+test('a machine an earlier release left without agy after a timeout recovers by itself (#292)', async t => {
+  const r = rounds(t);
+  r.usageMs = 9400;
+  const { cli, all } = antigravityActivity(r.home);
+  const stat = statSync(process.execPath);
+  const record = { version: 1, reading: null, seen: all, attemptAt: r.at(0).toISOString(), failures: 6, failure: 'retryable',
+    agyVersion: null,
+    agyLoginBlocked: { cli, binary: `${process.execPath}\0${stat.size}\0${stat.mtimeMs}`, reason: 'hang' } };
+  mkdirSync(dirname(r.statePath), { recursive: true });
+  writeFileSync(r.statePath, JSON.stringify(record));
+  assert.equal((await r.fetch(59)).status, 'retryable_error');
+  assert.deepEqual(r.calls, [], 'the hour of backoff still counts');
+  assert.equal((await r.fetch(60)).status, 'ok');
+  assert.deepEqual(r.calls, ['agy']);
+
+  // The desktop has been answering for it since: agy stays retired.
+  writeFileSync(r.statePath, JSON.stringify({ ...record, failures: 0, failure: null }));
+  r.engine = rpc;
+  assert.equal((await r.fetch(120)).status, 'ok');
+  assert.deepEqual(r.calls, ['engine']);
 });
 
 test('the egress check runs only when Google would be asked, and a pause records no attempt', async t => {

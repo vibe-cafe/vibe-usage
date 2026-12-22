@@ -14,6 +14,8 @@ import { normalizeMeter } from '../schema.js';
 const VERSION = 1;
 export const ASK_INTERVAL_MS = 5 * 60 * 1000;
 export const MAX_BACKOFF_MS = 60 * 60 * 1000;
+/** `/usage` running out of time this often in a row retires agy until agy itself is used or replaced. */
+export const MAX_AGY_HANGS = 3;
 const FAILURES = new Set(['retryable', 'unauthorized']);
 
 export function antigravityStatePath(environment = process.env, home) {
@@ -54,8 +56,12 @@ export function loadAntigravityState(path) {
   }
   if (isRecord(raw.agyLoginBlocked) && isHash(raw.agyLoginBlocked.cli)
     && typeof raw.agyLoginBlocked.binary === 'string') {
-    state.agyLoginBlocked = { cli: raw.agyLoginBlocked.cli, binary: raw.agyLoginBlocked.binary,
-      reason: raw.agyLoginBlocked.reason === 'login' ? 'login' : 'hang' };
+    const { cli, binary, reason, hangs, retry } = raw.agyLoginBlocked;
+    // `hangs`: timeouts in a row; `retry`: a round without agy could not read either. A record from
+    // before #292 has neither: one timeout, and the last round's failure says whether to retry.
+    state.agyLoginBlocked = reason === 'login' ? { cli, binary, reason } : { cli, binary, reason: 'hang',
+      hangs: Number.isInteger(hangs) && hangs > 0 ? hangs : 1,
+      retry: typeof retry === 'boolean' ? retry : Boolean(state.failure) };
   }
   if (!state.failure) state.failures = 0;
   return state;
