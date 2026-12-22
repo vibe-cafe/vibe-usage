@@ -138,6 +138,61 @@ async function withBackend(run) {
   }
 }
 
+test('Kiro context calibration re-uploads a changed historical bucket at the same key', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-kiro-history-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const configDir = join(root, 'config');
+  const stateDir = join(root, 'state');
+  const sessionsDir = join(root, 'cli');
+  mkdirSync(configDir);
+  mkdirSync(sessionsDir);
+  const model = 'claude-sonnet-4.5';
+  const timestamp = Date.parse('2026-06-29T12:10:00Z') / 1000;
+  writeFileSync(join(sessionsDir, 'classic.jsonl'), [
+    { kind: 'Prompt', data: { message_id: 'prompt', meta: { timestamp }, content: [{ kind: 'text', data: 'abcdefgh' }] } },
+    { kind: 'AssistantMessage', data: { message_id: 'response', content: [{ kind: 'text', data: 'ijklmnop' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  const writeMetadata = (turns) => writeFileSync(join(sessionsDir, 'classic.json'), JSON.stringify({
+    cwd: '/fixtures/classic',
+    session_state: {
+      rts_model_state: { model_info: { model_id: model, context_window_tokens: 200_000 } },
+      conversation_metadata: { user_turn_metadatas: turns },
+    },
+  }));
+  writeMetadata([]);
+
+  await withBackend(async backend => {
+    backend.reply = () => null;
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_kiro_history_test', apiUrl: backend.url, hostname: 'kiro-history-test' }));
+    const runSync = () => execFileAsync(process.execPath, ['--input-type=module', '-e', `
+      import { parsers } from './src/parsers/index.js';
+      for (const source of Object.keys(parsers)) if (source !== 'kiro') delete parsers[source];
+      const { runSync } = await import('./src/sync.js');
+      await runSync({ throws: true, quiet: true });
+    `], { env: {
+      ...process.env,
+      VIBE_USAGE_DEV: '0',
+      VIBE_USAGE_API_URL: backend.url,
+      VIBE_USAGE_CONFIG_DIR: configDir,
+      VIBE_USAGE_STATE_DIR: stateDir,
+      KIRO_CLI_SESSIONS_DIR: sessionsDir,
+      KIRO_CLI_DB_PATH: join(root, 'missing.sqlite3'),
+      KIRO_SESSIONS_DIR: join(root, 'missing-archives'),
+      KIRO_USER_PATH: join(root, 'missing-ide'),
+    } });
+    await runSync();
+    const [key, initial] = [...backend.table.entries()][0];
+    assert.equal(initial.inputTokens, 2);
+    writeMetadata([{ model, message_ids: ['prompt', 'response'], final_context_usage_percentage: 5 }]);
+    await runSync();
+    assert.deepEqual([...backend.table.keys()], [key]);
+    assert.equal(backend.table.get(key).inputTokens, 10_000);
+    assert.equal(backend.table.get(key).outputTokens, 2);
+    await runSync();
+    assert.equal(backend.ingestCount, 2);
+  });
+});
+
 for (const [label, mode] of [['fails', 'fail'], ['is killed after the state was saved', 'hang']]) {
   test(`a retry re-sends Cursor fallback events after the upload ${label}`, async () => {
     const root = mkdtempSync(join(tmpdir(), 'vibe-usage-parser-meta-'));

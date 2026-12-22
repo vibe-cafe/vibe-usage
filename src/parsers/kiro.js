@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { aggregateToBuckets } from './aggregate.js';
+import { estimateKiroInput } from './kiro-context.js';
 import { readKiroV3Sessions } from './kiro-v3.js';
 import { queryDbJsonSnapshotOnLock, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
 
@@ -431,9 +432,26 @@ function getKiroCliSystemOverheadTokens() {
 function loadCliSessionMeta(sessionsDir, sessionId) {
   try {
     const d = JSON.parse(readFileSync(join(sessionsDir, `${sessionId}.json`), 'utf-8'));
+    const modelInfo = d?.session_state?.rts_model_state?.model_info;
+    const turns = d?.session_state?.conversation_metadata?.user_turn_metadatas;
+    const snapshots = new Map();
+    for (const turn of Array.isArray(turns) ? turns : []) {
+      const ids = turn?.message_ids;
+      if (!Array.isArray(ids) || ids.length < 2 || !ids[0] || !ids.at(-1)) continue;
+      // This is a turn-level summary. The final percentage applies to the
+      // last response, not retroactively to every tool call in the turn.
+      snapshots.set(ids.at(-1), {
+        promptId: ids[0],
+        model: turn.model,
+        usagePercentage: turn.final_context_usage_percentage ??
+          (turn.total_request_count === 1 ? turn.context_usage_percentage : null),
+        contextWindowTokens: turn.context_window_tokens,
+      });
+    }
     return {
       cwd: (d && typeof d.cwd === 'string' && d.cwd) || 'unknown',
-      model: d?.session_state?.rts_model_state?.model_info?.model_id || null,
+      model: modelInfo?.model_id || null,
+      snapshots,
     };
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
@@ -443,7 +461,7 @@ function loadCliSessionMeta(sessionsDir, sessionId) {
 
 async function readCliSessionEntries(sessionsDir, fileName) {
   const sessionId = fileName.replace(/\.jsonl$/, '');
-  const { cwd, model: metaModel } = loadCliSessionMeta(sessionsDir, sessionId);
+  const { cwd, model: metaModel, snapshots } = loadCliSessionMeta(sessionsDir, sessionId);
   const filePath = join(sessionsDir, fileName);
 
   const { mtime } = statSync(filePath);
@@ -467,18 +485,21 @@ async function readCliSessionEntries(sessionsDir, fileName) {
     }
   }
 
-  const entries = cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime });
+  const entries = cliEventsToEntries(events, { cwd, model: metaModel, fallbackTimestamp: mtime, snapshots });
   if (!entries.length && promptIds.includes(null)) throw new Error('incomplete v2 stream');
   return { entries, promptIds: entries.length ? promptIds : [] };
 }
 
 // Pure state machine over a Kiro CLI session's ordered events. Exposed for tests.
-export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fallbackTimestamp = null } = {}) {
+export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fallbackTimestamp = null, snapshots } = {}) {
   const entries = [];
   let curTs = null;      // Date from the enclosing Prompt (epoch seconds)
   let cumulative = 0;    // running conversation context, re-sent every turn
   let pendingInput = 0;  // fresh input accumulated since the last assistant turn
   let curModel = model;
+  let promptId;
+  let promptTimestamp;
+  let previousContext;
 
   for (const ev of events) {
     const data = ev?.data;
@@ -486,8 +507,11 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
     const content = Array.isArray(data.content) ? data.content : [];
 
     if (ev.kind === 'Prompt') {
+      promptId = data.message_id;
       const ts = data.meta?.timestamp;
-      if (typeof ts === 'number' && ts > 0) curTs = new Date(ts * 1000);
+      // A fallback timestamp can bucket an undated call, not date its window.
+      promptTimestamp = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : null;
+      if (promptTimestamp) curTs = promptTimestamp;
       for (const item of content) {
         pendingInput += item?.kind === 'image' ? IMAGE_TOKENS : estTokens(item?.data);
       }
@@ -512,12 +536,13 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
         }
       }
 
-      const inputTokens = pendingInput;
-      // Each request re-sends the whole prior conversation (cache read) plus the
-      // optional per-call system-prompt/tool-schema overhead.
-      const cachedInputTokens = cumulative + getKiroCliSystemOverheadTokens();
+      const snapshot = snapshots?.get(data.message_id);
+      const matched = snapshot && snapshot.promptId === promptId && snapshot.model === curModel;
+      previousContext = estimateKiroInput(matched ? snapshot : null, curModel, previousContext,
+        pendingInput, cumulative, getKiroCliSystemOverheadTokens(), promptTimestamp);
+      const { inputTokens, cachedInputTokens, calibrated } = previousContext;
 
-      if (inputTokens > 0 || output > 0 || reasoning > 0) {
+      if (inputTokens > 0 || output > 0 || reasoning > 0 || calibrated) {
         entries.push({
           source: 'kiro',
           model: curModel || ESTIMATE_MODEL,
@@ -532,11 +557,12 @@ export function cliEventsToEntries(events, { cwd = 'unknown', model = null, fall
 
       // Grow the running context: fresh input + everything generated this turn,
       // including the thinking signature (it persists in history and is re-sent).
-      cumulative += inputTokens + output + reasoning + signatureTokens;
+      cumulative += pendingInput + output + reasoning + signatureTokens;
       pendingInput = 0;
     } else if (ev.kind === 'Compaction') {
       cumulative = estTokens(data.summary);
       pendingInput = 0;
+      previousContext = { model: previousContext?.model };
     }
   }
 
