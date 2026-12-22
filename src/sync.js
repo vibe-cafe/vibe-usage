@@ -9,6 +9,7 @@ import {
 import { ingest, fetchSettings, registerCodexUltrafastStart } from './api.js';
 import { clientHostname, createSyncClient, forBatch } from './client-meta.js';
 import { parsers } from './parsers/index.js';
+import { KIRO_CREDITS_NOTICE } from './parsers/kiro.js';
 import { ACTIVITY_CELLS, aggregateToBuckets, bucketModel, bucketProject, roundToHalfHour } from './parsers/aggregate.js';
 import { normalizeParserResult } from './parsers/contract.js';
 import { extraRootList } from './extra-roots.js';
@@ -230,6 +231,10 @@ export function reportParserInfoChanges(state, parserInfos) {
       for (const message of warnings) {
         process.stderr.write(`${dim(`  ${message}`)}\n`);
       }
+    }
+    // Not a problem to count in the history: it says what the numbers are.
+    if (source === 'kiro' && info.measure === 'credits' && previous?.measure !== 'credits') {
+      process.stderr.write(`${dim(`  kiro: ${KIRO_CREDITS_NOTICE}`)}\n`);
     }
   }
   return reported;
@@ -781,7 +786,11 @@ async function runSyncPasses({
       // soft-skip used to be filtered out here to keep that log tidy, which made
       // a permanently failing export indistinguishable from a healthy one -- the
       // tool still listed as "installed" while it had never uploaded a byte.
+      // The one exception is a hold that has not changed since the last sync
+      // (Kiro, #294): already said, and still counted in the history above.
+      const alreadySaid = state.parserMeta?.[source]?.withheld;
       for (const message of warnings) {
+        if (message === alreadySaid) continue;
         process.stderr.write(`${dim(`  ${message}`)}\n`);
       }
       // A parser may downgrade a transient error (Cursor network timeout) to a

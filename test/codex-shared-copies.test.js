@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, {
-  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, sep } from 'node:path';
@@ -192,9 +192,12 @@ test('hard links of one rollout are indexed and merged once', async () => {
     assert.equal(totalInput(linked), 3000);
   });
   await withHomes(async ({ file, run }) => {
-    // Separate files with the same bytes are not assumed equal.
+    // Separate files with the same bytes are not assumed equal. Their times
+    // differ too: a file id alone does not tell them apart on Windows (#295).
     writeFileSync(file('orca1', sharedFile), shared);
     writeFileSync(file('orca2', sharedFile), shared);
+    const earlier = new Date(Date.now() - 1000);
+    utimesSync(file('orca2', sharedFile), earlier, earlier);
     const copied = await run();
     assert.equal(copied.cache.filesRead, 6, JSON.stringify(copied.cache));
     assert.equal(totalInput(copied), 3000);

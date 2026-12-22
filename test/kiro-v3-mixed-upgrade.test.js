@@ -7,11 +7,13 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { bucketKey } from '../src/state.js';
 
 const exec = promisify(execFile);
+const bin = fileURLToPath(new URL('../bin/vibe-usage.js', import.meta.url));
 const model = 'claude-sonnet-4.5';
 const date = ['2026-10-30T10:05:00Z', '2026-10-30T10:35:00Z', '2026-10-31T11:05:00Z'];
 const input = ['Toy prompt Alpha', 'Toy prompt Bravo', 'Toy prompt Charlie'];
@@ -294,7 +296,7 @@ test('a first-sync log rotation inside the wait window does not lock in v3 token
   assert.deepEqual(uploads, [], 'a visible rotated log still supplies the latest reading');
   rmSync(`${log}.1`);
   const gap = await sync();
-  assert.match(gap.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  assert.doesNotMatch(gap.stderr, /kiro:/, 'the same hold is not reported again (#294)');
   assert.deepEqual(uploads, [], 'even with no remaining readings the same-target watermark still applies');
 
   writeCredits(env, [1.2, 6.7], date.slice(1));
@@ -353,6 +355,61 @@ test('an existing IDE user keeps shared credits through a v3 upgrade and log rot
     'kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z',
   ]);
   assert.equal(uploads[0].totalTokens, 5);
+});
+
+test('sync explains the credit measure and each hold once; status and doctor keep saying it (#294)', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  const history = () => JSON.parse(readFileSync(join(env.VIBE_USAGE_STATE_DIR, 'sync-history.json'), 'utf8'));
+  // The local server stands in for the npm registry `doctor` probes, too.
+  const { apiUrl } = JSON.parse(readFileSync(join(env.VIBE_USAGE_CONFIG_DIR, 'config.json'), 'utf8'));
+  const cliEnv = { ...env, npm_config_registry: apiUrl, VIBE_USAGE_SYSTEM_PROXY: '0' };
+  const cli = async (...args) => (await exec(process.execPath, [bin, ...args], { env: cliEnv })).stdout;
+  const notice = /按 IDE 积分统计.*Kiro CLI 的 token 没有计入/;
+  const waiting = /kiro: upload withheld: waiting for the first whole IDE credit/;
+  const gap = /kiro: upload withheld: no whole-credit delta available/;
+
+  writeNative(sessions, 'sess_new');
+  writeCredits(env, [1.1]);
+  const held = await sync();
+  assert.match(held.stderr, waiting);
+  assert.doesNotMatch(held.stderr, notice, 'no measure is chosen while waiting');
+  assert.doesNotMatch(await cli('status'), notice);
+  assert.doesNotMatch(await cli('doctor'), notice);
+
+  writeCredits(env, [1, 3]);
+  const first = await sync();
+  assert.equal(uploads.splice(0).length, 1);
+  assert.equal(first.stderr.match(new RegExp(notice, 'g')).length, 1);
+  assert.doesNotMatch(first.stdout, notice, 'the desktop apps show stdout as the result');
+  assert.doesNotMatch((await sync()).stderr, /kiro:/);
+
+  writeCredits(env, []);
+  assert.match((await sync()).stderr, gap, 'another reason is reported');
+  assert.doesNotMatch((await sync()).stderr, /kiro:/);
+  assert.equal(history().entries.at(-1).tools.kiro.warnings.upload_withheld, 1, 'every held sync stays in the history');
+  assert.match(await cli('status'), notice);
+  const doctor = await cli('doctor');
+  assert.match(doctor, notice);
+  assert.match(doctor, /upload_withheld/);
+  assert.doesNotMatch(await cli('doctor', '--json'), notice, 'no undocumented text in the JSON contract');
+
+  writeCredits(env, [1, 3]);
+  assert.doesNotMatch((await sync()).stderr, /kiro:/, 'the measure did not change');
+  writeCredits(env, []);
+  assert.match((await sync()).stderr, gap, 'a hold that comes back is reported again');
+  assert.deepEqual(uploads, []);
+});
+
+test('a target already on credits before the upgrade is told once (#294)', async t => {
+  const { env, sync } = await localIngest(t);
+  writeCredits(env, [1, 3]);
+  await sync();
+  const path = join(env.VIBE_USAGE_STATE_DIR, 'state.json');
+  const { parserMeta, ...older } = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(parserMeta.kiro, { measure: 'credits' });
+  writeFileSync(path, JSON.stringify(older));
+  assert.match((await sync()).stderr, /按 IDE 积分统计/);
+  assert.doesNotMatch((await sync()).stderr, /kiro:/);
 });
 
 test('a failed upload after complete IDE log rotation cannot reset the confirmed credit basis', async t => {
