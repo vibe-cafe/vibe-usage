@@ -18,6 +18,8 @@ const KIRO_AGENT_RELATIVE = join('User', 'globalStorage', 'kiro.kiroagent');
 const KIRO_USER_RELATIVE = 'User';
 const CREDIT_MODEL = 'kiro-credits';
 const ESTIMATE_MODEL = 'kiro-token-estimate';
+// Shown once by `sync` (reportParserInfoChanges()), always by `status` and `doctor`.
+export const KIRO_CREDITS_NOTICE = '按 IDE 积分统计（整个账号的积分，含 CLI），Kiro CLI 的 token 没有计入；积分不计价，金额为 $0';
 const IDE_CREDIT_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
 const CHARS_PER_TOKEN = 4;
 const IMAGE_TOKENS = 1600;
@@ -773,7 +775,13 @@ function readFailure(store) {
 }
 
 function withholdUpload(reason) {
-  return { buckets: [], sessions: [], skipped: true, warnings: [`kiro: upload withheld: ${reason}.`] };
+  const withheld = `kiro: upload withheld: ${reason}.`;
+  return { buckets: [], sessions: [], skipped: true, warnings: [withheld], withheld };
+}
+
+/** Whether these uploaded keys put the target on whole IDE credits (see parse()). */
+export function kiroOnCredits(bucketKeys) {
+  return bucketKeys.some(key => key.startsWith(`kiro|${CREDIT_MODEL}|`));
 }
 
 async function readCredits() {
@@ -784,13 +792,28 @@ async function readCredits() {
   return { entries: snapshotsToCreditEntries(snapshots), latestAt };
 }
 
-export async function parse({ previousBucketKeys = [], previousInfo, uploadKey } = {}) {
+/**
+ * `info` (local, per upload target) also keeps what a sync has already
+ * explained, so it is said once and not every 30 minutes (#294): `measure` is
+ * 'credits' while the target counts IDE credits, `withheld` the warning of the
+ * hold in force. Both go once they no longer apply.
+ */
+export async function parse(options = {}) {
+  const { withheld, measure, ...result } = await readUsage(options);
+  // A store that could not be read settles neither.
+  if (result.skipped && !withheld) return result;
+  const { measure: _measure, withheld: _withheld, ...kept } = options.previousInfo ?? {};
+  const info = { ...kept, ...result.info, ...(measure ? { measure } : {}), ...(withheld ? { withheld } : {}) };
+  return options.previousInfo || Object.keys(info).length ? { ...result, info } : result;
+}
+
+async function readUsage({ previousBucketKeys = [], previousInfo, uploadKey }) {
   // IDE snapshots cover the whole account, not just IDE calls. Stick to one
   // unit for this upload target, even through rotation of the active log.
-  if (previousBucketKeys.some(key => key.startsWith(`kiro|${CREDIT_MODEL}|`))) {
+  if (kiroOnCredits(previousBucketKeys)) {
     const { entries: credits } = await readCredits();
-    if (!credits.length) return withholdUpload('no whole-credit delta available');
-    return { buckets: aggregateToBuckets(credits), sessions: [] };
+    if (!credits.length) return { ...withholdUpload('no whole-credit delta available'), measure: 'credits' };
+    return { buckets: aggregateToBuckets(credits), sessions: [], measure: 'credits' };
   }
 
   const override = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
@@ -847,7 +870,7 @@ export async function parse({ previousBucketKeys = [], previousInfo, uploadKey }
       Number.isFinite(previousInfo?.latestIdeCreditAt) ? previousInfo.latestIdeCreditAt : -Infinity,
     );
     if (Number.isFinite(latestIdeCreditAt) && newestV3CallAt <= latestIdeCreditAt + IDE_CREDIT_WAIT_MS) {
-      if (credits.entries.length) return { buckets: aggregateToBuckets(credits.entries), sessions: [] };
+      if (credits.entries.length) return { buckets: aggregateToBuckets(credits.entries), sessions: [], measure: 'credits' };
       // Reuse target-scoped parser metadata to protect the wait even if the
       // last reading disappears on rotation. It never goes to the server.
       const info = { latestIdeCreditAt };

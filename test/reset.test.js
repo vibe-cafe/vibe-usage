@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -82,6 +83,82 @@ test('reset aborted at the prompt deletes nothing and keeps state intact', async
   assert.equal(calls.deleted.length, 0);
   assert.equal(calls.resynced, 0);
   assert.equal(Object.keys(loadState().buckets).length, 1);
+});
+
+/** Run a reset whose delete fails; returns the exit code and what stderr got. */
+async function failedReset(args, deps) {
+  const errors = [];
+  const realError = console.error;
+  const realExit = process.exit;
+  let exitCode;
+  console.error = message => { errors.push(String(message)); };
+  process.exit = (code) => { exitCode = code; throw new Error('exit'); };
+  try {
+    await assert.rejects(runReset(args, deps), /^Error: exit$/);
+  } finally {
+    console.error = realError;
+    process.exit = realExit;
+  }
+  return { exitCode, stderr: errors.join('\n') };
+}
+
+// #264: the delete may have been carried out although no answer came back.
+// state.json still says everything is uploaded, so only another reset brings
+// deleted history back: the message must say so.
+for (const args of [[], ['--local']]) {
+  test(`${['reset', ...args].join(' ')} asks to run again when the server deleted but the answer was lost`, async () => {
+    let deletes = 0;
+    const server = createServer((req, res) => {
+      if (req.method === 'DELETE') deletes++;
+      // Received and acted on; the connection goes before any answer.
+      res.socket.destroy();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      seed();
+      saveConfig({ apiKey: 'vbu_test', hostname: 'persisted-host', apiUrl: `http://127.0.0.1:${server.address().port}` });
+      const { calls, deps } = makeDeps();
+      delete deps.deleteAllData; // the real request
+      const { exitCode, stderr } = await failedReset(args, deps);
+
+      assert.equal(deletes, 1);
+      assert.equal(exitCode, 1);
+      assert.match(stderr, /云端数据可能已经删除；请再运行一次刚才的 reset 命令/);
+      assert.doesNotMatch(stderr, /npx/, 'a copied command would drop VIBE_USAGE_DEV and reset the other account');
+      assert.equal(calls.resynced, 0);
+      assert.equal(Object.keys(loadState().buckets).length, 1);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+}
+
+test('reset says the outcome is unknown only when it is', async () => {
+  const fail = (message, fields = {}) => Object.assign(new Error(message), fields);
+  const unknown = [
+    fail('Request timed out (60s)'),
+    fail('Connection closed before the response was complete', { code: 'ECONNRESET' }),
+    fail('HTTP 502: bad gateway', { statusCode: 502 }),
+    fail('HTTP 504: gateway timeout', { statusCode: 504 }),
+  ];
+  const notDeleted = [
+    fail('HTTP 403: forbidden', { statusCode: 403 }),
+    fail('HTTP 500: error', { statusCode: 500 }),
+    fail('HTTP 503: frozen', { statusCode: 503 }),
+    fail('getaddrinfo ENOTFOUND example.test', { code: 'ENOTFOUND' }),
+    fail('connect ECONNREFUSED 127.0.0.1:1', { code: 'ECONNREFUSED' }),
+    fail('没有连接服务器', { code: 'EPROXYUNRESOLVED' }),
+  ];
+  for (const err of [...unknown, ...notDeleted, fail('UNAUTHORIZED')]) {
+    seed();
+    const { calls, deps } = makeDeps({ deleteAllData: async () => { throw err; } });
+    const { exitCode, stderr } = await failedReset([], deps);
+    assert.equal(exitCode, 1);
+    assert.equal(calls.resynced, 0);
+    assert.equal(stderr.includes('可能已经删除'), unknown.includes(err), `${err.message}: ${stderr}`);
+    if (notDeleted.includes(err)) assert.ok(stderr.includes(`删除云端数据失败: ${err.message}`), stderr);
+    if (err.message === 'UNAUTHORIZED') assert.match(stderr, /API Key 无效/);
+  }
 });
 
 test('getStatePath stays inside the redirected test dir', () => {

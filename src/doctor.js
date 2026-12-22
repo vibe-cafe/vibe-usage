@@ -12,6 +12,7 @@ import { COLLECTOR_VERSION, resolveSurface } from './client-meta.js';
 import { readSyncHistory, retainedHistorySummary, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
 import { WARNING_CODES } from './warning-codes.js';
 import { daemonSummary } from './daemon-service.js';
+import { KIRO_CREDITS_NOTICE, kiroOnCredits } from './parsers/kiro.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
 import { MERGED_SOURCES, toolDetected } from './sources.js';
 import { serverRouteBlock } from './system-route.js';
@@ -461,7 +462,8 @@ function hasProblem(tool) {
     || Object.keys(last.warnings).length > 0));
 }
 
-export function renderDoctorText(report) {
+/** `kiroCredits` is said in the text only: `--json` has no field for it (docs/doctor-json.md). */
+export function renderDoctorText(report, { kiroCredits = false } = {}) {
   const generated = new Date(report.generatedAt);
   const lines = [];
   lines.push(`Vibe Usage 诊断报告 v${report.schemaVersion}（CLI doctor）· ${localStamp(generated, { withYear: true })}（${utcOffset(generated)}）`);
@@ -513,7 +515,10 @@ export function renderDoctorText(report) {
   lines.push('工具（只列检测到的或有诊断信息的）：');
   if (shown.length === 0) lines.push('  未检测到任何工具');
   const width = Math.max(0, ...shown.map(tool => tool.name.length));
-  for (const tool of shown) lines.push(toolLine(tool, width));
+  for (const tool of shown) {
+    lines.push(toolLine(tool, width));
+    if (tool.id === 'kiro' && kiroCredits) lines.push(`    ${KIRO_CREDITS_NOTICE}`);
+  }
 
   lines.push('—— 只含固定字段和错误码：不含 API Key、令牌、对话内容、项目名和任何目录名 ——');
   return lines.join('\n');
@@ -532,6 +537,7 @@ export async function runDoctor(args = []) {
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
-    process.stdout.write(`${scrubText(renderDoctorText(report))}\n`);
+    const kiroCredits = kiroOnCredits(Object.keys(loadState().buckets));
+    process.stdout.write(`${scrubText(renderDoctorText(report, { kiroCredits }))}\n`);
   }
 }
