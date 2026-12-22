@@ -6,7 +6,7 @@ import { arch, homedir, hostname as osHostname, release } from 'node:os';
 import { createHash } from 'node:crypto';
 import { loadConfig } from './config.js';
 import { loadState, inspectStateIdentity, stateIdentity } from './state.js';
-import { TOOLS } from './tools.js';
+import { hasTraeIdeData, TOOLS, TRAE_IDE_NOTICE } from './tools.js';
 import { EXTRA_ROOT_SOURCES, extraRootList } from './extra-roots.js';
 import { COLLECTOR_VERSION, resolveSurface } from './client-meta.js';
 import { readSyncHistory, retainedHistorySummary, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
@@ -454,8 +454,8 @@ function hasProblem(tool) {
     || Object.keys(last.warnings).length > 0));
 }
 
-/** `kiroCredits` is said in the text only: `--json` has no field for it (docs/doctor-json.md). */
-export function renderDoctorText(report, { kiroCredits = false } = {}) {
+/** `kiroCredits` and `traeIde` are said in the text only: `--json` has no field for them (docs/doctor-json.md). */
+export function renderDoctorText(report, { kiroCredits = false, traeIde = false } = {}) {
   const generated = new Date(report.generatedAt);
   const lines = [];
   lines.push(`Vibe Usage 诊断报告 v${report.schemaVersion}（CLI doctor）· ${localStamp(generated, { withYear: true })}（${utcOffset(generated)}）`);
@@ -511,6 +511,7 @@ export function renderDoctorText(report, { kiroCredits = false } = {}) {
     lines.push(toolLine(tool, width));
     if (tool.id === 'kiro' && kiroCredits) lines.push(`    ${KIRO_CREDITS_NOTICE}`);
   }
+  if (traeIde) lines.push(`  Trae IDE  ${TRAE_IDE_NOTICE}`);
 
   lines.push('—— 只含固定字段和错误码：不含 API Key、令牌、对话内容、项目名和任何目录名 ——');
   return lines.join('\n');
@@ -530,6 +531,6 @@ export async function runDoctor(args = []) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
     const kiroCredits = kiroOnCredits(Object.keys(loadState().buckets));
-    process.stdout.write(`${scrubText(renderDoctorText(report, { kiroCredits }))}\n`);
+    process.stdout.write(`${scrubText(renderDoctorText(report, { kiroCredits, traeIde: hasTraeIdeData() }))}\n`);
   }
 }

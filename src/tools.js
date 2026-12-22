@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { getOpenCodeStores } from './opencode-roots.js';
 import { findClaudeCodeDataDirs } from './claude-roots.js';
@@ -351,6 +351,21 @@ export function findTraeCliDataDirs({ includeMissing = false } = {}) {
   }
   const dirs = [...new Set([legacyDir, ...rolloutDirs])];
   return includeMissing ? dirs : dirs.filter(existsSync);
+}
+
+export const TRAE_IDE_NOTICE = '暂不支持：读不到它的本地用量，个人版也没有公开的用量接口；目前只统计 Trae CLI';
+
+/**
+ * Trae IDE has no parser (#280): `status` and the text of `doctor` say so when
+ * its data is here, with or without Trae CLI's. Only looks whether
+ * `ModularData` exists, the folder TRAE's help names for its AI data on macOS
+ * and Windows (docs.trae.cn/ide_troubleshoot-general-issues); it names none
+ * for Linux.
+ */
+export function hasTraeIdeData() {
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return false;
+  return getVscodeHostRoots()
+    .some(root => ['Trae', 'Trae CN'].includes(basename(root)) && existsSync(join(root, 'ModularData')));
 }
 
 /** Grok home: GROK_HOME env (same as the Grok CLI) or ~/.grok. */
