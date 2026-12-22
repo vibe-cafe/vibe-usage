@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   antigravityBinary, antigravityDesktopPaths, asarPackageVersion, desktopVersion, fetchAntigravityQuota,
-  readAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
+  readAntigravityQuota, requestAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
 } from '../src/quotas/providers/antigravity.js';
 import {
   findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
@@ -48,6 +48,9 @@ const output = (stdout, code = 0, stderr = '') => ({ code, stdout, stderr });
 const rpc = { status: 200, payload: { groups: [
   { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0 }] },
 ] } };
+// What the engine of Desktop 2.42.0 answers without a sign-in (#296).
+const signedOut = { status: 500, payload: { code: 'internal', message: 'internal: failed to get load code assist '
+  + 'response: error getting token source: You are not logged into Antigravity. (error ID: 0f3a)' } };
 const silentAuth = 'Print mode: not authenticated, trying silent auth';
 const noTerminal = 'Print mode: not logged in and no controlling terminal; cannot complete interactive login';
 
@@ -866,7 +869,7 @@ function rounds(t, { desktop = true } = {}) {
         elapsed += Math.min(r.engineMs, timeoutMs);
         if (r.engineMs > timeoutMs) throw new TimedOut();
         const meters = await callback({ port: 1235, token: 'engine-token' });
-        if (!meters) throw new Error('fixture engine has no quota');
+        if (!meters) throw new TimedOut();
         return meters;
       },
       requestImpl: async ({ port }) => (port === 1235 ? r.engine : { status: 404 }),
@@ -1014,6 +1017,47 @@ test('a late agy sign-in answer is not hidden by a desktop that never started (#
     assert.equal((await r.fetch(65)).status, 'ok');
     assert.deepEqual(r.calls, [next]);
   }
+});
+
+test('a signed-out desktop takes nothing away from an agy that only failed or hung (#296)', async t => {
+  // One failed /usage: the last numbers stay, and agy is asked again without any use.
+  const failing = Object.assign(rounds(t), { engine: signedOut, usageMs: 1000 });
+  assert.equal((await failing.fetch(0)).status, 'ok');
+  failing.use('desktop');
+  failing.fails = true;
+  const kept = await failing.fetch(5);
+  assert.deepEqual(failing.calls, ['agy', 'engine']);
+  // The 5-hour window of the sample is over by now.
+  assert.deepEqual([kept.status, kept.source, kept.meters.map(meter => meter.id)], ['ok', 'cache', ['gemini-weekly']]);
+  failing.fails = false;
+  const recovered = await failing.fetch(10);
+  assert.deepEqual([failing.calls, recovered.status, recovered.source], [['agy'], 'ok', 'live']);
+
+  // A late failure leaves the engine 3.9 s of its 5 s: it answered, so it is owed no turn.
+  const late = Object.assign(rounds(t), { engine: signedOut, usageMs: 13000, fails: true });
+  for (const minutes of [0, 5]) {
+    assert.equal((await late.fetch(minutes)).status, 'retryable_error');
+    assert.deepEqual(late.calls, ['agy', 'engine']);
+  }
+
+  // A hang: the desktop has its turn, then agy its usual retries.
+  const hanging = Object.assign(rounds(t), { engine: signedOut });
+  assert.deepEqual(await hanging.poll(0, 5), { agy: [0], engine: [5] });
+  assert.equal((await hanging.fetch(6)).status, 'retryable_error');
+  assert.deepEqual(await hanging.poll(10, 70), { agy: [15], engine: [35] });
+  hanging.usageMs = 14000;
+  const answered = await hanging.fetch(75);
+  assert.deepEqual([hanging.calls, answered.status, answered.source], [['agy'], 'ok', 'live']);
+});
+
+test('agy and the desktop both signed out ask for sign-in, also when agy said so earlier (#296)', async t => {
+  const r = Object.assign(rounds(t), { engine: signedOut, usageMs: 1000, login: true });
+  const first = await r.fetch(0);
+  assert.deepEqual([r.calls, first.status, first.meters], [['agy', 'engine'], 'unauthorized', []]);
+  assert.deepEqual(await r.poll(5, 60), { agy: [], engine: [] });
+  r.use('desktop');
+  const later = await r.fetch(65);
+  assert.deepEqual([r.calls, later.status], [['engine'], 'unauthorized']);
 });
 
 test('a desktop that cannot be asked gives its turn back to agy (#292)', async t => {
@@ -1683,6 +1727,74 @@ test('the owned desktop engine uses a temporary data root, closes stdin and stop
     assert.equal(existsSync(cwd), false);
   }
   assert.equal(tokens.size, 3);
+});
+
+test('the engine is asked over the protocol its log reports, however the line arrives (#296)', async () => {
+  // Desktop 2.42.0 on Windows 11, on stderr; earlier versions report HTTPS.
+  const http = 'ERROR: logging before google.Init: I1222 12:54:23.299555       1 server.go:1727] '
+    + 'Language server listening on random port at 55808 for HTTP\n';
+  const https = 'I1121 08:59:49.787026 1 server.go:1211] Language server listening on random port at 55809 for HTTPS (gRPC)\n';
+  const split = (line, after) => [line.slice(0, line.indexOf(after) + after.length), line.slice(line.indexOf(after) + after.length)];
+  await Promise.all([
+    ['stderr', [http], 'http', 55808],
+    ['stdout', [https], 'https', 55809],
+    ['stderr', [http + https], 'https', 55809],
+    ['stderr', [https + http], 'https', 55809],
+    ['stderr', split(http, 'port at 55'), 'http', 55808],
+    ['stderr', split(http, 'for HT'), 'http', 55808],
+    ['stderr', split(https, 'for HTTP'), 'https', 55809],
+  ].map(async ([stream, chunks, scheme, port]) => {
+    // The pause is longer than the engine poll, so a protocol taken too early would be asked.
+    const script = `const chunks = JSON.parse(process.argv[1]);
+      const write = () => { process.${stream}.write(chunks.shift()); if (chunks.length) setTimeout(write, 500); };
+      write(); setInterval(() => {}, 1000);`;
+    const endpoint = await withAntigravitySession('fixture-engine', async asked => asked, {
+      desktopVersion: '2.42.0', timeoutMs: 5000, environment: {},
+      spawnImpl: (_, _args, options) => spawn(process.execPath, ['-e', script, JSON.stringify(chunks)], options),
+    });
+    assert.deepEqual([endpoint.scheme, endpoint.port], [scheme, port], JSON.stringify(chunks));
+  }));
+});
+
+test('a desktop engine that opens only an HTTP port is read, and its last answer tells a missing sign-in (#296)', async t => {
+  const engine = `const [answers, ...args] = process.argv.slice(1);
+    const queue = JSON.parse(answers);
+    const server = require('node:http').createServer((request, response) => {
+      const known = request.headers['x-codeium-csrf-token'] === args[args.indexOf('--csrf_token') + 1];
+      const answer = known ? queue.length > 1 ? queue.shift() : queue[0] : { status: 403, payload: {} };
+      if (!answer) return;
+      const { status, payload } = answer;
+      response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload));
+    }).listen(0, '127.0.0.1', () => process.stderr.write(
+      'Language server listening on random port at ' + server.address().port + ' for HTTP\\n'));`;
+  const otherError = { status: 500, payload: { code: 'internal', message: 'internal: failed to get load code assist '
+    + 'response: error getting token source: context deadline exceeded (error ID: 0f3a)' } };
+  const { engine: desktop, environment } = install(t, { cli: false, version: '2.42.0' });
+  await Promise.all([
+    [[rpc], 'ok'],
+    [[signedOut, signedOut, rpc], 'ok'],
+    [[signedOut], 'unauthorized'],
+    [[otherError], 'retryable_error'],
+    [[signedOut, otherError], 'retryable_error'],
+    // Time runs out on the fourth question: the answer before it still counts.
+    [[signedOut, signedOut, signedOut, null], 'unauthorized'],
+  ].map(async ([answers, expected]) => {
+    let questions = 0;
+    const { result, desktopOwed } = await readAntigravityQuota({
+      environment, platform: 'win32', desktop, discoverImpl: async () => [],
+      sessionImpl: (binary, callback, options) => withAntigravitySession(binary, callback, {
+        ...options, timeoutMs: 4000,
+        spawnImpl: (_, args, spawnOptions) => spawn(process.execPath,
+          ['-e', engine, '--', JSON.stringify(answers), ...args], spawnOptions),
+      }),
+      requestImpl: endpoint => { questions += 1; return requestAntigravityQuota(endpoint); },
+    });
+    assert.equal(result.status, expected, JSON.stringify(answers));
+    assert.deepEqual(result.meters.map(meter => meter.id), expected === 'ok' ? ['gemini-5h'] : []);
+    assert.equal(desktopOwed, false);
+    // Each question makes the engine ask Google: 0.3, 0.6, 1.2, then 2 s apart, so four fit into 4 s.
+    assert.ok(questions <= 4, `${questions} questions: ${JSON.stringify(answers)}`);
+  }));
 });
 
 test('print-mode commands bound output and clean their process and cwd on timeout or success', async () => {

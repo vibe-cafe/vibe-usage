@@ -12,7 +12,8 @@ import { setVariable, withProcess } from './child-process.js';
 export { cleanupAllowanceMs, Interrupted, TimedOut } from './child-process.js';
 
 const OUTPUT_LIMIT = 1024 * 1024;
-const PORT = /listening on \w+ port at (\d+) for HTTPS\b/i;
+// The character after the protocol tells a complete "HTTP" from an "HTTPS" still arriving.
+const PORT = /listening on \w+ port at (\d+) for (HTTPS?)\W/gi;
 const LOGIN_URL = /ANTIGRAVITY_OPEN_URL:|https:\/\/accounts\.google\.com\/o\/oauth2\b/i;
 // agy also logs "not authenticated, trying silent auth" before a successful login.
 export const agyRequiresLogin = text => LOGIN_URL.test(text)
@@ -249,7 +250,9 @@ export function runAntigravityCommand(binary, args, options) {
 
 /**
  * Starts the installed desktop `language_server` as our own short-lived engine,
- * reporting the desktop's real version, and reads its quota summary.
+ * reporting the desktop's real version, and reads its quota summary. Given the
+ * same arguments, 2.42.0 opens only an HTTP port where earlier versions open
+ * HTTPS (#296); an engine that reports both is asked over HTTPS.
  */
 export function withAntigravitySession(binary, callback, {
   environment = process.env, timeoutMs = 20000, spawnImpl, desktopVersion,
@@ -265,26 +268,31 @@ export function withAntigravitySession(binary, callback, {
   ];
   return withAntigravityProcess(binary, argsFor, { environment, timeoutMs, spawnImpl, desktopVersion },
     async ({ child, closed, abort, signal }) => {
-      let port;
+      let port, scheme;
       for (const stream of [child.stdout, child.stderr]) {
         // Only the Google OAuth URL or the desktop's open-URL marker is a login signal.
         let tail = '';
         stream.on('data', chunk => {
           const text = tail + chunk.toString();
           if (LOGIN_URL.test(text)) abort(new LoginRequired());
-          port ||= Number(PORT.exec(text)?.[1]);
+          for (const [, number, protocol] of text.matchAll(PORT)) {
+            if (scheme !== 'https') [port, scheme] = [Number(number), protocol.toLowerCase()];
+          }
           tail = text.slice(-128);
         });
       }
       child.stdin.end();
       closed.then(() => abort(unavailable()));
       const deadline = Date.now() + timeoutMs;
+      let pause = 150;
       while (!signal.aborted) {
         if (port && !signal.aborted) {
-          const value = await callback({ port, token, timeoutMs: Math.min(2000, Math.max(1, deadline - Date.now())) });
+          const value = await callback({ port, scheme, token, timeoutMs: Math.min(2000, Math.max(1, deadline - Date.now())) });
           if (value !== undefined) return value;
+          // Every question makes the engine send Google a request of its own.
+          pause = Math.min(2000, pause * 2);
         }
-        await delay(150, undefined, { signal });
+        await delay(pause, undefined, { signal });
       }
       throw signal.reason;
     });
