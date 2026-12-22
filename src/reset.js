@@ -31,13 +31,14 @@ function deleteMayHaveLanded(err) {
 }
 
 /** Report a failed delete and exit 1. Upload state stays as it was. */
-function exitDeleteFailed(err, command) {
+function exitDeleteFailed(err) {
   if (err.message === 'UNAUTHORIZED') {
     console.error(failure('API Key 无效，请运行 `npx @vibe-cafe/vibe-usage init` 重新配置。'));
   } else if (deleteMayHaveLanded(err)) {
     // state.json still says everything was uploaded, so ordinary syncs would
-    // not send deleted history again; only another reset does (#264).
-    console.error(failure(`没有收到删除结果，云端数据可能已经删除；请重新运行 \`npx @vibe-cafe/vibe-usage ${command}\`，否则删掉的历史不会重新上传: ${err.message || err.code}`));
+    // not send deleted history again; only another reset does (#264). No
+    // command to copy: it would lose the caller's environment (VIBE_USAGE_DEV).
+    console.error(failure(`没有收到删除结果，云端数据可能已经删除；请再运行一次刚才的 reset 命令，否则删掉的历史不会重新上传: ${err.message || err.code}`));
   } else {
     console.error(failure(`删除云端数据失败: ${err.message}`));
   }
@@ -80,7 +81,7 @@ export async function runReset(args = [], deps = {}) {
       const result = await deleteRemote(apiUrl, config.apiKey, { hostname: currentHost });
       console.log(success(`已删除 ${result.deleted} buckets · ${result.sessions ?? 0} sessions`));
     } catch (err) {
-      exitDeleteFailed(err, 'reset --local');
+      exitDeleteFailed(err);
     }
   } else {
     const answer = await ask('将删除所有用量数据并从本地日志重新上传，继续? (y/N) ');
@@ -94,7 +95,7 @@ export async function runReset(args = [], deps = {}) {
       const result = await deleteRemote(apiUrl, config.apiKey);
       console.log(success(`已删除 ${result.deleted} buckets · ${result.sessions ?? 0} sessions`));
     } catch (err) {
-      exitDeleteFailed(err, 'reset');
+      exitDeleteFailed(err);
     }
   }
 

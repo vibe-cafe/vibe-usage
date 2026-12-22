@@ -143,8 +143,11 @@ async function showStatus() {
                 : '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认 Cursor 登录的是这个账号'));
         }
       }
-      if (tool.id === 'kiro' && kiroOnCredits(Object.keys(state.buckets))) {
-        console.log(dimText(`       ${KIRO_CREDITS_NOTICE}`));
+      if (tool.id === 'kiro') {
+        if (kiroOnCredits(Object.keys(state.buckets))) console.log(dimText(`       ${KIRO_CREDITS_NOTICE}`));
+        // Printed by `sync` only when it starts (#294), so keep it findable here.
+        const { withheld } = state.parserMeta?.kiro ?? {};
+        if (withheld) console.log(dimText(`       ${withheld}`));
       }
       if (tool.id === 'cursor') {
         // The separate sign-in kept by the CLI (never the token itself).

@@ -373,7 +373,9 @@ test('sync explains the credit measure and each hold once; status and doctor kee
   const held = await sync();
   assert.match(held.stderr, waiting);
   assert.doesNotMatch(held.stderr, notice, 'no measure is chosen while waiting');
-  assert.doesNotMatch(await cli('status'), notice);
+  const waitingStatus = await cli('status');
+  assert.doesNotMatch(waitingStatus, notice);
+  assert.match(waitingStatus, waiting, 'status keeps the reason sync says once');
   assert.doesNotMatch(await cli('doctor'), notice);
 
   writeCredits(env, [1, 3]);

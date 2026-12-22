@@ -123,8 +123,8 @@ for (const args of [[], ['--local']]) {
 
       assert.equal(deletes, 1);
       assert.equal(exitCode, 1);
-      const command = ['npx @vibe-cafe/vibe-usage reset', ...args].join(' ');
-      assert.ok(stderr.includes(`云端数据可能已经删除；请重新运行 \`${command}\``), stderr);
+      assert.match(stderr, /云端数据可能已经删除；请再运行一次刚才的 reset 命令/);
+      assert.doesNotMatch(stderr, /npx/, 'a copied command would drop VIBE_USAGE_DEV and reset the other account');
       assert.equal(calls.resynced, 0);
       assert.equal(Object.keys(loadState().buckets).length, 1);
     } finally {
