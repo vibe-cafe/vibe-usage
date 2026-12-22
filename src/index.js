@@ -71,7 +71,7 @@ async function showStatus() {
       if (summary) console.log(warn('  ' + id + ' ' + summary));
     }
     if (entries[0]?.failure?.code === 'proxy_unresolved') {
-      console.log(warn('最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传（下次自动重试；可在终端把 HTTPS_PROXY 设成 http:// 代理地址）'));
+      console.log(warn('最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传（下次自动重试；可在终端把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:// 代理地址）'));
     }
     if (config.codexExtraHome) {
       console.log(`  Extra Codex Home: ${config.codexExtraHome}`);

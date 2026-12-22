@@ -159,7 +159,7 @@ function envProxyServerBlock(url) {
   }
   const block = isLoopback(target.hostname) ? null : envProxyBlockFor([target.href]);
   if (!block) return null;
-  const hint = '请把 HTTPS_PROXY 改成 http:// 代理地址';
+  const hint = '请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:// 代理地址';
   return Object.assign(new Error(`${block.cause}，没有连接服务器；${hint}`), {
     code: 'EPROXYUNRESOLVED', stop: 'environment', cause: block.cause, hint,
   });

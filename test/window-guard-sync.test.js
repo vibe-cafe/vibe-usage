@@ -99,6 +99,7 @@ async function fixture(t) {
     };
     if (url.pathname === '/api/usage/settings') {
       f.queries.push(url.search);
+      f.onSettings?.();
       return reply(f.settings, f.settingsStatus);
     }
     if (url.pathname !== '/api/usage/ingest') return reply({}, 404);
@@ -1382,6 +1383,30 @@ test('reset keeps the rebuild marker for an incomplete ledger even without a gua
   writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, '{');
   await resetLocal();
   assert.equal(loadState().rebuildMagpie, true);
+});
+
+test('a rebuild whose config was replaced meanwhile uploads nothing and keeps its marker (#266)', async t => {
+  const f = await fixture(t);
+  const source = 'pi-coding-agent';
+  piFiles(t)('call', start, 'call');
+  priorityLedger('pi');
+  const linked = { ...loadConfig(), magpieStartAt: undefined };
+  const other = { ...loadConfig(), apiKey: 'vbu_other', magpieStartAt: next };
+  // The delete is through; the re-link lands while the rebuild reads its settings.
+  f.onSettings = () => saveConfig(other);
+  await assert.rejects(resetLocal(), { code: 'CONFIG_CHANGED' });
+  assert.deepEqual(f.bodies, []);
+  assert.deepEqual(loadConfig(), other);
+  assert.equal(loadState().rebuildMagpie, true);
+  assert.equal(history().result, 'failed');
+  assert.equal(history().failure.code, 'config_changed');
+  // The account linked again: its next sync rebuilds with the served models.
+  f.onSettings = null;
+  saveConfig(linked);
+  await f.sync();
+  assert.deepEqual([...f.table.get(source + start).values()].map(row => row[1]), ['magpie/openai/actual-priority']);
+  assert.equal(loadConfig().magpieStartAt, 'none');
+  assert.equal(loadState().rebuildMagpie, undefined);
 });
 
 test('reset with only cached settings holds concrete Pi models until the tier cut is known', async t => {

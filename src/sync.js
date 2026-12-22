@@ -435,13 +435,19 @@ async function runSyncPasses({
   const rebuildMagpie = state.rebuildMagpie === true;
   let rebuildIncomplete = false;
   const guard = readWindowSettings(confirmedSettings, host);
-  // A Magpie cut counts only once it is in the file: one that could not be
-  // written is forgotten, and the next sync would upload the windows after it
-  // again under their original names.
-  if (guard?.valid && rebuildMagpie && config.magpieStartAt !== 'none'
-    && patchConfig(config.apiKey, { magpieStartAt: 'none' })) {
+  if (guard?.valid && rebuildMagpie && config.magpieStartAt !== 'none') {
     // The explicit DELETE rewound the server cuts. A working daemon must
     // not delay attribution of the immediate all-history rebuild.
+    if (!patchConfig(config.apiKey, { magpieStartAt: 'none' })) {
+      // Reset or linked to another account meanwhile (#266). Without the cut
+      // the whole history would go up under its original names, for good: stop
+      // and keep the rebuild for this account's next sync.
+      status.stop();
+      console.error(failure('同步期间配置被重置或换了账号，本次未上传；reset 后要补传的数据还没有上传，重新链接原账号后，下一次同步会自动补传'));
+      record.finish({ failure: { code: 'config_changed' } });
+      if (throws) throw Object.assign(new Error('config.json was reset or linked to another account during the sync'), { code: 'CONFIG_CHANGED' });
+      process.exit(1);
+    }
     config.magpieStartAt = 'none';
   }
   // Asked by both cut rules below, at most once per sync and only if one of
@@ -470,6 +476,9 @@ async function runSyncPasses({
     onPossible() {
       const startAt = chooseMagpieStartAt(state, { daemonInstalled: daemonInstalled(), surface });
       if (startAt !== undefined) {
+        // A cut counts only once it is in the file: one that could not be
+        // written is forgotten, and the next sync would upload the windows
+        // after it again under their original names (#266).
         if (!patchConfig(config.apiKey, { magpieStartAt: startAt })) return undefined;
         config.magpieStartAt = startAt;
         process.stderr.write(`${dim(`  Magpie: 已确定切点 ${startAt}，${startAt === 'none' ? '全部本地历史可还原模型' : '切点之前保持原名，之后的新用量可还原模型'}。`)}\n`);

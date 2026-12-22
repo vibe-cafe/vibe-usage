@@ -194,13 +194,13 @@ test('a proxy variable the CLI cannot follow (SOCKS4) stops requests to our serv
   const paused = await h.sync(socks4);
   assert.deepEqual(h.seen, nothing, 'not a single request');
   assert.equal(paused.code, 1);
-  assert.match(paused.stderr, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），本次未上传，下次自动重试；请把 HTTPS_PROXY 改成 http:\/\/ 代理地址/);
+  assert.match(paused.stderr, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），本次未上传，下次自动重试；请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:\/\/ 代理地址/);
   assert.equal(h.lastFailure(), 'proxy_unresolved');
   assert.equal(h.stateKeys(), 0, 'nothing committed');
 
   const summary = await h.cli(['summary'], socks4);
   assert.notEqual(summary.code, 0);
-  assert.match(`${summary.stdout}${summary.stderr}`, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），没有连接服务器；请把 HTTPS_PROXY 改成 http:\/\/ 代理地址/);
+  assert.match(`${summary.stdout}${summary.stderr}`, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），没有连接服务器；请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:\/\/ 代理地址/);
   const status = await h.cli(['status'], socks4);
   assert.match(status.stdout, /账号: 设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），没有连接服务器/);
   assert.match(status.stdout, /最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传/);
@@ -215,12 +215,49 @@ test('a proxy variable the CLI cannot follow (SOCKS4) stops requests to our serv
   assert.equal(h.received.length, 3, 'everything not sent before goes up, once');
   assert.deepEqual(h.seen.proxy, []);
 
-  // A proxy the CLI can follow carries it again, nothing sent twice.
+  // The remedy the line names works whatever ALL_PROXY says; HTTPS_PROXY alone leaves http to it.
+  h.clear();
+  const http = `http://${h.httpProxy}`;
+  const half = await h.sync({ ...direct, ALL_PROXY: `socks4://${h.socks}`, HTTPS_PROXY: http });
+  assert.equal(half.code, 1);
+  assert.deepEqual(h.seen, nothing);
+  const both = await h.sync({ ...direct, ALL_PROXY: `socks4://${h.socks}`, HTTPS_PROXY: http, HTTP_PROXY: http });
+  assert.equal(both.code, 0, both.stderr);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line.startsWith('http CONNECT ')), h.seen.proxy.join('\n'));
+
+  // A SOCKS5 proxy the CLI can follow carries it too, nothing sent twice.
   h.clear();
   const followed = await h.sync({ ...direct, HTTPS_PROXY: `socks5://${h.socks}` });
   assert.equal(followed.code, 0, followed.stderr);
   assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.length === h.seen.secure.length, h.seen.proxy.join('\n'));
   assert.equal(h.received.length, 3);
+});
+
+test('ALL_PROXY=socks:// without a version goes through a SOCKS5 proxy; one that speaks only SOCKS4 fails, never direct (#290)', async t => {
+  const h = await harness(t);
+  // Here a direct request would arrive: the server's name resolves to this machine.
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy_test', apiUrl: h.secureDirectBase, hostname: 'proxy-test' }));
+  // A SOCKS4 server answers anything but version 4 with "request rejected".
+  const received = [];
+  const socks4 = net.createServer(socket => {
+    socket.on('error', () => {});
+    socket.on('data', data => { received.push(...data); socket.end(Buffer.from([0, 91, 0, 0, 0, 0, 0, 0])); });
+  });
+  await new Promise(resolve => socks4.listen(0, '127.0.0.1', resolve));
+  t.after(() => socks4.close());
+  const failed = await h.sync({ NODE_OPTIONS: RESOLVE_SECURE_HOST, ALL_PROXY: `socks://127.0.0.1:${socks4.address().port}/` });
+  assert.equal(failed.code, 1);
+  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, 'not a single request');
+  assert.ok(received.length > 0 && received.length % 3 === 0, `${received}`);
+  assert.deepEqual([...new Set(received)].sort(), [0, 1, 5], 'only the SOCKS5 greeting, no host name');
+  assert.equal(h.lastFailure(), 'settings_unavailable');
+  assert.equal(h.stateKeys(), 0);
+
+  const followed = await h.sync({ NODE_OPTIONS: RESOLVE_SECURE_HOST, ALL_PROXY: `socks://${h.socks}/` });
+  assert.equal(followed.code, 0, followed.stderr);
+  assert.equal(h.received.length, 3);
+  assert.equal(h.seen.proxy.length, h.seen.secure.length);
+  assert.ok(h.seen.proxy.every(line => line === `socks5 ${new URL(h.secureDirectBase).host}`), h.seen.proxy.join('\n'));
 });
 
 test('a server on this machine is reached whatever the proxy variable says (#290)', async t => {

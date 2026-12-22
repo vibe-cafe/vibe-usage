@@ -32,7 +32,7 @@ import tls from 'node:tls';
 import zlib from 'node:zlib';
 import { Readable, pipeline } from 'node:stream';
 
-const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'socks5:': 1080, 'socks5h:': 1080 };
+const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'socks:': 1080, 'socks5:': 1080, 'socks5h:': 1080 };
 const CONNECT_TIMEOUT_MS = 10_000;
 // From the first byte to the proxy until the target's TLS is up: a proxy that
 // accepts but whose upstream is gone must fail the request, not hang it.
@@ -47,6 +47,9 @@ const proxyFailure = message => Object.assign(new Error(message), { code: 'EPROX
  * `{ kind: 'http' | 'https' | 'socks5', host, port, auth? }` for a proxy value,
  * or null for one this tunnel cannot speak (SOCKS4, anything unparseable). A
  * value without a scheme is an http:// proxy, as curl and Node read it.
+ * `socks://` without a version (GNOME writes it into `all_proxy`) is read as
+ * socks5h://, as npm's socks-proxy-agent does: a proxy that speaks only
+ * SOCKS4 then fails the handshake and with it the request, never direct (#290).
  */
 export function parseProxy(value) {
   const text = String(value || '').trim();
@@ -57,7 +60,7 @@ export function parseProxy(value) {
   } catch {
     return null;
   }
-  const kind = { 'http:': 'http', 'https:': 'https', 'socks5:': 'socks5', 'socks5h:': 'socks5' }[url.protocol];
+  const kind = { 'http:': 'http', 'https:': 'https', 'socks:': 'socks5', 'socks5:': 'socks5', 'socks5h:': 'socks5' }[url.protocol];
   if (!kind || !url.hostname) return null;
   const port = Number(url.port || DEFAULT_PORTS[url.protocol]);
   let auth;
