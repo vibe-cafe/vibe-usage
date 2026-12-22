@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -135,6 +135,91 @@ test('CLI source discover --json detects default and configured extra roots offl
   assert.equal(byId.get('codex')?.detected, true);
   assert.equal(byId.get('grok')?.detected, true);
   assert.equal(byId.get('claude-code')?.detected, false);
+});
+
+const KIRO_IDE_DIR = join({
+  darwin: join('Library', 'Application Support'),
+  win32: join('AppData', 'Roaming'),
+}[process.platform] ?? '.config', 'Kiro', 'User', 'globalStorage', 'kiro.kiroagent');
+const KIRO_CLI_DB = join({
+  darwin: join('Library', 'Application Support'),
+  win32: join('AppData', 'Roaming'),
+}[process.platform] ?? join('.local', 'share'), 'kiro-cli', 'data.sqlite3');
+const KIRO_V2_SESSION = join('.kiro', 'sessions', 'cli', 'classic.jsonl');
+const KIRO_V3_SESSION = join('.kiro', 'sessions', 'workspace', 'sess_native', 'messages.jsonl');
+
+function kiroHome(t, { dirs = [], files = [], env = {} }) {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-sources-kiro-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
+  for (const file of files) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), '');
+  }
+  const overrides = Object.fromEntries(Object.entries(env).map(([key, path]) => [key, join(root, path)]));
+  return { root, env: { ...isolatedEnv(root), ...overrides } };
+}
+
+function kiroDetected(env) {
+  const run = runCLI(['source', 'discover', '--json'], env);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stderr, '');
+  return JSON.parse(run.stdout).sources.find(item => item.id === 'kiro').detected;
+}
+
+for (const [name, detected, home] of [
+  ['v3 sessions only', true, { files: [KIRO_V3_SESSION] }],
+  ['v2 sessions only', true, { files: [KIRO_V2_SESSION] }],
+  ['the CLI database only', true, { files: [KIRO_CLI_DB] }],
+  ['the session archive only', true, { files: [join('.kiro_sessions', 'archived.json')] }],
+  ['the IDE only', true, { dirs: [KIRO_IDE_DIR] }],
+  // Like every other tool, an empty session directory counts.
+  ['a sessions directory without a session', true, { dirs: [join('.kiro', 'sessions')] }],
+  ['nothing', false, {}],
+  ['an empty ~/.kiro', false, { dirs: ['.kiro'] }],
+  ['only IDE steering files in ~/.kiro', false, { files: [join('.kiro', 'steering', 'product.md')] }],
+  ['KIRO_BASE_PATH', true, { dirs: ['ide'], env: { KIRO_BASE_PATH: 'ide' } }],
+  ['KIRO_USER_PATH', true, { dirs: ['user'], env: { KIRO_USER_PATH: 'user' } }],
+  ['KIRO_CLI_DB_PATH', true, { files: ['cli.sqlite3'], env: { KIRO_CLI_DB_PATH: 'cli.sqlite3' } }],
+  ['KIRO_SESSIONS_DIR', true, { dirs: ['archive'], env: { KIRO_SESSIONS_DIR: 'archive' } }],
+  ['KIRO_CLI_SESSIONS_DIR', true, { dirs: ['native'], env: { KIRO_CLI_SESSIONS_DIR: 'native' } }],
+  // An override replaces the default store in the parser, so also here.
+  ['overrides that point nowhere', false, {
+    dirs: [KIRO_IDE_DIR],
+    files: [KIRO_V3_SESSION, KIRO_CLI_DB, join('.kiro_sessions', 'archived.json')],
+    env: {
+      KIRO_USER_PATH: 'missing-user',
+      KIRO_CLI_DB_PATH: 'missing.sqlite3',
+      KIRO_SESSIONS_DIR: 'missing-archive',
+      KIRO_CLI_SESSIONS_DIR: 'missing-native',
+    },
+  }],
+]) {
+  test(`Kiro is ${detected ? 'detected' : 'not detected'} with ${name}`, t => {
+    assert.equal(kiroDetected(kiroHome(t, home).env), detected);
+  });
+}
+
+test('A Kiro store that cannot be read hides neither the others nor the tool list of status', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, t => {
+  const { root, env } = kiroHome(t, { files: [KIRO_CLI_DB] });
+  const locked = dirname(join(root, KIRO_CLI_DB));
+  chmodSync(locked, 0);
+  try {
+    assert.equal(kiroDetected(env), false);
+    const alone = runCLI(['status'], env);
+    assert.equal(alone.status, 0, alone.stderr);
+    assert.match(alone.stdout, /Kiro: not found\n[\s\S]*Devin: not found/);
+
+    mkdirSync(join(root, dirname(KIRO_V3_SESSION)), { recursive: true });
+    assert.equal(kiroDetected(env), true);
+    const beside = runCLI(['status'], env);
+    assert.equal(beside.status, 0, beside.stderr);
+    assert.match(beside.stdout, /Kiro: installed/);
+  } finally {
+    chmodSync(locked, 0o700);
+  }
 });
 
 test('runSource and CLI reject unknown subcommands and options', async t => {
