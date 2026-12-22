@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { COLLECTOR_VERSION, SURFACES, resolveSurface } from './client-meta.js';
 import { isWarningCode } from './warning-codes.js';
+import { windowReasons } from './window-guard.js';
 
 /**
  * Local record of the last 10 syncs, ~/.vibe-usage/sync-history.json
@@ -48,6 +49,11 @@ export const SYNC_FAILURE_CODES = Object.freeze({
   // Everything else was synced; Codex alone was not uploaded this run because
   // the server gave no answer about the machine's Ultrafast cut.
   codex_held: 'Codex 本次未上传（服务端没有答复 Ultrafast 档位起点）',
+  window_guard_held: '有暂未更新的时间段',
+  // A terminal or background run could not work out the system proxy's route
+  // to the server (PAC the system could not evaluate, automatic discovery,
+  // unreadable settings, Bun): nothing was sent, the next sync retries (#261).
+  proxy_unresolved: '按系统代理算不出发往服务器的线路，本次未上传',
   unexpected_error: '意外错误',
 });
 
@@ -73,6 +79,8 @@ function indexingRecord(indexing) {
 }
 
 const NETWORK_ERROR_CODES = new Set([
+  // EPROXY: the proxy itself failed the tunnel (proxy-tunnel.js).
+  'EPROXY',
   'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN',
   'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EPIPE',
 ]);
@@ -84,6 +92,7 @@ export function syncFailureFromError(err) {
   if (message === 'SETTINGS_UNAVAILABLE' || err?.code === 'SETTINGS_UNAVAILABLE') {
     return { code: 'settings_unavailable' };
   }
+  if (err?.code === 'EPROXYUNRESOLVED') return { code: 'proxy_unresolved' };
   const status = err?.statusCode;
   if (Number.isInteger(status) && status >= 100 && status <= 599) return { code: 'server_error', status };
   if (message.startsWith('Invalid JSON response')) return { code: 'invalid_response' };
@@ -246,6 +255,15 @@ export function beginSyncRecord({ surface: defaultSurface = 'cli', now = () => D
       item.warnings[key] = count(item.warnings[key]) + 1;
     },
 
+    noteWindow(source, status, code) {
+      if (finished || !['accepted', 'held', 'rejected', 'retainedHistory'].includes(status)) return;
+      const stats = tool(source).windowGuard ??= { accepted: 0, held: 0, rejected: 0, reasons: {} };
+      stats[status] = count(stats[status]) + 1;
+      if ((status === 'held' || status === 'rejected') && windowReasons.has(code)) {
+        stats.reasons[code] = count(stats.reasons[code]) + 1;
+      }
+    },
+
     /** Buckets the server soft-dropped because it does not know their source yet. */
     noteServerDropped(source, buckets) {
       if (finished || !count(buckets)) return;
@@ -299,7 +317,7 @@ function versionOrNull(value) {
   return typeof value === 'string' && VERSION_RE.test(value) ? value : null;
 }
 
-function sanitizeTool(raw) {
+function sanitizeTool(source, raw) {
   if (!raw || typeof raw !== 'object') return null;
   const tool = { buckets: count(raw.buckets), sessions: count(raw.sessions) };
   if (raw.skipped === true) tool.skipped = true;
@@ -313,7 +331,39 @@ function sanitizeTool(raw) {
     if (Object.keys(warnings).length > 0) tool.warnings = warnings;
   }
   if (count(raw.serverDropped) > 0) tool.serverDropped = count(raw.serverDropped);
+  const stats = raw.windowGuard;
+  if (stats && typeof stats === 'object') {
+    const reasons = {};
+    for (const code of windowReasons) if (count(stats.reasons?.[code])) reasons[code] = count(stats.reasons[code]);
+    tool.windowGuard = { accepted: count(stats.accepted), held: count(stats.held), rejected: count(stats.rejected), reasons };
+    if (source === 'antigravity' && count(stats.retainedHistory)) tool.windowGuard.retainedHistory = stats.retainedHistory;
+  }
   return tool;
+}
+
+const reasonLabels = {
+  row_regression: '同一行用量减少，云端保留原值', retained_rows: '云端仍有旧行，保留原值',
+  missing_base: '缺少已有记录，下次复核', snapshot_mismatch: '完整用量不一致，下次复核',
+  cut_changed: '起点已变，下次重新确认', privacy_changed: '项目名设置已变，下次重新确认',
+  reset_changed: '数据已重置，下次重新确认', enrollment_paused: '服务端暂停登记或写入',
+  ledger_pending: '等待 Magpie 账本配对', ledger_unavailable: '请检查 Magpie 账本是否可读',
+  indexing: '索引未完成，下次继续', incomplete_read: '本地数据读取不完整',
+  window_guard_required: '请升级采集器并重启后台服务', invalid_receipt: '未收到完整确认',
+  invalid_settings: '上传设置不可用', window_too_large: '时间段超出上传限制',
+  model_too_long: '模型名称过长', upload_failed: '上传未确认',
+  unsupported_window_guard_version: '服务端不支持此核对版本', invalid_window_guard: '服务端拒绝核对请求',
+  rule_mismatch: '归属规则不匹配', codex_ultrafast_cut: 'Ultrafast 起点不匹配',
+  invalid_window: '汇总数据无效', implausible: '用量超出合理范围', future_window: '时间超前',
+};
+
+export function retainedHistorySummary(stats) {
+  return stats?.retainedHistory ? `云端沿用原值的时间段 ${stats.retainedHistory} 个` : '';
+}
+
+export function windowSummary(stats) {
+  if (!stats || !(stats.held + stats.rejected)) return '';
+  const reasons = Object.entries(stats.reasons).map(([code, n]) => reasonLabels[code] + ' ' + n);
+  return '暂未更新的时间段 ' + (stats.held + stats.rejected) + ' 个（' + reasons.join('，') + '）';
 }
 
 export function sanitizeSyncEntry(raw) {
@@ -334,7 +384,7 @@ export function sanitizeSyncEntry(raw) {
   if (raw.tools && typeof raw.tools === 'object') {
     for (const [source, value] of Object.entries(raw.tools)) {
       if (!SOURCE_RE.test(source)) continue;
-      const tool = sanitizeTool(value);
+      const tool = sanitizeTool(source, value);
       if (tool) tools[source] = tool;
     }
   }

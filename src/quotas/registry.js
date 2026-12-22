@@ -10,6 +10,7 @@ import { fetchOpenCodeGoQuota, openCodeGoNetworkURLs } from './providers/opencod
 import { fetchZaiQuota, zaiNetworkURLs } from './providers/zai.js';
 import { FETCHABLE_QUOTA_PRODUCT_IDS, quotaEnvelope, quotaResult } from './schema.js';
 import { envProxyBlockFor } from '../env-proxy.js';
+import { vendorRoute } from '../system-route.js';
 import { EGRESS_GATED_PRODUCTS, egressPauseFor } from '../egress-check.js';
 
 // Providers whose own request carries the user's vendor credential. When the
@@ -25,6 +26,14 @@ const VENDOR_NETWORK_URLS = {
   'opencode-go': openCodeGoNetworkURLs,
   cursor: cursorQuotaNetworkURLs,
 };
+
+// Of those, the ones a terminal run sends by the system proxy here, through
+// the fetch handed to the provider (Kimi's login renewal included): its fixed
+// proxy and bypass list, or nothing where the route cannot be worked out
+// (`vendorRoute()`, #260, approved by the maintainer 2026-12-16). Cursor
+// routes its own requests (`cursorRoute()`); a desktop app's run keeps the
+// environment's proxy.
+const SYSTEM_ROUTED = new Set(['kimi-code', 'zcode', 'opencode-go']);
 
 const providers = new Map([
   ['kimi-code', fetchKimiCodeQuota],
@@ -129,14 +138,17 @@ export async function fetchQuotaProducts(ids, options = {}) {
   const environment = options.environment || process.env;
   const fetched = await Promise.all(unique.map(async id => {
     const urls = VENDOR_NETWORK_URLS[id]?.({ ...options, environment });
-    const block = !urls?.length ? null
-      : options.envProxyBlock !== undefined ? options.envProxyBlock
-      : envProxyBlockFor(urls, { env: environment });
-    if (block) {
+    const blockFor = options.envProxyBlock !== undefined ? () => options.envProxyBlock : envProxyBlockFor;
+    const route = !urls?.length ? {}
+      : SYSTEM_ROUTED.has(id) ? vendorRoute(urls, { env: environment, blockFor })
+      : { block: blockFor(urls, { env: environment }) };
+    if (route.block) {
       // Not a failure: nothing was sent. `unsupported` keeps the desktop apps
       // from offering a retry and the cache from answering in its place.
-      return quotaResult({ id, status: 'unsupported', pauseReason: 'proxyUnsupported', message: block.message });
+      return quotaResult({ id, status: 'unsupported', pauseReason: 'proxyUnsupported', message: route.block.message });
     }
+    // A fetch the caller passed in (tests) is kept.
+    const routed = route.fetch && options.fetchImpl === undefined ? { fetchImpl: route.fetch } : {};
     // A vendor that pauses when the egress is wrong: the provider calls this
     // right before it would make the vendor see the account
     // (`egress-check.js`), so a read that sends nothing checks nothing.
@@ -144,7 +156,7 @@ export async function fetchQuotaProducts(ids, options = {}) {
       egressGate: () => (options.egressPause || egressPauseFor)(id, { environment, now: options.now || new Date() }),
     } : {};
     try {
-      return await providers.get(id)({ ...options, ...gated });
+      return await providers.get(id)({ ...options, ...routed, ...gated });
     } catch {
       return quotaResult({ id, status: 'retryable_error', failureReason: 'internalError', message: 'Provider failed unexpectedly' });
     }

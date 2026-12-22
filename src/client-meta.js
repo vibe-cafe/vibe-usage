@@ -15,6 +15,9 @@ function cleanEnv(value, maxLength = 50) {
   return cleaned || null;
 }
 
+// Wire identity only. Keep the persisted hostname in local incremental keys.
+export const clientHostname = value => cleanEnv(value, 200) || 'unknown';
+
 /** Who started this run: a desktop app's VIBE_USAGE_SURFACE wins over the caller's default. */
 export function resolveSurface(defaultSurface = 'cli') {
   const requestedSurface = cleanEnv(process.env.VIBE_USAGE_SURFACE, 30);
@@ -59,7 +62,7 @@ export function createSyncClient({ defaultSurface = 'cli', hostname, codexUltraf
     runtime,
     runtimeVersion,
     platform: process.platform,
-    hostname: cleanEnv(hostname, 200) || 'unknown',
+    hostname: clientHostname(hostname),
     syncId: randomUUID(),
     ...(codexUltrafastStartAt === undefined ? {} : { codexUltrafastStartAt }),
   };

@@ -8,6 +8,7 @@ import {
   createSessionAccumulator,
   extractSessions,
   finalizeSessionAccumulator,
+  roundToHalfHour,
   sessionAccumulatorIsOrdered,
 } from './aggregate.js';
 import { projectFromCwd, toCount } from './fs-utils.js';
@@ -725,7 +726,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   const startedAt = Date.now();
   const budget = workBudgetMs();
   const ctx = {
-    collectMagpie: !!magpie?.ledgerExists,
+    collectMagpie: !!(magpie?.ledgerExists || magpie?.ledgerWindowStarts),
     cacheEnabled: claudeCacheEnabled(),
     shouldStop: Number.isFinite(budget) ? () => Date.now() - startedAt >= budget : null,
     progressed: false,
@@ -767,8 +768,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   // because Claude Desktop Cowork adds a root per session and a key per root
   // combination would keep a full copy of the result for each of them.
   const snapshotKey = 'claude-code';
-  const magpieToken = magpieManifestToken(magpie);
-  const magpiePendingBefore = magpie?.pending?.length ?? 0;
+  const magpieToken = magpieManifestToken(magpie, snapshotKey);
   let manifestParts = null;
   if (
     parserCacheEnabled()
@@ -795,7 +795,7 @@ export async function parse({ extraRoots = [], magpie } = {}) {
     const manifest = hashManifest([...parts, `l2|${dirJsonStatToken(claudeCacheDir())}`]);
     const snap = loadSourceSnapshot(snapshotKey, CLAUDE_SNAPSHOT_ALGO, manifest);
     if (snap && Date.now() < snap.nextAuditAt
-      && magpieManifestToken(magpie) === magpieToken
+      && magpieManifestToken(magpie, snapshotKey) === magpieToken
       && Array.isArray(snap.buckets) && Array.isArray(snap.sessions)) {
       return { buckets: snap.buckets, sessions: snap.sessions };
     }
@@ -835,22 +835,40 @@ export async function parse({ extraRoots = [], magpie } = {}) {
 
   // Read the ledger after all transcript snapshots. A bridge match excludes
   // both tracks of the entire physical session, before cross-copy selection.
-  if (ctx.collectMagpie && parsedSessions.length) magpie.prepare();
+  if (ctx.collectMagpie && parsedSessions.length) await magpie.prepare();
+  // Bridge exclusion also covers sessions and pre-cut tokens. The upload
+  // window guard alone cannot protect those when evidence is incomplete.
+  let held = false;
+  const heldStarts = new Set();
   for (const parsed of parsedSessions) {
-    if (ctx.collectMagpie && magpie.isBridge(parsed.requestIds)) continue;
+    const bridge = ctx.collectMagpie && magpie.isBridge(parsed.requestIds);
+    if (bridge === null) {
+      held = true;
+      if (parsed.usageEntries) {
+        for (const entry of iterateUsageEntries(parsed.usageEntries)) {
+          heldStarts.add(roundToHalfHour(entry.timestamp).toISOString());
+        }
+      }
+    }
+    if (bridge !== false) continue;
     if (parsed.session) ctx.sessions.push(parsed.session);
     if (parsed.usageEntries) mergeUsageEntries(ctx, parsed.usageEntries);
   }
+  if (held) addWarning(ctx, 'Claude Code: Magpie 账本读取失败或末行不完整，暂缓上传无法核对桥接的会话，请检查账本和归档后重试。');
   const entries = [...iterateUsageEntries(ctx)];
 
   const result = {
-    buckets: aggregateToBuckets(ctx.collectMagpie ? magpie.attribute(entries, 'claude') : entries),
+    buckets: aggregateToBuckets(ctx.collectMagpie ? await magpie.attribute(entries, 'claude') : entries),
     sessions: ctx.sessions,
     ...(ctx.incomplete ? { skipped: true } : {}),
     ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),
   };
-  const magpieStable = !magpie || (!magpie.failed && (magpie.pending?.length ?? 0) === magpiePendingBefore);
-  if (manifestParts && magpieStable && !ctx.incomplete && ctx.warnings.length === 0) {
+  // addWarning marks the read skipped, preventing pruning and partial activity.
+  // A surviving session can still overwrite a shared token hash before the cut,
+  // even across projects when project names are hidden.
+  if (heldStarts.size) result.buckets = result.buckets.filter(b => !heldStarts.has(b.bucketStart));
+  if (manifestParts && magpieManifestToken(magpie, snapshotKey) === magpieToken
+    && !ctx.incomplete && ctx.warnings.length === 0) {
     const finalManifest = hashManifest([...manifestParts, `l2|${dirJsonStatToken(claudeCacheDir())}`]);
     saveSourceSnapshot(snapshotKey, CLAUDE_SNAPSHOT_ALGO, finalManifest, {
       nextAuditAt: ctx.nextAuditAt,

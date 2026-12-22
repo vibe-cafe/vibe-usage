@@ -209,7 +209,7 @@ export async function parsePiSessionJsonl({
     }),
   ];
   return {
-    buckets: aggregateToBuckets(magpie ? magpie.attribute(entries, source === 'pi-coding-agent' ? 'pi' : 'omp') : entries),
+    buckets: aggregateToBuckets(magpie ? await magpie.attribute(entries, source === 'pi-coding-agent' ? 'pi' : 'omp') : entries),
     sessions: extractSessions(events),
     ...(ctx.incomplete ? { skipped: true } : {}),
     ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),

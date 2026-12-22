@@ -20,6 +20,10 @@ export function roundToHalfHour(date) {
 const MODEL_MAX_LENGTH = 100;
 const PROJECT_MAX_LENGTH = 200;
 
+// The archive migration guard must compare exactly the names we aggregate.
+export const bucketModel = model => String(model || 'unknown').slice(0, MODEL_MAX_LENGTH);
+export const bucketProject = project => String(project || 'unknown').slice(0, PROJECT_MAX_LENGTH);
+
 // Server token columns are bigint — a single fractional/NaN value aborts the
 // whole INSERT chunk with 22P02, taking every other tool's rows in the batch
 // down with it.
@@ -33,8 +37,8 @@ export function aggregateToBuckets(entries) {
   const map = new Map();
 
   for (const e of entries) {
-    const model = String(e.model || 'unknown').slice(0, MODEL_MAX_LENGTH);
-    const project = String(e.project || 'unknown').slice(0, PROJECT_MAX_LENGTH);
+    const model = bucketModel(e.model);
+    const project = bucketProject(e.project);
     const bucketStart = roundToHalfHour(e.timestamp).toISOString();
     const key = `${e.source}|${model}|${project}|${e.hostname || ''}|${bucketStart}`;
 
@@ -279,20 +283,25 @@ function closeRun(accumulator) {
 
 export function accumulateSessionEvent(accumulator, event) {
   const timestampMs = event.timestamp.getTime();
+  const timingOnly = event.timingOnly === true;
   if (accumulator.lastTimestampMs !== null && timestampMs < accumulator.lastTimestampMs) {
     accumulator.ordered = false;
   }
   const previousMs = accumulator.lastTimestampMs;
-  if (accumulator.first === null) accumulator.first = event;
-  accumulator.last = event;
+  if (!timingOnly && accumulator.first === null) accumulator.first = event;
+  if (!timingOnly) {
+    accumulator.last = event;
+    accumulator.messageCount++;
+  }
   accumulator.lastTimestampMs = timestampMs;
-  accumulator.messageCount++;
 
   if (event.role === 'user') {
     if (accumulator.replyMode === 'runs') closeRun(accumulator);
     accumulator.lastUserMs = timestampMs;
-    accumulator.userMessageCount++;
-    accumulator.userPromptHours[event.timestamp.getUTCHours()]++;
+    if (!timingOnly) {
+      accumulator.userMessageCount++;
+      accumulator.userPromptHours[event.timestamp.getUTCHours()]++;
+    }
     return;
   }
   if (accumulator.replyMode === 'runs') {

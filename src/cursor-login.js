@@ -28,8 +28,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import { chosenProxies, envProxyBlockFor } from './env-proxy.js';
-import { proxyFetch } from './proxy-tunnel.js';
-import { systemProxyConfigFor, systemProxyConfigured, systemProxyRoute, systemProxyRouteFor, systemProxySettings } from './system-proxy.js';
+import { systemProxyConfigured, systemProxySettings } from './system-proxy.js';
+import { followSystemProxy, isDesktopAppRun } from './system-route.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -100,8 +100,8 @@ const systemProxyBlock = (reason, message, cause) => Object.freeze({
 });
 const SYSTEM_PROXY_BLOCKS = Object.freeze({
   pac: systemProxyBlock('systemProxyPac',
-    'The system proxy uses a PAC script, which only the system can evaluate',
-    '系统代理用的是 PAC 脚本，命令行算不出 Cursor 该走哪条线'),
+    'The system proxy uses a PAC script the system could not evaluate (unreachable or broken)',
+    '系统代理用的是 PAC 脚本，系统这次没算出 Cursor 该走哪条线（PAC 读不到或写坏）'),
   autoDiscovery: systemProxyBlock('systemProxyAutoDiscovery',
     'The system proxy is set to automatic discovery, which only the system can evaluate',
     '系统代理开了自动发现，命令行算不出 Cursor 该走哪条线'),
@@ -142,11 +142,12 @@ const SYSTEM_PROXY_BLOCKS = Object.freeze({
  * again on every call and follows a fixed one -- the scheme's proxy and the
  * bypass list as the system reads them; on macOS the settings the system
  * itself picks for each host, per-domain ones (a VPN's) included -- through
- * `proxy-tunnel.js`. PAC, automatic discovery, unreadable settings, a bypass
- * list that may or may not cover one of these hosts, or settings that cannot
- * be told apart stop the requests; so does a fixed proxy under Bun, which cannot host
- * the tunnel. No system proxy: direct, the user's network as it is (TUN, a
- * router).
+ * `proxy-tunnel.js`. A PAC script is evaluated by the system (`pac.js`, #261)
+ * and its first answer followed; a PAC the system gives no answer for,
+ * automatic discovery, unreadable settings, a bypass list that may or may not
+ * cover one of these hosts, or settings that cannot be told apart stop the
+ * requests; so does a proxied route under Bun, which cannot host the tunnel.
+ * No system proxy: direct, the user's network as it is (TUN, a router).
  */
 export function cursorRoute(urls, {
   env = process.env, signIn, blockFor = envProxyBlockFor,
@@ -154,28 +155,14 @@ export function cursorRoute(urls, {
 } = {}) {
   const block = blockFor(urls, { env });
   if (block) return { block };
-  if (signIn === 'provided' || /-app$/.test(env.VIBE_USAGE_SURFACE?.trim() || '')) {
+  if (signIn === 'provided' || isDesktopAppRun(env)) {
     return signIn === 'stored' && !chosenProxies(env).https && systemProxyConfigured({ env }) ? { block: APP_SYSTEM_PROXY_BLOCK } : {};
   }
-  if (chosenProxies(env).https) return {};
-  const settings = systemProxy({ env });
-  if (urls.every(url => systemProxyConfigFor(url, settings).kind === 'none')) return {};
-  const routes = urls.map(url => systemProxyRoute(url, settings));
-  const stop = routes.find(({ route }) => route === 'stop');
-  if (stop) return { block: SYSTEM_PROXY_BLOCKS[stop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable };
-  if (versions.bun) return routes.every(({ route }) => route === 'direct') ? {} : { block: SYSTEM_PROXY_BLOCKS.bun };
-  // Each hop, redirects included, is routed again; one whose route cannot be
-  // worked out fails instead of choosing one.
-  return {
-    fetch: proxyFetch({
-      route: (scheme, host) => {
-        const hop = systemProxyRouteFor(scheme, host, settings);
-        if (hop.route === 'stop') throw new Error((SYSTEM_PROXY_BLOCKS[hop.reason] ?? SYSTEM_PROXY_BLOCKS.unreadable).message);
-        return hop.route === 'proxy' ? hop.proxy : null;
-      },
-    }),
-    proxied: url => systemProxyRoute(url, settings).route === 'proxy',
-  };
+  // The part shared with the other vendors' quota reads (system-route.js).
+  const route = followSystemProxy(urls, {
+    env, systemProxy, versions, stopError: stop => new Error(SYSTEM_PROXY_BLOCKS[stop].message),
+  });
+  return route.stop ? { block: SYSTEM_PROXY_BLOCKS[route.stop] } : route;
 }
 
 // --- Tokens -----------------------------------------------------------------

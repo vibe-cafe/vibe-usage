@@ -2,7 +2,7 @@ import { normalizeUsageRecord } from './codex-usage-record.js';
 import {
   closeSync,
   createReadStream,
-  existsSync,
+  lstatSync,
   openSync,
   readSync,
   readdirSync,
@@ -23,6 +23,7 @@ import {
   modelTimeFields,
   replySpan,
   restoreModelTime,
+  roundToHalfHour,
   serializeModelTime,
 } from './aggregate.js';
 import { mergeCindyHarnessUsage, readCindyHarnessUsage } from './cindy-ledger.js';
@@ -110,9 +111,8 @@ function isCompressedRollout(filePath) {
  * where no plain sibling exists, compressed `.jsonl.zst`.
  * Codex CLI stores sessions as: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
  */
-function findRolloutFiles(dir, strict = false) {
+function findRolloutFiles(dir, strict, discovery, root = true) {
   const results = [];
-  if (!existsSync(dir)) return results;
   try {
     const names = new Set();
     const entries = readdirSync(dir, { withFileTypes: true });
@@ -120,7 +120,7 @@ function findRolloutFiles(dir, strict = false) {
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        for (const nested of findRolloutFiles(fullPath, strict)) results.push(nested);
+        for (const nested of findRolloutFiles(fullPath, strict, discovery, false)) results.push(nested);
       } else if (entry.name.endsWith('.jsonl')) {
         results.push(fullPath);
       } else if (isCompressedRollout(entry.name)
@@ -129,9 +129,12 @@ function findRolloutFiles(dir, strict = false) {
       }
     }
   } catch (err) {
+    // The two top-level session directories are optional. A directory we
+    // just listed disappearing, or a permission error, leaves a partial view.
+    if (root && err?.code === 'ENOENT') return results;
     if (strict && err?.code !== 'ENOENT') throw err;
-    // Default roots are best-effort; configured roots must never look empty
-    // merely because a directory became unreadable between syncs.
+    // A directory's mtime says nothing about appends to its children.
+    discovery.readFailedThroughMs = Infinity;
   }
   return results;
 }
@@ -185,6 +188,7 @@ function readLines(filePath, snapshotSize, start = 0, { head = false } = {}) {
   }
   const lines = jsonlLines(input);
   lines.close = () => input.destroy();
+  if (head) lines.buffered = () => input.bytesRead === snapshotSize;
   if (decoded) lines.decodedBytes = () => decoded.bytes;
   return lines;
 }
@@ -274,16 +278,21 @@ function extractParentThreadId(meta) {
  * discovery pass lets ordinary sessions skip the old full-file index pass;
  * only forks, sub-agents, and parents referenced by them need replay indexes.
  */
-async function readSessionHeader(filePath, snapshotSize) {
+async function readSessionHeader(filePath, snapshotSize, coverage = null) {
   const lines = readLines(filePath, snapshotSize, 0, { head: true });
+  let header;
+  let latest = NO_TOKEN_TIME;
   try {
     for await (const line of lines) {
-      if (!line.trim()) continue;
+      if (header && !possibleTokenLine(line)) continue;
       try {
         const obj = normalizeUsageRecord(JSON.parse(line));
-        if (obj.type !== 'session_meta' || !obj.payload) continue;
+        if (header || obj.type !== 'session_meta' || !obj.payload) {
+          if (coverage) latest = Math.max(latest, tokenTime(obj));
+          continue;
+        }
         const meta = obj.payload;
-        return {
+        header = {
           sessionId: meta.id || null,
           forkedFromId: meta.forked_from_id || null,
           parentThreadId: extractParentThreadId(meta),
@@ -292,14 +301,18 @@ async function readSessionHeader(filePath, snapshotSize) {
           sessionStartedAtMs: timestampMs(meta.timestamp) ?? timestampMs(obj.timestamp),
           isSubagent: isSubagentMeta(meta),
         };
+        // Only finish a small Magpie rollout already in the header buffer.
+        // Never probe a compressed frame or read another chunk for this.
+        if (!coverage || header.modelProvider !== 'magpie' || !lines.buffered()) return header;
       } catch {
         continue;
       }
     }
+    if (coverage && header && lines.buffered()) coverage.tokenThroughMs = latest;
   } finally {
     lines.close();
   }
-  return {
+  return header ?? {
     sessionId: null,
     forkedFromId: null,
     parentThreadId: null,
@@ -309,15 +322,47 @@ async function readSessionHeader(filePath, snapshotSize) {
   };
 }
 
+// An escaped JSON string can spell either token kind. Include every raw
+// token event, even one that the final replay/dedup pass may discard.
+function possibleTokenLine(line) {
+  return line.includes('token_count') || line.includes('token_usage_record') || line.includes('\\u');
+}
+
+function tokenTime(obj) {
+  return obj?.type === 'event_msg' && obj.payload?.type === 'token_count'
+    ? timestampMs(obj.timestamp) ?? -Infinity : -Infinity;
+}
+
+// Earlier than every valid Date. Unlike -Infinity, this survives JSON so
+// an empty pending file stays proven empty on the next indexing pass.
+const NO_TOKEN_TIME = Number.MIN_SAFE_INTEGER;
+
+function tokenBound(file, index, needsIndex) {
+  if (Number.isFinite(file.cache?.tokenThroughMs)) return file.cache.tokenThroughMs;
+  if (file.tokenThroughMs != null) return file.tokenThroughMs;
+  if (!needsIndex && file.magpieThroughMs != null) return file.magpieThroughMs;
+  // A former replay parent can still have a matching index in memory
+  // even when this run only needed its header.
+  if (!needsIndex) index = file.cache?.index;
+  if (!Array.isArray(index?.tokenTimes) || index.rawTokenCount !== index.tokenTimes.length) return;
+  if (!index.rawTokenCount) return -Infinity;
+  // Replay timestamps advance monotonically, so the last bounds even
+  // copied events that were moved forward to the fork time.
+  const last = index.tokenTimes.at(-1);
+  return Number.isFinite(last) ? last : undefined;
+}
+
 function cacheData(cache, changes = {}) {
   // A compressed rollout's proven plain twin (see indexFromCompressedCopy()).
   const copyOf = changes.copyOf ?? cache?.copyOf ?? null;
+  const through = changes.tokenThroughMs ?? cache?.tokenThroughMs;
   return {
     header: changes.header ?? cache?.header ?? null,
     index: changes.index ?? cache?.index ?? null,
     result: changes.result ?? cache?.result ?? null,
     lastAuditedAt: changes.lastAuditedAt ?? cache?.lastAuditedAt ?? null,
     ...(copyOf ? { copyOf } : {}),
+    ...(Number.isFinite(through) && !changes.result && !changes.index ? { tokenThroughMs: through } : {}),
   };
 }
 
@@ -809,16 +854,15 @@ function manifestRecord(cache, signature, src, boundaryParent, filePath, withDig
 /**
  * Whether a manifest record stands for what the lookup would find for this
  * exact file state. This version's: a summary, or (a file) a header and an
- * index -- startingCache() stops at either. An older version's: only a whole
- * version-6 entry (olderEntryRecordable()), under the same rules olderEntryFor()
- * applies; a version-5 entry is never served from the manifest.
+ * index -- startingCache() stops at either. An older version's record must
+ * contain a complete native-only v9 result, as in olderEntryFor().
  */
 function manifestRecordUsable(record, signature, cacheOptions, ultrafastStartMs, { group = false } = {}) {
   if (!record || !signatureMatches(record.signature, signature)) return false;
   if (record.src === CODEX_PARSER_ALGORITHM_VERSION) {
     return !!record.result || (!group && !!record.header && !!record.index);
   }
-  return !!record.result && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
+  return record.result?.magpieEntries?.length === 0 && olderEntryRecordable(record.src) && olderSummaryAccepted(record.src, cacheOptions)
     && summaryMatchesCut(record.result, ultrafastStartMs);
 }
 
@@ -887,6 +931,9 @@ const BACKLOG_SHARE = 2 / 3;
 // Codex writes it when it compresses an old conversation, so its mtime is that
 // day, not the conversation's.
 const RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+// Codex Desktop's MIN_ROLLOUT_AGE. A .zst written today can only contain
+// calls from a rollout that was already idle for a week.
+const COMPRESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * The order in which a run reads sessions. `recent`: the keys of sessions with
@@ -1267,6 +1314,7 @@ async function parseSessionFile(filePath, snapshotSize, fm, boundary, {
         // Keep raw attribution in both summary and append caches. The cut and
         // ledger are evaluated only after all cached/raw results are assembled.
         magpieEntries.push({ ...entry, magpie: { responseId: payload.response_id,
+          rawModel, toolTier: isUltrafast || model !== rawModel ? effectiveTier : null,
           counts: [usage.input_tokens || 0, usage.output_tokens || 0, cachedInput] } });
       } else if (isUltrafast && model !== 'unknown') ultrafastEntries.push(entry);
       else entries.push(entry);
@@ -1355,6 +1403,7 @@ function olderEntryFor(codexHome, filePath, signature, cacheOptions, ultrafastSt
   return {
     // Its summary may stand in only when it is exact under the cut.
     summary: older.entry?.result && summaryMatchesCut(older.entry.result, ultrafastStartMs) ? older.entry : null,
+    magpieThroughMs: older.magpieThroughMs,
     header: older.header,
     index: older.index,
     copyOf: older.copyOf,
@@ -1436,6 +1485,7 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (!older) return;
   // Its signature carries the device number it was written under (see storedDevs()).
   file.olderEntry = { signature: older.signature };
+  file.magpieThroughMs = older.magpieThroughMs;
   if (older.summary) {
     file.cache = older.summary;
     file.cacheSource = older.summary.algorithmVersion;
@@ -1447,7 +1497,20 @@ function startingCache(file, cacheOptions, ultrafastStartMs, manifest = null) {
   if (header || index) file.cache = { ...own, header, index, ...(copyOf ? { copyOf } : {}) };
 }
 
-function mergeFileResults(results, magpie, ultrafastStartMs = null) {
+// Without the parent's index, even a recent token can be copied history.
+// Use the unfiltered summary only to locate the affected windows. Index
+// tokenTimes are monotonic and can move a copied timestamp to the fork day.
+function unresolvedReplay(project, result) {
+  const bucketStarts = new Set();
+  for (const b of result.buckets) bucketStarts.add(b.bucketStart);
+  for (const b of result.ultrafastBuckets || []) bucketStarts.add(b.bucketStart);
+  for (const e of result.magpieEntries || []) bucketStarts.add(roundToHalfHour(e.timestamp).toISOString());
+  const session = result.sessions[0];
+  return { project, bucketStarts, sessionHash: session?.sessionHash,
+    activityStarts: (session?.activity || []).map(([start]) => start) };
+}
+
+async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
   const entries = [];
   const magpieEntries = [];
   const sessions = [];
@@ -1472,7 +1535,8 @@ function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  for (const entry of magpie ? magpie.attribute(magpieEntries, 'codex') : magpieEntries) entries.push(entry);
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs) : magpieEntries;
+  for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
 
@@ -1489,19 +1553,19 @@ function undecodableRollout(err, cacheStats) {
 }
 
 async function parseNativeCodex(options = {}) {
-  const discovery = { undecodable: 0 };
+  const discovery = { undecodable: 0, compressedThroughMs: -Infinity, readFailedThroughMs: -Infinity };
   const result = await parseCodexHomes(options, discovery);
-  if (discovery.undecodable === 0) return result;
-  // Node without node:zlib zstd (before 22.15): these rollouts stay unread as
-  // in every earlier release, and the rest of Codex still syncs. Said on every
-  // run, since the usage they hold is missing from the upload.
-  return {
-    ...result,
-    warnings: [
-      ...(result.warnings || []),
-      `codex: ${discovery.undecodable} 个压缩的旧对话（.jsonl.zst）没有统计：当前 Node ${process.version} 没有 zstd 解压，需要 Node 22.15 或更高版本`,
-    ],
-  };
+  const throughMs = Math.max(discovery.readFailedThroughMs, discovery.compressedThroughMs);
+  if (throughMs === -Infinity) return result;
+  result.incompleteThroughMs = throughMs;
+  result.warnings ??= [];
+  if (discovery.readFailedThroughMs !== -Infinity) {
+    result.warnings.push('codex: 部分会话读取失败，本次统计可能不完整，请检查文件权限后重试');
+  }
+  if (discovery.undecodable) {
+    result.warnings.push(`codex: ${discovery.undecodable} 个压缩的旧对话（.jsonl.zst）没有统计：当前 Node ${process.version} 没有 zstd 解压，请升级到 Node 22.15 或更高版本`);
+  }
+  return result;
 }
 
 /**
@@ -1616,7 +1680,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   }
 }
 
-async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt } = {}, discovery) {
+async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded } = {}, discovery) {
   // null: this machine has no Ultrafast cut, every window keeps the merged format.
   const ultrafastStartMs = codexUltrafastStartMs(codexUltrafastStartAt);
   let extraCodexHomePath = null;
@@ -1656,7 +1720,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   const dirs = codexHomes.flatMap(codexHome => (
     codexSessionDirs(codexHome).map(dir => ({ codexHome, dir, strict: strictHomes.has(codexHome) }))
   ));
-  if (!dirs.some(({ dir }) => existsSync(dir))) return { buckets: [], sessions: [] };
 
   // Without a Magpie ledger or cut, attribution leaves every entry unchanged,
   // so pre-#143 cache entries are still exact (see codex-cache.js). A context
@@ -1666,7 +1729,26 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       && magpie.ledgerExists === false && !magpie.failed),
   };
   const startedAt = Date.now();
+  const compressionCutoff = startedAt - COMPRESSION_AGE_MS;
+  const latestUsage = (compressed, mtimeMs) => {
+    if (!Number.isFinite(mtimeMs)) return Infinity;
+    return compressed ? Math.min(mtimeMs, compressionCutoff) : mtimeMs;
+  };
+  const noteReadFailure = throughMs => {
+    discovery.readFailedThroughMs = Math.max(discovery.readFailedThroughMs, throughMs);
+  };
+  // Apply the same bound whether access to a cold rollout fails at its
+  // header or at its usage (a cached header). Keep the existing full skip
+  // for configured roots, recent files and unreadable continuation groups.
+  const omitColdRollout = (file, err) => {
+    if (err?.code !== 'EACCES' || file.strict || file.members || magpie?.startAt === undefined) return false;
+    const throughMs = latestUsage(file.compressed, file.signature.mtimeMs);
+    if (throughMs > compressionCutoff) return false;
+    noteReadFailure(throughMs);
+    return true;
+  };
   const budget = workBudgetMs();
+  const budgetedGuard = Number.isFinite(budget) && magpie?.tierCuts?.has('codex');
   const overBudget = () => Date.now() - startedAt >= budget;
   const cacheStats = {
     headerHits: 0,
@@ -1680,12 +1762,12 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // One manifest per home, read once (see codex-cache.js); written back at the
   // end of the run when what it should hold changed (writeCodexManifests()).
   const manifests = new Map(codexHomes.map(codexHome => [codexHome, loadCodexManifest(codexHome)]));
-  const files = [];
+  let files = [];
   const canDecompress = zstdDecoderAvailable();
   for (const { codexHome, dir, strict } of dirs) {
     let filePaths;
     try {
-      filePaths = findRolloutFiles(dir, strict);
+      filePaths = findRolloutFiles(dir, strict, discovery);
     } catch {
       return {
         buckets: [], sessions: [], skipped: true,
@@ -1701,9 +1783,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         if (stat.size <= 0) continue;
         const compressed = isCompressedRollout(filePath);
         if (compressed && !canDecompress) {
-          // Exactly what every release before this one did with these files.
-          // Reported on every run (see parseNativeCodex()).
           discovery.undecodable++;
+          discovery.compressedThroughMs = Math.max(discovery.compressedThroughMs, latestUsage(compressed, stat.mtimeMs));
           continue;
         }
         const signature = fileSignature(stat);
@@ -1731,6 +1812,16 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${codexHome}`],
           };
         }
+        // A denied stat may still leave metadata for the directory entry.
+        // Never use a symlink's own mtime to bound the target's usage.
+        let throughMs = Infinity;
+        if (err?.code === 'EACCES') {
+          try {
+            const stat = lstatSync(listedPath);
+            if (stat.isFile()) throughMs = latestUsage(isCompressedRollout(listedPath), stat.mtimeMs);
+          } catch { /* unknown time range */ }
+        }
+        noteReadFailure(throughMs);
       }
     }
   }
@@ -1749,9 +1840,9 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     if (candidate) auditPaths.add(candidate.filePath);
   }
 
-  // Cheap discovery: cached headers require no rollout read. On a cold build,
-  // read only through the first session_meta so ordinary sessions can avoid
-  // the former all-files replay-index pass.
+  // Cached headers require no rollout read. On a cold build stop at the
+  // first session_meta, except for small snapshots that can supply a
+  // complete time bound on the same read.
   const candidatesById = new Map();
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -1762,11 +1853,13 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       cacheStats.headerHits++;
     } else {
       try {
-        file.header = await readSessionHeader(file.filePath, file.snapshotSize);
+        const coverage = budgetedGuard && !file.compressed && file.snapshotSize <= 64 * 1024 ? file : null;
+        file.header = await readSessionHeader(file.filePath, file.snapshotSize, coverage);
         cacheStats.filesRead++;
-        updateFileCache(file, { header: file.header });
+        updateFileCache(file, { header: file.header, tokenThroughMs: file.tokenThroughMs });
       } catch (err) {
         if (isZstdDecodeError(err)) return undecodableRollout(err);
+        if (omitColdRollout(file, err)) continue;
         // An unreadable header may hide another segment of a known session.
         // Never upload the remaining readable segment as its complete total.
         return {
@@ -1775,6 +1868,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
         };
       }
     }
+    if (file.header.modelProvider === 'magpie') magpie?.sources?.add('codex');
     if (file.header.sessionId) {
       if (!candidatesById.has(file.header.sessionId)) candidatesById.set(file.header.sessionId, []);
       candidatesById.get(file.header.sessionId).push(file);
@@ -1788,6 +1882,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     }
   }
 
+  const missingHeaders = discovery.undecodable > 0 || discovery.readFailedThroughMs !== -Infinity;
+  if (missingHeaders) files = files.filter(file => file.header);
   const duplicateIds = new Set(
     [...candidatesById].filter(([, candidates]) => candidates.length > 1).map(([id]) => id)
   );
@@ -1913,6 +2009,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   const groups = new Map();
   const groupLookups = new Map();
   const resultByFile = new Map();
+  const unresolvedReplays = new Map();
   const filesByPath = new Map(files.map(file => [file.filePath, file]));
   let auditGroupId = null;
   let pendingPaths = new Set();
@@ -2028,6 +2125,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
               warnings: [`codex: 额外根目录读取失败，已保留上次同步数据: ${file.codexHome}`],
             };
           }
+          noteReadFailure(latestUsage(file.compressed, file.signature.mtimeMs));
           indexDone.add(file.filePath);
           continue;
         }
@@ -2199,17 +2297,23 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
     };
     const usagePlace = file => (file.members ? physicalFiles.length + groupPosition(file.header.sessionId) : position(file));
     for (const file of first ? usageFiles : [...usageFiles].sort(byPriority(sessionKey, usagePlace))) {
-      if (resultByFile.has(file)) continue;
+      if (resultByFile.has(file) || unresolvedReplays.has(file)) continue;
       const fm = metaOf(file);
       if (fm.sessionId && sessionById.get(fm.sessionId)?.filePath !== file.filePath) continue;
 
-      if (needsIndex.has(file.filePath)) {
-        const parentId = fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null);
-        if (parentId && pendingIds.has(parentId)) {
-          leftOut(file);
-          continue;
-        }
+      const parentId = needsIndex.has(file.filePath)
+        ? (fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null))
+        : null;
+      if (parentId && pendingIds.has(parentId)) {
+        leftOut(file);
+        continue;
       }
+      const parent = parentId ? sessionById.get(parentId) : null;
+      // After pending parents are handled, a known header without an index
+      // means that parent's read failed. An unidentified file can only hide
+      // an unresolved parent. A genuinely absent parent alone is not a failure.
+      let holdReplay = magpie?.startAt !== undefined && parentId && !parent
+        && (missingHeaders || candidatesById.has(parentId));
       // The replay boundary of a fork or sub-agent whose parent session is known
       // needs both full indexes. Not when the manifest record (for exactly this
       // file state) says its summary was checked against exactly this parent
@@ -2219,10 +2323,6 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       // state: kept as written while it still matches under the current device
       // number (an older collector running alongside reads it too), recorded in
       // the current form once it matches only under an earlier one.
-      const parentId = needsIndex.has(file.filePath)
-        ? (fm.forkedFromId || (fm.isSubagent ? fm.parentThreadId : null))
-        : null;
-      const parent = parentId ? sessionById.get(parentId) : null;
       let parentState = parent ? replayParentState(parent) : null;
       let recordedState = null;
       const recorded = file.manifestRecord?.boundaryParent;
@@ -2251,12 +2351,18 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
             continue;
           }
           await ensureFullIndex(fm, file, cacheStats);
-          await ensureFullIndex(parent, parentFile, cacheStats);
-          // The state of the index actually used, which its entry may have
-          // changed since the manifest recorded it.
-          parentState = replayParentState(parent);
+          try {
+            await ensureFullIndex(parent, parentFile, cacheStats);
+            // The entry may have changed since the manifest recorded it.
+            parentState = replayParentState(parent);
+          } catch (err) {
+            if (!omitColdRollout(parentFile, err)) throw err;
+            holdReplay = true;
+            // Never stamp an unverified summary with the manifest's digest.
+            parentState = null;
+          }
         }
-        boundary = needsIndex.has(file.filePath)
+        boundary = !holdReplay && needsIndex.has(file.filePath)
           ? replayBoundary(fm, sessionById)
           : { rawTokenCount: 0, recordIndex: null };
         key = boundaryKey(boundary);
@@ -2288,6 +2394,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
           });
         } catch (err) {
           if (isZstdDecodeError(err)) return undecodableRollout(err, cacheStats);
+          if (omitColdRollout(file, err)) continue;
           throw err;
         }
         if (!file.members) cacheStats.filesRead++;
@@ -2311,14 +2418,16 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
       // Only now is the summary known to belong to this parent state: one left
       // for the next run above keeps the parent state its record already had.
       file.boundaryParent = parentState;
-      resultByFile.set(file, result);
+      if (holdReplay) unresolvedReplays.set(file, unresolvedReplay(fm.sessionProject, result));
+      else resultByFile.set(file, result);
     }
   }
 
   for (const id of duplicateIds) if (groups.has(id)) files.push(groups.get(id));
   // In the order one pass over every file produces them.
   const results = files.filter(file => resultByFile.has(file)).map(file => resultByFile.get(file));
-  const merged = { ...mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  if (unresolvedReplays.size) merged.unresolvedReplays = [...unresolvedReplays.values()];
   try {
     writeCodexManifests(manifests, files, pendingPaths.size === 0, referencedParentIds);
   } catch {
@@ -2328,10 +2437,22 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // Rollouts whose session waits for the next run, of all physical rollouts.
   const physical = files.filter(file => !file.members);
   const waiting = physical.filter(file => pendingPaths.has(file.filePath)
-    || (file.header?.sessionId && pendingIds.has(file.header.sessionId))).length;
+    || (file.header?.sessionId && pendingIds.has(file.header.sessionId)));
+  // A candidate cut alone doesn't make native Codex a participant.
+  if (budgetedGuard && (codexGuarded || magpie.sources?.has('codex'))) {
+    let latest = -Infinity;
+    for (const file of waiting) {
+      // Without exact times, use #282's upper bound for each unread
+      // physical member. It still counts as pending, including in groups.
+      const bound = tokenBound(file, indexMeta.get(file.filePath), needsIndex.has(file.filePath));
+      latest = Math.max(latest, bound ?? latestUsage(file.compressed, file.signature.mtimeMs));
+      if (latest === Infinity) break;
+    }
+    merged.windowCoverage = { completeAfterMs: waiting.length ? latest : Infinity };
+  }
   return {
     ...merged,
-    indexing: { phase: pendingPhase, completed: physical.length - waiting, total: physical.length },
+    indexing: { phase: pendingPhase, completed: physical.length - waiting.length, total: physical.length },
   };
 }
 

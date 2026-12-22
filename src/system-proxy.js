@@ -1,5 +1,6 @@
 // The operating system's proxy settings, for the requests the CLI makes with a
-// Cursor account (network-privacy principle rules 1 and 2, workspace
+// vendor account -- Cursor's (#218) and the Kimi, ZCode and OpenCode Go quota
+// reads (#260) -- (network-privacy principle rules 1 and 2, workspace
 // AGENTS.md). The CLI otherwise follows only the proxy its environment names
 // (`env-proxy.js`); the desktop apps turn the system proxy and PAC into those
 // variables, but a terminal or the background service gets none.
@@ -10,11 +11,16 @@
 //   unreadable. On macOS the system itself picks the settings for each host
 //   (`scutil --proxy <host>`, per-domain settings such as a VPN's included).
 //   `systemProxyRoute()` gives the route of one request. `cursorRoute()`
-//   (cursor-login.js) sends Cursor's requests through a fixed proxy with
-//   `proxy-tunnel.js` and pauses them for the rest: only the system can
-//   evaluate a PAC script.
+//   (cursor-login.js) and `vendorRoute()` (system-route.js, the three quota
+//   reads) send those requests through a fixed proxy with `proxy-tunnel.js`
+//   and pause them for the rest. A PAC script is evaluated by the system
+//   itself (`pac.js`, #261, approved 2026-12-16): its first answer is the
+//   route; where the system gives none, the request stops.
 // - `systemProxyConfigured()` (2026-11-25): is anything configured at all.
-//   Kept as it was for the desktop apps' paths, which are unchanged.
+//   Kept for the desktop apps' paths: a stored Cursor sign-in in an app's run,
+//   and older Mac apps' (before 0.8.1) Cursor quota, which then reads the web
+//   endpoint. It answers yes where the system cannot read its own settings
+//   (#265), as `systemProxySettings()` reads them as unreadable.
 //
 // Only read, never changed. A query that fails on macOS / Windows counts as
 // unreadable (when unsure, do not send). Not covered: Linux desktop proxy
@@ -26,11 +32,14 @@
 // settings cannot be read; `reg:<file>` that file read as the output of
 // `reg query` of the Internet Settings key; `scutil:<file>` that file read as
 // the output of `scutil --proxy <host>` for every host, `scutil:<directory>`
-// the file named after the host, else `default`.
+// the file named after the host, else `default`. With a `scutil` hook,
+// `VIBE_USAGE_SYSTEM_PROXY_STORE=<file>` is the recorded answer of
+// `show State:/Network/Global/Proxies` (#265; none: the store cannot be read).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import net from 'node:net';
+import { pacEvaluator } from './pac.js';
 
 const WINDOWS_SETTINGS_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WINDOWS_POLICY_KEY = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
@@ -46,24 +55,57 @@ function scutilProxy(run, host) {
 }
 
 /**
+ * Whether `scutil` can read the system's network configuration at all (#265,
+ * approved by the maintainer 2026-12-16), asked only after an empty answer.
+ * `scutil --proxy` prints an empty dictionary in two cases that must not be
+ * confused: a process that may not reach the configuration service
+ * (com.apple.SystemConfiguration.configd) -- Codex's default sandboxes run
+ * commands that way -- and a machine whose network service has no proxy entry
+ * at all (a full-tunnel VPN such as WireGuard, Tailscale or sing-box as the
+ * primary service; probably no network yet), where the system sends direct.
+ * Reading the global proxy key from the dynamic store tells them apart: the
+ * sandbox answers `Permission denied` (exit code 0), any other process a
+ * dictionary (read in full, `parseScutil()`) or `No such key`. Asked again
+ * after every empty answer, never kept. Only read.
+ */
+function storeAnswerReadable(text) {
+  const answer = String(text).trim();
+  if (/Permission denied/i.test(answer)) return false;
+  return answer === 'No such key' || parseScutil(answer) !== null;
+}
+
+function configStoreReadable(run) {
+  try {
+    return storeAnswerReadable(run('/usr/sbin/scutil', [],
+      { input: 'show State:/Network/Global/Proxies\n', encoding: 'utf8', timeout: 2000, stdio: ['pipe', 'pipe', 'ignore'] }));
+  } catch {
+    return false;
+  }
+}
+
+
+/**
  * macOS: the settings for each host, asked of the system when first needed
  * (`scutil --proxy <host>`, about 15 ms) and kept for this call's lifetime.
  */
-function byHost(answer) {
+function byHost(answer, readable, pac) {
   const answers = new Map();
   return {
     kind: 'byHost',
+    pac,
     lookup(host) {
-      if (!answers.has(host)) {
-        let config;
-        try {
-          config = fromScutilHost(answer(host), host);
-        } catch {
-          config = UNREADABLE;
-        }
-        answers.set(host, config);
+      if (answers.has(host)) return answers.get(host);
+      let config;
+      try {
+        config = fromScutilHost(answer(host), host, readable);
+      } catch {
+        config = UNREADABLE;
       }
-      return answers.get(host);
+      // "No proxy" read from an empty answer is asked again every time: at
+      // the start of a sync without network (a lid just opened, Wi-Fi not
+      // joined yet) it would otherwise outlive the proxy coming back.
+      if (config !== EMPTY_NONE) answers.set(host, config);
+      return config;
     },
   };
 }
@@ -88,7 +130,17 @@ function windowsInternetSettings(run, { strict = false } = {}) {
   return query(`${machineWide ? 'HKLM' : 'HKCU'}\\${WINDOWS_SETTINGS_KEY}`);
 }
 
-function testHook(env) {
+/** The test hook's recorded `show State:/Network/Global/Proxies`; none: the store cannot be read. */
+function hookedStoreReadable(env) {
+  const path = env.VIBE_USAGE_SYSTEM_PROXY_STORE?.trim();
+  try {
+    return Boolean(path) && storeAnswerReadable(readFileSync(path, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function testHook(env, pac) {
   const forced = env.VIBE_USAGE_SYSTEM_PROXY?.trim();
   if (forced === '0') return { settings: NONE };
   if (forced === '1') return { settings: UNREADABLE };
@@ -99,14 +151,17 @@ function testHook(env) {
     return { settings: byHost(host => {
       if (!statSync(path).isDirectory()) return readFileSync(path, 'utf8');
       return readFileSync(existsSync(join(path, host)) ? join(path, host) : join(path, 'default'), 'utf8');
-    }) };
+    }, () => hookedStoreReadable(env), pac) };
   }
   try {
-    return { settings: fromRegistry(readFileSync(file[2], 'utf8')) };
+    return { settings: withPac(fromRegistry(readFileSync(file[2], 'utf8')), pac) };
   } catch {
     return { settings: UNREADABLE };
   }
 }
+
+// A PAC setting comes with the evaluator of its settings (`pac.js`).
+const withPac = (settings, pac) => (settings.kind === 'pac' ? { ...settings, pac } : settings);
 
 /**
  * The system proxy for this user, as the system applies it:
@@ -115,17 +170,22 @@ function testHook(env) {
  *     -- `proxies` holds the proxy each scheme goes through (`http://host:port`
  *     for an HTTP CONNECT proxy, `socks5://host:port`), null where the system
  *     sends that scheme direct;
- *   { kind: 'pac' } | { kind: 'autoDiscovery' } | { kind: 'unreadable' } |
+ *   { kind: 'pac', url } -- the PAC script's address, evaluated by the system
+ *     (`pac` on the settings: `pacEvaluator()`; `systemProxyRouteFor()` asks it);
+ *   { kind: 'autoDiscovery' } | { kind: 'unreadable' } |
  *   { kind: 'unsure', reason } -- the settings that apply cannot be told.
  * On macOS: `{ kind: 'byHost' }`, the system answering per host;
- * `systemProxyConfigFor()` gives the settings for one URL either way.
+ * `systemProxyConfigFor()` gives the settings for one URL either way. The
+ * evaluator, like the answers, lives as long as the returned settings.
  */
-export function systemProxySettings({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
-  const forced = testHook(env);
+export function systemProxySettings({
+  platform = process.platform, env = process.env, run = execFileSync, pac = pacEvaluator({ platform, run, env }),
+} = {}) {
+  const forced = testHook(env, pac);
   if (forced) return forced.settings;
-  if (platform === 'darwin') return byHost(host => scutilProxy(run, host));
+  if (platform === 'darwin') return byHost(host => scutilProxy(run, host), () => configStoreReadable(run), pac);
   try {
-    if (platform === 'win32') return fromRegistry(windowsInternetSettings(run, { strict: true }));
+    if (platform === 'win32') return withPac(fromRegistry(windowsInternetSettings(run, { strict: true })), pac);
   } catch {
     return platform === 'darwin' || platform === 'win32' ? UNREADABLE : NONE;
   }
@@ -135,15 +195,19 @@ export function systemProxySettings({ platform = process.platform, env = process
 /**
  * Whether the operating system has a proxy or PAC configured at all
  * (2026-11-25). The desktop apps' paths still use it; terminal and background
- * runs use `systemProxySettings()`.
+ * runs use `systemProxySettings()`. When unsure it answers yes: a failed query,
+ * and on macOS an empty answer (#265, `isEmptyDictionary()`).
  */
 export function systemProxyConfigured({ platform = process.platform, env = process.env, run = execFileSync } = {}) {
   const forced = testHook(env);
   if (forced) return systemProxyConfigFor('https://cursor.com/', forced.settings).kind !== 'none';
   try {
     if (platform === 'darwin') {
+      const text = scutilProxy(run);
+      const root = parseScutil(text);
+      if (root && isEmptyDictionary(root)) return !configStoreReadable(run);
       return /\b(?:HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)\s*:\s*1\b/
-        .test(scutilProxy(run));
+        .test(text);
     }
     if (platform === 'win32') {
       const out = windowsInternetSettings(run);
@@ -206,6 +270,20 @@ function stringList(value) {
 }
 
 /**
+ * Whether `scutil` answered with an empty dictionary (#265): no proxy where the
+ * system can read its settings, unreadable where it cannot
+ * (`configStoreReadable()`). Only a dictionary without any key counts. A
+ * machine whose proxy settings were never touched answers without a single
+ * switch, only the defaults (`ExceptionsList` *.local, 169.254/16 and
+ * `FTPPassive`; macOS 26 on GitHub's runners), which is no proxy; missing
+ * switches read as off.
+ */
+const isEmptyDictionary = dict => Object.keys(dict).length === 0;
+// No proxy, read from an empty answer: never kept (`byHost()`).
+const EMPTY_NONE = Object.freeze({ kind: 'none' });
+const emptyAnswer = readable => (readable?.() ? EMPTY_NONE : UNREADABLE);
+
+/**
  * One macOS proxy dictionary. For an https URL macOS uses the secure web
  * proxy (HTTPS), else SOCKS, else none -- a web proxy (HTTP) alone leaves
  * https direct (measured, see the plan's appendix); for http the web proxy,
@@ -215,7 +293,10 @@ function macConfig(dict, bypass) {
   const flags = ['ProxyAutoConfig', 'ProxyAutoDiscovery', 'HTTP', 'HTTPS', 'SOCKS'].map(name => switchValue(dict[`${name}Enable`]));
   if (flags.includes(null)) return UNREADABLE;
   const [pac, discovery, ...fixedOn] = flags;
-  if (pac) return PAC;
+  if (pac) {
+    const url = typeof dict.ProxyAutoConfigURLString === 'string' ? dict.ProxyAutoConfigURLString.trim() : '';
+    return url ? { kind: 'pac', url } : PAC;
+  }
   if (discovery) return AUTO_DISCOVERY;
   const servers = {};
   for (const [i, name] of ['HTTP', 'HTTPS', 'SOCKS'].entries()) {
@@ -255,13 +336,15 @@ const anyEnabled = node => isDictionary(node)
  * host in its domain, else the primary network service's settings) and
  * prints `server = <host>`, then each matching dictionary as `proxy #n`.
  * Several that differ cannot be told apart; none at all ("No matching proxy
- * configurations") is unreadable. An answer without the `server` line is read
- * as `scutil --proxy` alone (`fromScutilTop()`).
+ * configurations") is unreadable; an empty one (`isEmptyDictionary()`) is no
+ * proxy only where the system can read its settings (`readable()`). An answer
+ * without the `server` line is read as `scutil --proxy` alone
+ * (`fromScutilTop()`).
  */
-function fromScutilHost(text, host) {
+function fromScutilHost(text, host, readable) {
   const answer = String(text);
   const header = answer.match(/^server = (.*)\r?\n/);
-  if (!header) return fromScutilTop(answer);
+  if (!header) return fromScutilTop(answer, readable);
   if (header[1].trim().toLowerCase() !== host) return UNREADABLE;
   const blocks = answer.slice(header[0].length).split(/^proxy #\d+\r?\n/m);
   if (blocks.shift().trim() || !blocks.length) return UNREADABLE;
@@ -269,21 +352,29 @@ function fromScutilHost(text, host) {
   for (const block of blocks) {
     const dict = parseScutil(block);
     if (!dict) return UNREADABLE;
-    configs.push(macConfig(dict, ownBypass(dict)));
+    if (isEmptyDictionary(dict)) {
+      const empty = emptyAnswer(readable);
+      if (empty === UNREADABLE) return UNREADABLE;
+      configs.push(empty);
+    } else {
+      configs.push(macConfig(dict, ownBypass(dict)));
+    }
   }
-  return configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))
-    ? configs[0] : { kind: 'unsure', reason: 'domainUnsure' };
+  if (!configs.every(config => JSON.stringify(config) === JSON.stringify(configs[0]))) return { kind: 'unsure', reason: 'domainUnsure' };
+  return configs.includes(EMPTY_NONE) ? EMPTY_NONE : configs[0];
 }
 
 /**
  * `scutil --proxy` alone: the primary network service's settings. Where it
  * still shows per-domain (`__SUPPLEMENTAL__`) or other per-interface or
  * per-service settings (`__SCOPED__`, `__SERVICES__`) that would proxy,
- * which of them applies to a host cannot be told from here.
+ * which of them applies to a host cannot be told from here. An empty answer is
+ * read as in `fromScutilHost()`.
  */
-function fromScutilTop(text) {
+function fromScutilTop(text, readable) {
   const root = parseScutil(text);
   if (!root) return UNREADABLE;
+  if (isEmptyDictionary(root)) return emptyAnswer(readable);
   const top = macConfig(root, ownBypass(root));
   if (anyEnabled(root.__SUPPLEMENTAL__)) return { kind: 'unsure', reason: 'domainUnsure' };
   const others = [...Object.values(isDictionary(root.__SCOPED__) ? root.__SCOPED__ : {}),
@@ -346,7 +437,8 @@ function windowsProxies(text) {
 function fromRegistry(text) {
   const values = registryValues(text);
   if (!values.size) return UNREADABLE;
-  if (values.get('autoconfigurl')?.data.trim()) return PAC;
+  const pacUrl = values.get('autoconfigurl')?.data.trim();
+  if (pacUrl) return { kind: 'pac', url: pacUrl };
   const enabled = values.get('proxyenable');
   if (!enabled) return NONE;
   if (enabled.type !== 'REG_DWORD') return UNREADABLE;
@@ -455,19 +547,30 @@ export function systemProxyConfigFor(url, settings) {
   return settings.kind === 'byHost' ? settings.lookup(hostOf(target.hostname)) : settings;
 }
 
+/** The URL a PAC script is asked about for a request to `host` (the path plays no part here). */
+function pacTarget(scheme, host) {
+  const name = hostOf(host);
+  return `${scheme}://${net.isIPv6(name) ? `[${name}]` : name}/`;
+}
+
 /**
  * The route a request for `scheme` (`https` / `http`) to `host` takes:
  *   { route: 'proxy', proxy } | { route: 'direct' } -- no proxy for its
- *     scheme, or its host surely on the bypass list;
+ *     scheme, its host surely on the bypass list, or the system's answer for
+ *     a PAC script;
  *   { route: 'stop', reason } -- the system's choice cannot be worked out:
- *     'pac', 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass list
- *     may or may not cover it), 'domainUnsure' / 'scopedUnsure' (which of
+ *     'pac' (the system gave no usable answer for the PAC script, or there is
+ *     no evaluator), 'autoDiscovery', 'unreadable', 'bypassUnsure' (the bypass
+ *     list may or may not cover it), 'domainUnsure' / 'scopedUnsure' (which of
  *     several settings applies cannot be told).
  */
 export function systemProxyRouteFor(scheme, host, settings) {
   const name = hostOf(host);
   const config = settings.kind === 'byHost' ? settings.lookup(name) : settings;
   if (config.kind === 'none') return { route: 'direct' };
+  if (config.kind === 'pac') {
+    return config.url && settings.pac ? settings.pac.route(config, pacTarget(scheme, name)) : { route: 'stop', reason: 'pac' };
+  }
   if (config.kind === 'unsure') return { route: 'stop', reason: config.reason };
   if (config.kind !== 'fixed') return { route: 'stop', reason: config.kind };
   const proxy = config.proxies[scheme];
@@ -477,14 +580,38 @@ export function systemProxyRouteFor(scheme, host, settings) {
   return bypass === 'maybe' ? { route: 'stop', reason: 'bypassUnsure' } : { route: 'proxy', proxy };
 }
 
-/** `systemProxyRouteFor()` for a URL; one that is not http(s) cannot be worked out. */
-export function systemProxyRoute(url, settings) {
+function schemeAndHost(url) {
   let target;
   try {
     target = new URL(url);
   } catch {
-    return { route: 'stop', reason: 'unreadable' };
+    return null;
   }
   const scheme = { 'https:': 'https', 'http:': 'http' }[target.protocol];
-  return scheme ? systemProxyRouteFor(scheme, target.hostname, settings) : { route: 'stop', reason: 'unreadable' };
+  return scheme ? { scheme, host: target.hostname } : null;
+}
+
+/** `systemProxyRouteFor()` for a URL; one that is not http(s) cannot be worked out. */
+export function systemProxyRoute(url, settings) {
+  const target = schemeAndHost(url);
+  return target ? systemProxyRouteFor(target.scheme, target.host, settings) : { route: 'stop', reason: 'unreadable' };
+}
+
+/**
+ * Asks the system about every URL of a decision that falls under a PAC script
+ * in one call per script, instead of one call per URL (`pac.js`; on Windows a
+ * call costs about 0.4 s). Routing afterwards uses the answers.
+ */
+export function prepareSystemProxy(urls, settings) {
+  if (!settings.pac) return;
+  const byScript = new Map();
+  for (const url of urls) {
+    const target = schemeAndHost(url);
+    if (!target) continue;
+    const config = settings.kind === 'byHost' ? settings.lookup(hostOf(target.host)) : settings;
+    if (config.kind !== 'pac' || !config.url) continue;
+    if (!byScript.has(config.url)) byScript.set(config.url, { config, targets: [] });
+    byScript.get(config.url).targets.push(pacTarget(target.scheme, target.host));
+  }
+  for (const { config, targets } of byScript.values()) settings.pac.prepare(config, targets);
 }

@@ -1,10 +1,72 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
 const require = createRequire(import.meta.url);
+
+const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
+
+/**
+ * True when `dbPath` is a WAL-mode database with no `-wal` companion file.
+ *
+ * SQLite needs to initialize the shared-memory wal-index when a clean WAL-mode
+ * database is opened read-only, which creates a zero-byte `-wal` and a `-shm`
+ * beside it. Opening another application's database that way modifies its
+ * directory and breaks the promise that reads leave the source untouched, so
+ * those databases are read through a disposable snapshot instead.
+ */
+function resolveDatabasePath(dbPath) {
+  try {
+    return realpathSync(dbPath);
+  } catch {
+    return dbPath;
+  }
+}
+
+function isWalWithoutWal(dbPath) {
+  const realPath = resolveDatabasePath(dbPath);
+  let fd;
+  try {
+    fd = openSync(realPath, 'r');
+    const header = Buffer.alloc(20);
+    if (readSync(fd, header, 0, 20, 0) < 20) return false;
+    if (header.toString('latin1', 0, 16) !== SQLITE_HEADER_MAGIC) return false;
+    const walMode = header[18] === 2 || header[19] === 2;
+    return walMode && !existsSync(`${realPath}-wal`);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function withDisposableSnapshot(dbPath, tempPrefix, fn) {
+  const snapshotDir = mkdtempSync(join(tmpdir(), tempPrefix || 'vibe-usage-sqlite-'));
+  const sourcePath = resolveDatabasePath(dbPath);
+  const queryPath = join(snapshotDir, basename(sourcePath));
+  try {
+    copyFileSync(sourcePath, queryPath);
+    for (const suffix of ['-shm', '-wal']) {
+      const companion = `${sourcePath}${suffix}`;
+      if (existsSync(companion)) copyFileSync(companion, `${queryPath}${suffix}`);
+    }
+    return fn(queryPath);
+  } finally {
+    rmSync(snapshotDir, { recursive: true, force: true });
+  }
+}
+
+function openWithNodeSqlite(dbPath, fn, readOnly) {
+  const db = openNodeSqlite(dbPath, readOnly);
+  if (!db) return { supported: false, value: undefined };
+  try {
+    return { supported: true, value: fn(db) };
+  } finally {
+    db.close();
+  }
+}
 
 /**
  * Run a SQL query against a SQLite database and return rows as plain objects
@@ -24,13 +86,14 @@ const require = createRequire(import.meta.url);
  * Allows callers to execute multiple queries (and read raw BLOBs) in one open.
  */
 export function withNodeSqlite(dbPath, fn, { readOnly = true } = {}) {
-  const db = openNodeSqlite(dbPath, readOnly);
-  if (!db) return { supported: false, value: undefined };
-  try {
-    return { supported: true, value: fn(db) };
-  } finally {
-    db.close();
+  if (readOnly && isWalWithoutWal(dbPath)) {
+    // A read-only open would leave an empty -wal/-shm beside the source;
+    // read a disposable writable snapshot instead.
+    if (!getNodeSqlite()?.DatabaseSync) return { supported: false, value: undefined };
+    return withDisposableSnapshot(dbPath, 'vibe-usage-sqlite-', (queryPath) =>
+      openWithNodeSqlite(queryPath, fn, false));
   }
+  return openWithNodeSqlite(dbPath, fn, readOnly);
 }
 
 /**
@@ -42,18 +105,8 @@ export function withNodeSqliteSnapshotOnLock(dbPath, fn, { tempPrefix = 'vibe-us
     return withNodeSqlite(dbPath, fn, { readOnly: true });
   } catch (err) {
     if (!isLockError(err)) throw err;
-    const snapshotDir = mkdtempSync(join(tmpdir(), tempPrefix));
-    const queryPath = join(snapshotDir, basename(dbPath));
-    try {
-      copyFileSync(dbPath, queryPath);
-      for (const suffix of ['-shm', '-wal']) {
-        const companion = `${dbPath}${suffix}`;
-        if (existsSync(companion)) copyFileSync(companion, `${queryPath}${suffix}`);
-      }
-      return withNodeSqlite(queryPath, fn, { readOnly: false });
-    } finally {
-      rmSync(snapshotDir, { recursive: true, force: true });
-    }
+    return withDisposableSnapshot(dbPath, tempPrefix, (queryPath) =>
+      withNodeSqlite(queryPath, fn, { readOnly: false }));
   }
 }
 
@@ -62,6 +115,11 @@ export function queryDbJson(
   sql,
   { timeout = 30000, maxBuffer = 100 * 1024 * 1024, readOnly = true } = {},
 ) {
+  if (readOnly && isWalWithoutWal(dbPath)) {
+    // Opening a clean WAL-mode database read-only would leave an empty -wal
+    // and -shm beside it. Query and clean up a disposable snapshot instead.
+    return querySnapshot(dbPath, sql, { opts: { timeout, maxBuffer } });
+  }
   const db = openNodeSqlite(dbPath, readOnly);
   if (db) {
     try {
@@ -70,7 +128,7 @@ export function queryDbJson(
       db.close();
     }
   }
-  return queryViaCli(dbPath, sql, { timeout, maxBuffer });
+  return queryViaCli(dbPath, sql, { timeout, maxBuffer, readOnly });
 }
 
 let nodeSqlite; // undefined = not tried, null = unavailable
@@ -119,8 +177,13 @@ function openNodeSqlite(dbPath, readOnly = true) {
   }
 }
 
-function queryViaCli(dbPath, sql, { timeout, maxBuffer }) {
-  const out = execFileSync('sqlite3', ['-json', dbPath, sql], {
+function queryViaCli(dbPath, sql, { timeout, maxBuffer, readOnly = true }) {
+  // Read-only by default: the CLI otherwise opens the source database
+  // read-write and can checkpoint or remove a WAL on close. Disposable
+  // snapshots pass readOnly: false because SQLite may need writable access to
+  // initialize WAL metadata on the temp copy.
+  const args = readOnly ? ['-readonly', '-json', dbPath, sql] : ['-json', dbPath, sql];
+  const out = execFileSync('sqlite3', args, {
     encoding: 'utf-8',
     maxBuffer,
     timeout,
@@ -172,18 +235,8 @@ export function isLockError(err) {
 }
 
 function querySnapshot(dbPath, sql, { tempPrefix, opts } = {}) {
-  const snapshotDir = mkdtempSync(join(tmpdir(), tempPrefix || 'vibe-usage-sqlite-'));
-  const queryPath = join(snapshotDir, basename(dbPath));
-  try {
-    copyFileSync(dbPath, queryPath);
-    for (const suffix of ['-shm', '-wal']) {
-      const companion = `${dbPath}${suffix}`;
-      if (existsSync(companion)) copyFileSync(companion, `${queryPath}${suffix}`);
-    }
-    return queryDbJson(queryPath, sql, { ...opts, readOnly: false });
-  } finally {
-    rmSync(snapshotDir, { recursive: true, force: true });
-  }
+  return withDisposableSnapshot(dbPath, tempPrefix || 'vibe-usage-sqlite-', (queryPath) =>
+    queryDbJson(queryPath, sql, { ...opts, readOnly: false }));
 }
 
 /**

@@ -17,8 +17,9 @@ import { kikiStartTime } from './kiki-migration.js';
 import { magpieStartTime } from './magpie-migration.js';
 import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
 import { setupEnvProxy } from './env-proxy.js';
+import { setupSystemProxy } from './system-route.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
-import { readSyncHistory } from './sync-history.js';
+import { readSyncHistory, retainedHistorySummary, windowSummary } from './sync-history.js';
 
 function printSmallHeader() {
   console.log();
@@ -58,6 +59,20 @@ async function showStatus() {
     console.log(`  API URL: ${currentApiUrl(config.apiUrl)}`);
     // 数据算在谁名下,是这里最该回答、以前偏偏答不出的一件事。
     await printBoundAccount(currentApiUrl(config.apiUrl), config.apiKey);
+    // The newest sync could not work out the system proxy's route to the
+    // server (#261): say so, it is why nothing new arrived.
+    const { entries } = readSyncHistory();
+    for (const { id, name } of TOOLS) {
+      const last = entries.find(e => e.tools[id] || (e.parsed && !e.pending.includes(id)));
+      const stats = last?.tools[id]?.windowGuard;
+      const retained = retainedHistorySummary(stats);
+      if (retained) console.log(dimText(`  ${name} · ${retained}`));
+      const summary = windowSummary(stats);
+      if (summary) console.log(warn('  ' + id + ' ' + summary));
+    }
+    if (entries[0]?.failure?.code === 'proxy_unresolved') {
+      console.log(warn('最近一次同步: 读不到系统代理的线路，本次未上传（下次自动重试；可在终端设置 HTTPS_PROXY）'));
+    }
     if (config.codexExtraHome) {
       console.log(`  Extra Codex Home: ${config.codexExtraHome}`);
     }
@@ -164,6 +179,10 @@ async function printBoundAccount(apiUrl, apiKey) {
   } catch (err) {
     if (err.message === 'UNAUTHORIZED') {
       console.log(warn('账号: Key 已失效,请重新运行 `npx @vibe-cafe/vibe-usage init`'));
+      return;
+    }
+    if (err.code === 'EPROXYUNRESOLVED') {
+      console.log(warn(`账号: ${err.message}`));
       return;
     }
     console.log(dimText('  账号: 读取失败'));
@@ -400,6 +419,7 @@ const FULL_HELP = `
     ${BARE} status       Show config and detected tools
     ${BARE} doctor       Diagnostic report to paste when asking for help (fixed fields and codes only)
     ${BARE} doctor --json  Same report as versioned JSON (schemaVersion 1) for the desktop apps
+    ${BARE} source discover --json  Detect usage sources locally
     ${BARE} quota discover --json  Detect subscription-quota products locally
     ${BARE} quota fetch --product <id> --json  Fetch only selected subscription quotas
     ${BARE} login cursor  Sign in to Cursor for Vibe Usage (as Cursor's CLI; used only to read usage)
@@ -420,6 +440,9 @@ export async function run(rawArgs) {
   // Before anything can reach the network: follow the environment's proxy,
   // or remember why requests carrying a vendor account must not be sent.
   setupEnvProxy();
+  // Without proxy variables, a terminal or the background service follows the
+  // system proxy for every other request, our server's first (#261).
+  setupSystemProxy();
   // --key and --manual-key both mean "skip device flow, take this vbu_ key".
   // --manual-key is the documented name; --key is kept as a legacy alias so
   // existing scripts/docs don't break when device flow becomes the default.
@@ -484,6 +507,16 @@ export async function run(rawArgs) {
     case 'summary': {
       const { runSummary } = await import('./summary.js');
       await runSummary(args.slice(1));
+      break;
+    }
+    case 'source': {
+      const { runSource } = await import('./sources.js');
+      try {
+        await runSource(args.slice(1));
+      } catch (error) {
+        console.error(error?.message || String(error));
+        process.exitCode = 1;
+      }
       break;
     }
     case 'quota': {

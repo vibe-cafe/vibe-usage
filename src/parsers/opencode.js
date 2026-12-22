@@ -137,9 +137,8 @@ export async function parse({ extraRoots = [], magpie } = {}) {
   // L1 whole-source snapshot fast path for SQLite-backed OpenCode stores.
   // Checks main .db + -wal stat signatures (store paths are in the manifest;
   // one snapshot per source). Off on a machine with a Magpie ledger.
-  const magpieToken = parserCacheEnabled() ? magpieManifestToken(magpie) : null;
-  const magpiePendingBefore = magpie?.pending?.length ?? 0;
   const snapshotKey = 'opencode';
+  const magpieToken = parserCacheEnabled() ? magpieManifestToken(magpie, snapshotKey) : null;
   let manifest = null;
   if (warnings.length === 0 && stores.length > 0 && magpieToken && stores.every(s => s.kind === 'sqlite')) {
     const parts = [magpieToken];
@@ -153,9 +152,11 @@ export async function parse({ extraRoots = [], magpie } = {}) {
       manifest = hashManifest([`tz|${localTimeZoneToken()}`, ...parts]);
       const snap = loadSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest);
       if (snap
-        && magpieManifestToken(magpie) === magpieToken
+        && magpieManifestToken(magpie, snapshotKey) === magpieToken
         && Array.isArray(snap.buckets) && Array.isArray(snap.sessions)) {
-        return snap;
+        const { magpieCandidate, ...result } = snap;
+        if (magpieCandidate) magpie?.sources?.add('opencode');
+        return result;
       }
     }
   }
@@ -220,8 +221,14 @@ export async function parse({ extraRoots = [], magpie } = {}) {
       // 2026-09-26) under-billed every Claude/Anthropic run through OpenCode.
       cacheCreation5mTokens: tokens.cache?.write || 0 });
   }
-  const result = { buckets: aggregateToBuckets(magpie ? magpie.attribute(entries, 'opencode') : entries), sessions: extractSessions(events) };
-  const magpieStable = !magpie || (!magpie.failed && (magpie.pending?.length ?? 0) === magpiePendingBefore);
-  if (manifest && magpieStable) saveSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest, result);
+  const result = { buckets: aggregateToBuckets(magpie ? await magpie.attribute(entries, 'opencode') : entries), sessions: extractSessions(events) };
+  const held = row => row.source === snapshotKey;
+  if (manifest && magpieManifestToken(magpie, snapshotKey) === magpieToken
+    && !magpie?.pending?.some(held) && !magpie?.tooLong?.some(held)) {
+    // Even with no ledger the provider can establish participation. Retain
+    // that fact across snapshot hits, independently of the current server cut.
+    saveSourceSnapshot(snapshotKey, OPENCODE_CACHE_ALGO, manifest,
+      magpie?.sources?.has('opencode') ? { ...result, magpieCandidate: true } : result);
+  }
   return result;
 }

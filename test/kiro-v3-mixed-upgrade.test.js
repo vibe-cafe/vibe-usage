@@ -30,6 +30,8 @@ async function localIngest(t, uploadProject = true) {
   const config = join(root, 'config');
   for (const dir of [sessions, archives, config]) mkdirSync(dir);
   const uploads = [];
+  const rejected = [];
+  let offline = false;
   const server = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url.split('?')[0] === '/api/usage/settings') return res.end(JSON.stringify({ uploadProject }));
@@ -37,6 +39,10 @@ async function localIngest(t, uploadProject = true) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { buckets } = JSON.parse(gunzipSync(Buffer.concat(chunks)));
+      if (offline) {
+        rejected.push(buckets.map(bucketKey));
+        return res.writeHead(503).end(JSON.stringify({ error: 'unavailable' }));
+      }
       uploads.push(...buckets);
       return res.end(JSON.stringify({ ingested: buckets.length, sessions: 0 }));
     }
@@ -59,21 +65,21 @@ async function localIngest(t, uploadProject = true) {
     VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: config, VIBE_USAGE_STATE_DIR: join(root, 'state'),
   };
   const sync = cwd => exec(process.execPath, ['--input-type=module', '-e', nodeRunner], { cwd, env });
-  return { sessions, archives, env, sync, uploads };
+  return { sessions, archives, env, sync, uploads, rejected, setOffline(value) { offline = value; } };
 }
 
 const windows = 'C:\\fixtures\\classic';
 
-function writeNative(sessions, id, turns = [1, 2], promptPrefix = 'u') {
+function writeNative(sessions, id, turns = [1, 2], promptPrefix = 'u', timestamps = date) {
   const dir = join(sessions, 'wk', id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'session.json'), JSON.stringify({ id, workspacePaths: [windows], modelId: model }));
   const v3 = turns.flatMap(i => [
-    { id: promptPrefix + i, timestamp: date[i], payload: { type: 'user', content: input[i] } },
-    { id: 'r' + i, timestamp: date[i], payload: {
+    { id: promptPrefix + i, timestamp: timestamps[i], payload: { type: 'user', content: input[i] } },
+    { id: 'r' + i, timestamp: timestamps[i], payload: {
       type: 'assistant', operationType: 'Reasoning', reasoningModelId: model, executionId: 'call' + i, content: output[i],
     } },
-    { id: 'end' + i, timestamp: date[i], payload: { type: 'turn_end', executionId: 'call' + i } },
+    { id: 'end' + i, timestamp: timestamps[i], payload: { type: 'turn_end', executionId: 'call' + i } },
   ]);
   writeFileSync(join(dir, 'messages.jsonl'), v3.map(r => JSON.stringify(r)).join('\n'));
 }
@@ -202,7 +208,7 @@ test('SQLite failure holds both the full-path archive and potentially shipped v3
   assert.deepEqual(uploads, [], 'recovering must not resend prior keys');
 });
 
-function writeCredits(env, values) {
+function writeCredits(env, values, timestamps = date) {
   const dir = join(env.KIRO_USER_PATH, '..', 'logs');
   mkdirSync(env.KIRO_USER_PATH, { recursive: true });
   mkdirSync(dir, { recursive: true });
@@ -211,7 +217,7 @@ function writeCredits(env, values) {
       commandName: 'GetUsageLimitsCommand',
       output: { usageBreakdownList: [{ resourceType: 'CREDIT', unit: 'INVOCATIONS', currentUsage }] },
     };
-    return date[i].replace('T', ' ').replace('Z', '.000') + ' [info] ' + JSON.stringify(line);
+    return timestamps[i].replace('T', ' ').replace('Z', '.000') + ' [info] ' + JSON.stringify(line);
   }).join('\n'));
 }
 
@@ -236,6 +242,78 @@ test('a log without any valid credit readings does not suppress v3', async t => 
   const { sessions, env, sync, uploads } = await localIngest(t);
   writeNative(sessions, 'sess_new');
   writeCredits(env, [null, '', -1]);
+  await sync();
+  assert.deepEqual(uploads.map(bucketKey), [b, c]);
+});
+
+test('the first IDE credit wait ends only when a v3 call is over seven days newer', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  // These are historic timestamps; the current wall clock must not expire the
+  // wait. Scan the newest call by time, not the first/last directory visited.
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-06T10:05:00Z']);
+  writeCredits(env, [1.1]);
+  const waiting = await sync();
+  assert.match(waiting.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  const history = JSON.parse(readFileSync(join(env.VIBE_USAGE_STATE_DIR, 'sync-history.json'), 'utf8'));
+  assert.equal(history.entries.at(-1).tools.kiro.warnings.upload_withheld, 1);
+  assert.deepEqual(uploads, [], 'an IDE reading exactly seven days older still wins');
+
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-06T10:05:01Z']);
+  writeNative(sessions, 'sess_older', [0], 'second', ['2026-10-31T11:05:00Z']);
+  const released = await sync();
+  assert.doesNotMatch(released.stderr, /kiro: upload withheld/);
+  assert.deepEqual(uploads.splice(0).map(bucketKey).sort(), [
+    c, 'kiro|claude-sonnet-4.5|classic|kiro-mixed-fixture|2026-11-06T10:00:00.000Z',
+  ]);
+  writeCredits(env, [1.1, 6.7], ['2026-11-06T10:06:00Z', '2026-11-06T10:07:00Z']);
+  await sync();
+  assert.deepEqual(uploads, [], 'later IDE use must not add a second unit or resend Kiro');
+});
+
+test('pre-upgrade IDE deltas do not lock a new target out of newer v3 usage', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  writeCredits(env, [1, 3]);
+  writeNative(sessions, 'sess_new', [0], 'first', ['2026-11-08T10:05:00Z']);
+  await sync();
+  assert.deepEqual(uploads.map(bucketKey), [
+    'kiro|claude-sonnet-4.5|classic|kiro-mixed-fixture|2026-11-08T10:00:00.000Z',
+  ]);
+});
+
+test('a first-sync log rotation inside the wait window does not lock in v3 tokens', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  // Observe a fractional reading even before the first v3 call exists.
+  writeCredits(env, [1.1]);
+  await sync();
+  writeNative(sessions, 'sess_new');
+  const log = join(env.KIRO_USER_PATH, '..', 'logs', 'q-client.log');
+  renameSync(log, `${log}.1`);
+  writeCredits(env, []);
+  const rotated = await sync();
+  assert.match(rotated.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  assert.deepEqual(uploads, [], 'a visible rotated log still supplies the latest reading');
+  rmSync(`${log}.1`);
+  const gap = await sync();
+  assert.match(gap.stderr, /kiro: upload withheld: waiting for the first whole IDE credit/);
+  assert.deepEqual(uploads, [], 'even with no remaining readings the same-target watermark still applies');
+
+  writeCredits(env, [1.2, 6.7], date.slice(1));
+  await sync();
+  assert.deepEqual(uploads.map(b => [bucketKey(b), b.totalTokens]), [
+    ['kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z', 5],
+  ]);
+});
+
+test('an IDE watermark does not carry over when the upload target changes', async t => {
+  const { sessions, env, sync, uploads } = await localIngest(t);
+  writeNative(sessions, 'sess_new');
+  writeCredits(env, [1.1]);
+  await sync();
+  assert.deepEqual(uploads, []);
+  writeCredits(env, []);
+  const path = join(env.VIBE_USAGE_CONFIG_DIR, 'config.json');
+  const config = JSON.parse(readFileSync(path, 'utf8'));
+  writeFileSync(path, JSON.stringify({ ...config, apiKey: 'vbu_new_synthetic_account' }));
   await sync();
   assert.deepEqual(uploads.map(bucketKey), [b, c]);
 });
@@ -275,6 +353,33 @@ test('an existing IDE user keeps shared credits through a v3 upgrade and log rot
     'kiro|kiro-credits|unknown|kiro-mixed-fixture|2026-10-31T11:00:00.000Z',
   ]);
   assert.equal(uploads[0].totalTokens, 5);
+});
+
+test('a failed upload after complete IDE log rotation cannot reset the confirmed credit basis', async t => {
+  const { sessions, env, sync, uploads, rejected, setOffline } = await localIngest(t);
+  const prefix = 'kiro|kiro-credits|unknown|kiro-mixed-fixture|';
+  const old = prefix + '2026-10-30T10:30:00.000Z';
+  const replacement = prefix + '2026-10-31T10:30:00.000Z';
+  const stateKeys = () => Object.keys(JSON.parse(readFileSync(join(env.VIBE_USAGE_STATE_DIR, 'state.json'))).buckets);
+
+  writeNative(sessions, 'sess_old', [1]);
+  writeCredits(env, [1, 3]);
+  await sync();
+  assert.deepEqual(uploads.splice(0).map(b => [bucketKey(b), b.totalTokens]), [[old, 2]]);
+
+  writeCredits(env, [10, 13], ['2026-10-31T10:05:00Z', '2026-10-31T10:35:00Z']);
+  setOffline(true);
+  await assert.rejects(sync(), /503/);
+  assert.deepEqual(rejected, [[replacement], [replacement], [replacement]]);
+  assert.deepEqual(stateKeys(), [old], 'never replace an acknowledged key with an unacknowledged one');
+
+  writeNative(sessions, 'sess_later', [0], 'later', ['2026-11-10T10:05:00Z']);
+  setOffline(false);
+  await sync();
+  assert.deepEqual(uploads.splice(0).map(b => [bucketKey(b), b.totalTokens]), [[replacement, 3]]);
+  assert.deepEqual(stateKeys(), [replacement]);
+  await sync();
+  assert.deepEqual(uploads, [], 'neither CLI tokens nor already accepted credits are re-sent');
 });
 
 test('a v3-only installation never adds a second measure when shared credits appear later', async t => {

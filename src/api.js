@@ -2,6 +2,7 @@ import https from 'node:https';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { systemProxyServerBlock } from './system-route.js';
 
 const MAX_RETRIES = 3;
 const INITIAL_DELAY = 1000;
@@ -22,17 +23,19 @@ function sleep(ms) {
 }
 
 export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) {
+  // The empty completion marker uses the same route, but has no data to retry.
+  const attempts = opts?.closeSync ? 1 : MAX_RETRIES;
   let lastError;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       return await _send(apiUrl, apiKey, buckets, opts, sessions, activity);
     } catch (err) {
       lastError = err;
-      // Don't retry auth errors or client errors
-      if (err.message === 'UNAUTHORIZED' || err.statusCode >= 400 && err.statusCode < 500) {
+      // Don't retry auth errors, client errors, or a route that cannot be worked out this round
+      if (err.message === 'UNAUTHORIZED' || err.statusCode >= 400 && err.statusCode < 500 || err.code === 'EPROXYUNRESOLVED') {
         throw err;
       }
-      if (attempt < MAX_RETRIES - 1) {
+      if (attempt < attempts - 1) {
         // `opts.sleep` / `opts.random`: test hooks, like fetchSettings' `retry`.
         await (opts?.sleep ?? sleep)(retryDelayMs(attempt, opts?.random));
       }
@@ -43,13 +46,15 @@ export async function ingest(apiUrl, apiKey, buckets, opts, sessions, activity) 
 
 export function encodeIngestBody(buckets, opts, sessions, activity) {
   const payload = { buckets };
-  if (sessions && sessions.length > 0) payload.sessions = sessions;
+  if (sessions?.length || opts?.closeSync) payload.sessions = sessions ?? [];
   if (activity && activity.length > 0) payload.activity = activity;
   if (opts?.client) payload.client = opts.client;
+  if (opts?.windowGuard) payload.windowGuard = opts.windowGuard;
   const raw = Buffer.from(JSON.stringify(payload));
   const useGzip = raw.length >= GZIP_MIN_BYTES;
   return {
     body: useGzip ? gzipSync(raw) : raw,
+    rawBytes: raw.length,
     useGzip,
   };
 }
@@ -79,6 +84,13 @@ export function encodeIngestBody(buckets, opts, sessions, activity) {
  */
 function sendRequest(url, options, { timeoutMessage, write }) {
   return new Promise((resolve, reject) => {
+    // The system proxy's route for our server cannot be worked out this
+    // round (#261): not sent, never direct.
+    const blocked = systemProxyServerBlock(url);
+    if (blocked) {
+      reject(blocked);
+      return;
+    }
     const mod = url.protocol === 'https:' ? https : http;
     let settled = false;
     const settle = (fn, value) => {
@@ -173,6 +185,33 @@ async function _send(apiUrl, apiKey, buckets, opts, sessions, activity) {
       writeNext();
     },
   });
+  // A legacy write refused at a registered cut is a partial response.
+  // Other tools, sessions, activity and guarded writes can all have landed.
+  if ([400, 409, 413].includes(res.statusCode)) {
+    let reply;
+    try { reply = JSON.parse(res.body.toString()); } catch { /* ordinary HTTP error */ }
+    if (res.statusCode === 409 && reply?.code === 'window_guard_required'
+      && Number.isSafeInteger(reply.refused?.buckets) && reply.refused.buckets > 0 && reply.refused.buckets <= buckets.length
+      && Number.isSafeInteger(reply.ingested) && reply.ingested >= 0) return reply;
+    if (opts?.windowGuard) {
+      const code = res.statusCode === 413 ? 'window_too_large'
+        : res.statusCode === 409 && reply?.code === 'unsupported_window_guard_version'
+          ? 'unsupported_window_guard_version' : 'invalid_window_guard';
+      throw Object.assign(new Error(code), { statusCode: res.statusCode, guardCode: code });
+    }
+  }
+  if (opts?.windowGuard && res.statusCode !== 401) {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw Object.assign(new Error('HTTP ' + res.statusCode), { statusCode: res.statusCode });
+    }
+    // The server response is untrusted. Never echo it in the guard warning.
+    let reply;
+    try { reply = JSON.parse(res.body.toString()); } catch { /* handled below */ }
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+      throw Object.assign(new Error('Invalid JSON response'), { guardCode: 'invalid_receipt' });
+    }
+    return reply;
+  }
   return jsonFromResponse(res, { unauthorized: true });
 }
 
@@ -339,7 +378,8 @@ export async function fetchAccount(apiUrl, apiKey) {
     // keeps the window (and the scan) small.
     data = await getJson(apiUrl, apiKey, '/api/usage?days=1&bucketsOnly=true', { timeoutMs: 10_000 });
   } catch (err) {
-    if (err.message === 'UNAUTHORIZED') throw err;
+    // A route the system proxy cannot give (#261) is said, not hidden.
+    if (err.message === 'UNAUTHORIZED' || err.code === 'EPROXYUNRESOLVED') throw err;
     return null;
   }
   const account = data?.account;
@@ -365,7 +405,7 @@ export async function fetchSettings(apiUrl, apiKey, retry = {}) {
     try {
       return await fetchSettingsOnce(apiUrl, apiKey, retry.hostname);
     } catch (err) {
-      if (err.message === 'UNAUTHORIZED') throw err;
+      if (err.message === 'UNAUTHORIZED' || err.code === 'EPROXYUNRESOLVED') throw err;
       // Retrying a permanent client response cannot make it valid. 429 is the
       // exception: it is transient load shedding and benefits from backoff.
       if (err.statusCode >= 400 && err.statusCode < 500 && err.statusCode !== 429) {
@@ -385,7 +425,7 @@ export async function fetchSettings(apiUrl, apiKey, retry = {}) {
 // parameter.
 async function fetchSettingsOnce(apiUrl, apiKey, hostname) {
   const path = hostname
-    ? `/api/usage/settings?hostname=${encodeURIComponent(hostname)}`
+    ? `/api/usage/settings?hostname=${encodeURIComponent(hostname)}&windowGuard=1`
     : '/api/usage/settings';
   const settings = await getJson(apiUrl, apiKey, path, { timeoutMs: 10_000 });
   if (typeof settings?.uploadProject !== 'boolean') {

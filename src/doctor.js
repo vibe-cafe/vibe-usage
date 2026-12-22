@@ -9,10 +9,13 @@ import { loadState, inspectStateIdentity, stateIdentity } from './state.js';
 import { TOOLS } from './tools.js';
 import { EXTRA_ROOT_SOURCES, extraRootList } from './extra-roots.js';
 import { COLLECTOR_VERSION, resolveSurface } from './client-meta.js';
-import { readSyncHistory, SYNC_FAILURE_CODES } from './sync-history.js';
+import { readSyncHistory, retainedHistorySummary, SYNC_FAILURE_CODES, windowSummary } from './sync-history.js';
 import { WARNING_CODES } from './warning-codes.js';
 import { daemonSummary } from './daemon-service.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
+import { MERGED_SOURCES, toolDetected } from './sources.js';
+
+export { MERGED_SOURCES };
 
 /**
  * `doctor` / `doctor --json` (approved 2026-11-09 by the maintainer, Hogan;
@@ -38,10 +41,6 @@ const PROBE_TIMEOUT_MS = 10_000;
 // design (#131): for it a skip is the normal partial view, not a failure.
 const PARTIAL_VIEW_SOURCES = new Set(['cursor']);
 
-// Tools without a parser of their own: their rows are merged into these
-// sources' uploads (cindy-ledger.js). Never zero-filled as "ran, no data".
-export const MERGED_SOURCES = Object.freeze({ cindy: Object.freeze(['codex', 'pi-coding-agent']) });
-
 const TOOL_NAMES = new Map(TOOLS.map(tool => [tool.id, tool.name]));
 
 export const PROBE_ERRORS = Object.freeze({
@@ -51,10 +50,13 @@ export const PROBE_ERRORS = Object.freeze({
   connection_reset: '连接被重置',
   tls_failed: 'TLS 证书校验失败',
   network_failed: '网络失败',
+  // The system proxy's route could not be worked out: nothing was sent (#261).
+  proxy_unresolved: '读不到系统代理的线路，没有发送',
 });
 
 export function probeErrorCode(err) {
   const code = typeof err?.code === 'string' ? err.code : '';
+  if (code === 'EPROXYUNRESOLVED') return 'proxy_unresolved';
   if (code === 'DOCTOR_TIMEOUT' || code === 'ETIMEDOUT') return 'timeout';
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'dns_failed';
   if (code === 'ECONNREFUSED') return 'connection_refused';
@@ -66,8 +68,12 @@ export function probeErrorCode(err) {
 /**
  * One unauthenticated GET through the same `https` module and default global
  * agent the sync uses, so it takes the same route as an upload: through the
- * environment proxy when NODE_USE_ENV_PROXY is set (Node 22.21+ / 24.5+, what
- * the Windows app sets when the system has a proxy), directly otherwise. Any
+ * environment proxy when one is set (`env-proxy.js`; NODE_USE_ENV_PROXY on
+ * Node 22.21+ / 24.5+ is what the Windows app sets when the system has a
+ * proxy); without one, in a terminal or the background service on macOS /
+ * Windows, by the system proxy -- a PAC answer included -- or not at all when
+ * its route cannot be worked out (`proxy_unresolved`; `setupSystemProxy()`,
+ * #261); directly only where there is no proxy to follow. Any
  * HTTP response counts as reachable; only the time to the response is kept.
  * The request is destroyed after the response, so no keep-alive socket holds
  * the process open.
@@ -143,14 +149,6 @@ function extraRootCount(config, source) {
   return count;
 }
 
-function toolDetected(tool, options) {
-  try {
-    return tool.detectDataDirs ? tool.detectDataDirs(options).length > 0 : existsSync(tool.dataDir);
-  } catch {
-    return false;
-  }
-}
-
 function historySummary(entry) {
   return {
     startedAt: entry.startedAt,
@@ -190,12 +188,13 @@ function lastToolSync(entries, source) {
     warnings: tool.warnings ?? {},
     error: tool.error ?? null,
     serverDropped: tool.serverDropped ?? 0,
+    ...(tool.windowGuard && { windowGuard: tool.windowGuard }),
   };
 }
 
 function lastSyncHasData(last) {
   return Boolean(last && (last.buckets || last.sessions || last.error || last.indexing || last.incomplete
-    || last.serverDropped || Object.keys(last.warnings).length > 0));
+    || last.serverDropped || last.windowGuard || Object.keys(last.warnings).length > 0));
 }
 
 /**
@@ -440,6 +439,10 @@ function toolLine(tool, nameWidth) {
     if (healthy) parts.push('正常');
   }
   if (last?.serverDropped) parts.push(`服务端丢弃 ${formatCount(last.serverDropped)}（服务端还没收录这个来源）`);
+  const retained = retainedHistorySummary(last?.windowGuard);
+  if (retained) parts.push(retained);
+  const summary = windowSummary(last?.windowGuard);
+  if (summary) parts.push(summary);
   if (tool.uploaded.buckets || tool.uploaded.sessions) parts.push(`累计已上传 ${counts(tool.uploaded)}`);
   return `  ${tool.name.padEnd(nameWidth)}  ${parts.join(' · ')}`;
 }
@@ -498,8 +501,8 @@ export function renderDoctorText(report) {
   if (report.syncHistory.entries.length === 0) lines.push('  暂无同步记录');
   for (const entry of report.syncHistory.entries) lines.push(`  ${syncLine(entry)}`);
 
-  const shown = report.tools.filter(tool => tool.detected || hasProblem(tool));
-  lines.push('工具（只列检测到的和有问题的）：');
+  const shown = report.tools.filter(tool => tool.detected || hasProblem(tool) || tool.lastSync?.windowGuard?.retainedHistory);
+  lines.push('工具（只列检测到的或有诊断信息的）：');
   if (shown.length === 0) lines.push('  未检测到任何工具');
   const width = Math.max(0, ...shown.map(tool => tool.name.length));
   for (const tool of shown) lines.push(toolLine(tool, width));

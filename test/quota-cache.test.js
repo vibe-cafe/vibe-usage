@@ -20,7 +20,7 @@ function fixture(t) {
     root,
     path: join(root, 'quota-cache.json'),
     environment: { BIGMODEL_API_KEY: dummyKey, VIBE_USAGE_QUOTA_CACHE_DIR: root,
-      HOME: root, PATH: root, GROK_HOME: join(root, 'absent-grok'), VIBE_USAGE_EGRESS_CHECK: '0' },
+      HOME: root, PATH: root, GROK_HOME: join(root, 'absent-grok'), VIBE_USAGE_EGRESS_CHECK: '0', VIBE_USAGE_SYSTEM_PROXY: '0' },
   };
 }
 

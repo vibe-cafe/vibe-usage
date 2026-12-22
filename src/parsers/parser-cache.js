@@ -56,6 +56,11 @@ export function parserCacheEnabled() {
   return process.env.VIBE_USAGE_PARSER_CACHE !== '0';
 }
 
+// Let parsers skip collecting signatures and staging writes on older Node.
+export function parserCacheAvailable() {
+  return parserCacheEnabled() && Boolean(getNodeSqlite()?.DatabaseSync);
+}
+
 export function parserCachePath() {
   const base = process.env.VIBE_USAGE_CACHE_DIR?.trim()
     || join(homedir(), '.vibe-usage', 'cache');
@@ -211,11 +216,13 @@ export function localTimeZoneToken() {
  * source snapshot: attribution depends on the ledger's contents and a ledger
  * read failure must reach sync.js, which a snapshot hit would skip.
  */
-export function magpieManifestToken(magpie) {
+export function magpieManifestToken(magpie, source) {
   if (!magpie) return 'magpie:none';
-  if (magpie.failed || magpie.ledgerExists !== false) return null;
+  // Claude and OpenCode snapshots have already aggregated away the
+  // individual calls needed to locate ledger-dependent reset windows.
+  if (magpie.failed || magpie.ledgerExists !== false || magpie.ledgerWindowStarts) return null;
   const start = magpie.startAt === undefined ? 'undef' : String(magpie.startAt);
-  return `magpie:${start}|exists:0`;
+  return `magpie:${start}|exists:0|tier:${magpie.tierCuts?.get(source) ?? 'legacy'}`;
 }
 
 /** Hash an ordered array of manifest lines into a compact hex digest. */
@@ -248,7 +255,7 @@ export function saveSourceSnapshot(source, algoVersion, manifest, payload) {
   if (!manifest) return false;
   let serialized;
   try {
-    if (!parserCacheEnabled() || !getNodeSqlite()?.DatabaseSync) return false;
+    if (!parserCacheAvailable()) return false;
     serialized = JSON.stringify(payload);
   } catch {
     return false;
