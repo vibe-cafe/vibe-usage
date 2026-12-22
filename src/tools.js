@@ -353,7 +353,7 @@ export function findTraeCliDataDirs({ includeMissing = false } = {}) {
   return includeMissing ? dirs : dirs.filter(existsSync);
 }
 
-export const TRAE_IDE_NOTICE = '暂不支持：读不到它的本地用量，个人版也没有公开的用量接口；目前只统计 Trae CLI';
+export const TRAE_IDE_NOTICE = '暂不支持，目前只统计 Trae CLI';
 
 /**
  * Trae IDE has no parser (#280): `status` and the text of `doctor` say so when

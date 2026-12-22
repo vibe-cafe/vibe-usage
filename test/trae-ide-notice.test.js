@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const bin = fileURLToPath(new URL('../bin/vibe-usage.js', import.meta.url));
-const notice = /Trae IDE\s.*暂不支持：.*目前只统计 Trae CLI/g;
+const notice = /Trae IDE\s.*暂不支持，目前只统计 Trae CLI/g;
 
 function machine(t) {
   const home = mkdtempSync(join(tmpdir(), 'vibe-usage-trae-ide-'));
