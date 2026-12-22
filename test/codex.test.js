@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from '../src/parsers/codex.js';
@@ -84,12 +84,23 @@ function threadSettingsApplied(timestamp, model, serviceTier) {
   };
 }
 
+/**
+ * Give the n-th file of a fixture a modification time of its own. Fixture
+ * files of the same size written in one clock tick differ only by file id, and
+ * Windows ids can be above 2^53, where two neighbours read as the same number:
+ * the parser then takes them for hard links of one rollout (#295).
+ */
+function setOwnMtime(path, n) {
+  const mtime = new Date(Date.now() - n * 1000);
+  utimesSync(path, mtime, mtime);
+}
+
 /** Write fixture rollouts under a temp CODEX_HOME and run the parser. */
 async function parseFixture(files) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-codex-test-'));
   const dir = join(root, 'sessions', '2026', '07', '10');
   mkdirSync(dir, { recursive: true });
-  for (const [name, value] of Object.entries(files)) {
+  for (const [i, [name, value]] of Object.entries(files).entries()) {
     const spec = Array.isArray(value) ? { records: value } : value;
     const targetDir = spec.archived
       ? join(root, 'archived_sessions')
@@ -99,6 +110,7 @@ async function parseFixture(files) {
       join(targetDir, name),
       spec.records.map((r) => typeof r === 'string' ? r : JSON.stringify(r)).join('\n') + '\n'
     );
+    setOwnMtime(join(targetDir, name), i);
   }
   const prevHome = process.env.CODEX_HOME;
   const prevCacheDir = process.env.VIBE_USAGE_CACHE_DIR;
@@ -119,8 +131,9 @@ function createPersistentFixture(files) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-codex-cache-test-'));
   const dir = join(root, 'sessions', '2026', '07', '10');
   mkdirSync(dir, { recursive: true });
-  for (const [name, records] of Object.entries(files)) {
+  for (const [i, [name, records]] of Object.entries(files).entries()) {
     writeFileSync(join(dir, name), records.map(JSON.stringify).join('\n') + '\n');
+    setOwnMtime(join(dir, name), i);
   }
   return { root, dir, cacheDir: join(root, 'cache') };
 }
@@ -1209,6 +1222,7 @@ test('Codex segment cache follows appends to either file, removal, and no-cache 
     assert.equal(warm.cache.filesRead, 0);
     for (const [name, minute, total] of [['b', 2, 30], ['a', 3, 40]]) {
       appendFileSync(join(fixture.dir, `${name}.jsonl`), JSON.stringify(tokenCount(`2026-09-06T00:0${minute}:00.000Z`, usage(10, 0, 0, 0), total)) + '\n');
+      setOwnMtime(join(fixture.dir, `${name}.jsonl`), -minute);
       const changed = await parse(); assert.equal(sumBuckets(changed.buckets).input, total);
       assert.deepEqual((await parse()).buckets, changed.buckets);
     }

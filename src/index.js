@@ -16,6 +16,7 @@ import { COLLECTOR_VERSION } from './client-meta.js';
 import { kikiStartTime } from './kiki-migration.js';
 import { magpieStartTime } from './magpie-migration.js';
 import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
+import { KIRO_CREDITS_NOTICE, kiroOnCredits } from './parsers/kiro.js';
 import { setupEnvProxy } from './env-proxy.js';
 import { setupSystemProxy } from './system-route.js';
 import { cursorLoginStatusLine, readStoredCursorLogin, setProvidedCursorLogin } from './cursor-login.js';
@@ -141,6 +142,12 @@ async function showStatus() {
                 ? `       ${ENCRYPTED_TOKEN_NOTICE}`
                 : '       已超过 48 小时没有新的 Cursor 事件；如最近用过 Cursor，请确认 Cursor 登录的是这个账号'));
         }
+      }
+      if (tool.id === 'kiro') {
+        if (kiroOnCredits(Object.keys(state.buckets))) console.log(dimText(`       ${KIRO_CREDITS_NOTICE}`));
+        // Printed by `sync` only when it starts (#294), so keep it findable here.
+        const { withheld } = state.parserMeta?.kiro ?? {};
+        if (withheld) console.log(dimText(`       ${withheld}`));
       }
       if (tool.id === 'cursor') {
         // The separate sign-in kept by the CLI (never the token itself).
