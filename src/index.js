@@ -1,6 +1,6 @@
 import { loadConfig, saveConfig, getConfigPath } from './config.js';
 import { currentApiUrl } from './api-url.js';
-import { detectInstalledTools, TOOLS } from './tools.js';
+import { detectInstalledTools, hasTraeIdeData, TOOLS, TRAE_IDE_NOTICE } from './tools.js';
 import { existsSync } from 'node:fs';
 import { validateExtraCodexHome } from './codex-roots.js';
 import {
@@ -91,7 +91,7 @@ async function showStatus() {
   };
   const detected = detectInstalledTools(toolOptions);
   if (detected.length === 0) {
-    console.log('    (none)\n');
+    console.log('    (none)');
   } else {
     // "installed" alone cannot separate "syncing fine" from "never uploaded":
     // a tool whose data dir exists but whose buckets never reached the server
@@ -155,8 +155,9 @@ async function showStatus() {
         if (line) console.log(dimText(`       ${line}`));
       }
     }
-    console.log();
   }
+  if (hasTraeIdeData()) console.log(dimText(`    Trae IDE  ·  ${TRAE_IDE_NOTICE}`));
+  console.log();
 
   console.log('  All supported tools:');
   for (const tool of TOOLS) {
