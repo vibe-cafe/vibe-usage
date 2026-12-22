@@ -270,7 +270,7 @@ export async function readAntigravityQuota({
   // (`agyRetry`). Only 'login' is a sign-in answer.
   // `tried`: whether anything was launched or requested; a round that could
   // try nothing does not count as an attempt or a failure.
-  // `desktopOwed`: the earlier steps left the desktop engine no time to start.
+  // `desktopOwed`: agy left the desktop engine less than its share, often no time to start.
   const outcome = { agyVersion, agyUnusable: null, tried: false, desktopOwed: false };
   const done = (status, extra) => ({ ...outcome, result: quota(status, now, extra) });
   // Both clients allow 30s, including up to 10s for the Windows launcher.
@@ -373,18 +373,22 @@ export async function readAntigravityQuota({
 
   // 3. Only when neither worked: the installed desktop engine, under its real version.
   if (version) {
-    let started = false;
+    let engineMs = 0;
     try {
       const engineOptions = { ...optionsFor(), desktopVersion: version };
-      started = outcome.tried = true;
+      engineMs = engineOptions.timeoutMs;
+      outcome.tried = true;
       return done('ok', { meters: await sessionImpl(desktop, readMeters, engineOptions) });
     } catch (error) {
-      // Never started: no answer from the desktop. After an agy sign-in answer nothing is owed:
-      // agy is skipped anyway until it is used again, and then it is the one to ask.
-      if (!started) outcome.desktopOwed = !agyLogin;
-      else if (error instanceof LoginRequired) desktopLogin = true;
+      if (error instanceof LoginRequired) desktopLogin = true;
       else if (error instanceof Interrupted) return done('retryable_error', RETRY);
-      else desktopTried = true;
+      else {
+        if (engineMs) desktopTried = true;
+        // Only agy's round can owe the desktop, so agy is never left out twice in a row for this.
+        // After an agy sign-in answer nothing is owed: agy is skipped anyway until it is used
+        // again, and then it is the one to ask.
+        outcome.desktopOwed = !skipAgy && !agyLogin && engineMs < DESKTOP_READ_MS;
+      }
     }
   }
   if (desktopLogin || (agyLogin && !desktopTried)) return done('unauthorized', UNAUTHORIZED);

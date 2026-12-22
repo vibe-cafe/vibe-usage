@@ -846,7 +846,7 @@ function rounds(t, { desktop = true } = {}) {
   }
   let elapsed = 0;
   t.mock.method(performance, 'now', () => elapsed);
-  const r = { ...m, packageJson, usageMs: Infinity, engine: { status: 503 }, running: [], calls: [] };
+  const r = { ...m, packageJson, usageMs: Infinity, engine: { status: 503 }, engineMs: 0, running: [], calls: [] };
   r.fetch = async minutes => {
     elapsed = 0;
     r.calls = [];
@@ -861,8 +861,10 @@ function rounds(t, { desktop = true } = {}) {
         if (r.usageMs > timeoutMs) throw new TimedOut();
         return r.fails ? output('', 1) : output(JSON.stringify(usage));
       },
-      sessionImpl: async (_, callback) => {
+      sessionImpl: async (_, callback, { timeoutMs }) => {
         r.calls.push('engine');
+        elapsed += Math.min(r.engineMs, timeoutMs);
+        if (r.engineMs > timeoutMs) throw new TimedOut();
         const meters = await callback({ port: 1235, token: 'engine-token' });
         if (!meters) throw new Error('fixture engine has no quota');
         return meters;
@@ -974,6 +976,26 @@ test('a desktop engine that got no time goes first in the next round, whatever a
   Object.assign(working, { usageMs: 9000, fails: false });
   assert.equal((await working.fetch(10)).status, 'ok');
   assert.deepEqual(working.calls, ['agy']);
+});
+
+test('a desktop engine that agy left too little time goes first in the next round too (#292)', async t => {
+  // The engine starts with 3.9 s of its 5 s, needs 4 s, and agy's failure retires nothing.
+  const r = rounds(t);
+  Object.assign(r, { usageMs: 13000, fails: true, engine: rpc, engineMs: 4000 });
+  assert.equal((await r.fetch(0)).status, 'retryable_error');
+  assert.deepEqual(r.calls, ['agy', 'engine']);
+  const read = await r.fetch(5);
+  assert.deepEqual([r.calls, read.status, read.source], [['engine'], 'ok', 'live']);
+  // An engine that fails with its full share is owed nothing: agy is asked again.
+  r.use('desktop');
+  Object.assign(r, { engine: { status: 503 } });
+  await r.fetch(10);
+  assert.deepEqual(r.calls, ['agy', 'engine']);
+  await r.fetch(15);
+  assert.deepEqual(r.calls, ['engine']);
+  Object.assign(r, { usageMs: 9000, fails: false });
+  assert.equal((await r.fetch(25)).status, 'ok');
+  assert.deepEqual(r.calls, ['agy']);
 });
 
 test('a late agy sign-in answer is not hidden by a desktop that never started (#292)', async t => {
