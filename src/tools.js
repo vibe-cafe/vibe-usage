@@ -28,6 +28,13 @@ import { findKiloDbs, resolveKiloDataRoot } from './kilo-roots.js';
 import { findOmpDataDirs, findPiDataDirs } from './pi-roots.js';
 import { findQoderDataDirs, getQoderProjectsDir } from './qoder-roots.js';
 import { findWorkbuddyDataDirs } from './workbuddy-roots.js';
+import {
+  getKiroBasePath,
+  getKiroCliDbPath,
+  getKiroCliSessionsRoot,
+  getKiroSessionsDir,
+  getKiroUserPath,
+} from './parsers/kiro.js';
 
 export function getAlmaDbPath(env = process.env, platform = process.platform, home = homedir()) {
   const pathImpl = platform === 'win32' ? win32 : posix;
@@ -59,17 +66,18 @@ function getCursorStateDbPath() {
   return join(xdgConfigHome, 'Cursor', rel);
 }
 
-function getKiroAgentPath() {
-  const rel = join('User', 'globalStorage', 'kiro.kiroagent');
-  if (process.platform === 'darwin') {
-    return join(homedir(), 'Library', 'Application Support', 'Kiro', rel);
-  }
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA?.trim() || join(homedir(), 'AppData', 'Roaming');
-    return join(appData, 'Kiro', rel);
-  }
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config');
-  return join(xdgConfigHome, 'Kiro', rel);
+// The IDE plus every CLI store the parser reads. ~/.kiro alone proves nothing:
+// the IDE keeps its steering files there. The parser's lookups throw when a
+// store cannot be checked; that store must not hide the others.
+function findKiroDataDirs() {
+  return [
+    process.env.KIRO_USER_PATH?.trim() ? getKiroUserPath : getKiroBasePath,
+    getKiroCliDbPath,
+    getKiroSessionsDir,
+    getKiroCliSessionsRoot,
+  ].map(lookup => {
+    try { return lookup(); } catch { return null; }
+  }).filter(path => path && existsSync(path));
 }
 
 // VSCode-fork host directories where extensions like Cline / Roo Code live.
@@ -607,7 +615,8 @@ export const TOOLS = [
   {
     name: 'Kiro',
     id: 'kiro',
-    dataDir: getKiroAgentPath(),
+    dataDir: getKiroCliSessionsRoot(),
+    detectDataDirs: findKiroDataDirs,
   },
   {
     name: 'Cline',

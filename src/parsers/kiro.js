@@ -119,6 +119,12 @@ export function getKiroSessionsDir() {
   return optionalStorePath(def);
 }
 
+// Root of the native Kiro CLI sessions: v2 in cli/, v3 in <workspace>/sess_*/
+export function getKiroCliSessionsRoot() {
+  const explicit = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
+  return explicit ? resolve(explicit) : join(homedir(), '.kiro', 'sessions');
+}
+
 // Native Kiro CLI session event streams: ~/.kiro/sessions/cli/*.jsonl
 export function getKiroCliSessionsDir() {
   const explicit = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
@@ -788,7 +794,7 @@ export async function parse({ previousBucketKeys = [], previousInfo, uploadKey }
   }
 
   const override = process.env.KIRO_CLI_SESSIONS_DIR?.trim();
-  const sessionRoot = override ? resolve(override) : join(homedir(), '.kiro', 'sessions');
+  const sessionRoot = getKiroCliSessionsRoot();
   let sessions;
   try {
     const v2Dir = getKiroCliSessionsDir();
