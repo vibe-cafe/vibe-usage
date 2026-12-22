@@ -284,12 +284,15 @@ export function withAntigravitySession(binary, callback, {
       child.stdin.end();
       closed.then(() => abort(unavailable()));
       const deadline = Date.now() + timeoutMs;
+      let pause = 150;
       while (!signal.aborted) {
         if (port && !signal.aborted) {
           const value = await callback({ port, scheme, token, timeoutMs: Math.min(2000, Math.max(1, deadline - Date.now())) });
           if (value !== undefined) return value;
+          // Every question makes the engine send Google a request of its own.
+          pause = Math.min(2000, pause * 2);
         }
-        await delay(150, undefined, { signal });
+        await delay(pause, undefined, { signal });
       }
       throw signal.reason;
     });

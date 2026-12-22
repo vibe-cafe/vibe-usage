@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   antigravityBinary, antigravityDesktopPaths, asarPackageVersion, desktopVersion, fetchAntigravityQuota,
-  readAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
+  readAntigravityQuota, requestAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
 } from '../src/quotas/providers/antigravity.js';
 import {
   findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
@@ -1761,7 +1761,9 @@ test('a desktop engine that opens only an HTTP port is read, and its last answer
     const queue = JSON.parse(answers);
     const server = require('node:http').createServer((request, response) => {
       const known = request.headers['x-codeium-csrf-token'] === args[args.indexOf('--csrf_token') + 1];
-      const { status, payload } = known ? queue.length > 1 ? queue.shift() : queue[0] : { status: 403, payload: {} };
+      const answer = known ? queue.length > 1 ? queue.shift() : queue[0] : { status: 403, payload: {} };
+      if (!answer) return;
+      const { status, payload } = answer;
       response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload));
     }).listen(0, '127.0.0.1', () => process.stderr.write(
       'Language server listening on random port at ' + server.address().port + ' for HTTP\\n'));`;
@@ -1774,18 +1776,24 @@ test('a desktop engine that opens only an HTTP port is read, and its last answer
     [[signedOut], 'unauthorized'],
     [[otherError], 'retryable_error'],
     [[signedOut, otherError], 'retryable_error'],
+    // Time runs out on the fourth question: the answer before it still counts.
+    [[signedOut, signedOut, signedOut, null], 'unauthorized'],
   ].map(async ([answers, expected]) => {
+    let questions = 0;
     const { result, desktopOwed } = await readAntigravityQuota({
       environment, platform: 'win32', desktop, discoverImpl: async () => [],
       sessionImpl: (binary, callback, options) => withAntigravitySession(binary, callback, {
-        ...options, timeoutMs: 3000,
+        ...options, timeoutMs: 4000,
         spawnImpl: (_, args, spawnOptions) => spawn(process.execPath,
           ['-e', engine, '--', JSON.stringify(answers), ...args], spawnOptions),
       }),
+      requestImpl: endpoint => { questions += 1; return requestAntigravityQuota(endpoint); },
     });
     assert.equal(result.status, expected, JSON.stringify(answers));
     assert.deepEqual(result.meters.map(meter => meter.id), expected === 'ok' ? ['gemini-5h'] : []);
     assert.equal(desktopOwed, false);
+    // Each question makes the engine ask Google: 0.3, 0.6, 1.2, then 2 s apart, so four fit into 4 s.
+    assert.ok(questions <= 4, `${questions} questions: ${JSON.stringify(answers)}`);
   }));
 });
 
