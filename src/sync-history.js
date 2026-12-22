@@ -23,6 +23,11 @@ import { windowReasons } from './window-guard.js';
  * file is local-only (never uploaded), separate from state.json (upload state
  * is untouched), mode 0600 in a directory created 0700.
  *
+ * The macOS app reads this file too (its 「反馈问题」 button, vibe-usage-app#318)
+ * and accepts schemaVersion 1 only: add fields and codes freely, but changing
+ * the meaning of one, or removing it, needs a new SYNC_HISTORY_SCHEMA_VERSION
+ * and the app updated first.
+ *
  * Recording must never affect the sync: every read and write here swallows its
  * own errors, silently -- an extra stderr line would become the "last error
  * line" the Windows app shows for a failed sync.

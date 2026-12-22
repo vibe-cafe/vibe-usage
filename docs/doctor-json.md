@@ -43,7 +43,9 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 - A CLI older than `doctor` prints `Unknown command: doctor` on stderr and
   exits 1: report 「CLI 较旧，没有诊断命令」.
 - Prefer this command over reading `~/.vibe-usage/sync-history.json` directly;
-  the file format is internal (described at the end for reference only).
+  the file format is internal (described at the end). One exception: the macOS
+  app's 「反馈问题」 button reads the file itself, because `doctor` sends two
+  requests and that button must send none.
 
 ## Fields
 
@@ -244,6 +246,11 @@ A later completed pass supersedes these counts, even if that pass found
 nothing to upload.
 
 ## Reference: `~/.vibe-usage/sync-history.json` (internal)
+
+Readers: this command, and the macOS app's `CLISyncHistory` (vibe-usage-app#318),
+which accepts `schemaVersion` 1 only and shows no codes for any other number.
+Adding a field or a code is fine. Changing what an existing field or code means,
+or removing one, needs a new `schemaVersion`, and the app updated first.
 
 `{ "schemaVersion": 1, "entries": [ … oldest first, at most 10 … ] }`. Each
 entry has the **sync** fields above plus a random local `id` (matches the start
