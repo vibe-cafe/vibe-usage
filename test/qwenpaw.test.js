@@ -374,9 +374,10 @@ for (const { zones, days } of JOURNEYS) {
       const sent = result => result.buckets.filter(b => b.source === 'qwenpaw').map(b => b.bucketStart).sort();
       await withSync({ uploadProject }, async ({ sync, state, writeLedger }) => {
         writeLedger(ledger(100));
-        const first = sent(await sync({ TZ: zones[0] }));
-        if (first[0] !== starts[0]) return t.skip(`this platform does not honor TZ=${zones[0]}`);
-        assert.deepEqual(first, starts);
+        const { stdout } = await execFileAsync(process.execPath, ['-p', 'new Date(2026, 5, 1).toISOString()'],
+          { env: { ...process.env, TZ: 'Asia/Shanghai' } });
+        if (stdout.trim() !== '2026-05-31T16:00:00.000Z') return t.skip('this platform does not honor TZ');
+        assert.deepEqual(sent(await sync({ TZ: zones[0] })), starts);
         const uploaded = state();
         for (const TZ of zones.slice(1)) {
           assert.deepEqual((await sync({ TZ })).buckets, [], TZ);
