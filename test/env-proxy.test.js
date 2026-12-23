@@ -346,8 +346,11 @@ test('proxy values the tunnel can speak', async () => {
   assert.equal(parseProxy('socks5://u:50%@proxy.lan'), null);
   assert.deepEqual(parseProxy('127.0.0.1:7890'), { kind: 'http', host: '127.0.0.1', port: 7890, auth: undefined });
   assert.equal(parseProxy('https://proxy.lan:8443').kind, 'https');
+  // No version, as GNOME writes it: SOCKS5 (#290). A version it cannot speak stays out.
+  assert.deepEqual(parseProxy('socks://127.0.0.1:7891/'), { kind: 'socks5', host: '127.0.0.1', port: 7891, auth: undefined });
+  assert.deepEqual(parseProxy('SOCKS://u:p@proxy.lan'), { kind: 'socks5', host: 'proxy.lan', port: 1080, auth: { user: 'u', pass: 'p' } });
   assert.equal(parseProxy('socks4://127.0.0.1:1080'), null);
-  assert.equal(parseProxy('socks://127.0.0.1:1080'), null);
+  assert.equal(parseProxy('socks4a://127.0.0.1:1080'), null);
   assert.equal(parseProxy(''), null);
 });
 
@@ -366,8 +369,14 @@ test('a SOCKS proxy on Node goes through the tunnel instead of being skipped', (
   assert.equal(installed.bypass('corp.example', 443), true);
   assert.equal(installed.bypass('api.kimi.com', 443), false);
   // What the tunnel cannot speak stays blocked.
-  assert.equal(setupEnvProxy({ env: { HTTPS_PROXY: 'socks4://127.0.0.1:1080' }, versions: NODE_24, execArgv: [],
-    httpModule: fakeHttp() }).state, 'socks');
+  for (const value of ['socks4://127.0.0.1:1080', 'socks4a://127.0.0.1:1080']) {
+    assert.equal(setupEnvProxy({ env: { HTTPS_PROXY: value }, versions: NODE_24, execArgv: [],
+      httpModule: fakeHttp() }).state, 'socks');
+    assert.ok(envProxyBlock());
+  }
+  // So does every SOCKS address under Bun, which cannot host the tunnel.
+  assert.equal(setupEnvProxy({ env: { ALL_PROXY: 'socks://127.0.0.1:1080' }, versions: { node: '24.3.0', bun: '1.3.14' }, execArgv: [],
+    httpModule: {} }).state, 'socks');
   assert.ok(envProxyBlock());
 });
 
@@ -450,12 +459,16 @@ async function runTunnelChild(env) {
 
 test('on this runtime: a SOCKS5 proxy is followed through the tunnel (fetch and https)', async (t) => {
   const { port, seen } = await tunnelHarness(t, 'socks5');
-  const out = await runTunnelChild({ ALL_PROXY: `socks5://127.0.0.1:${port}` });
-  assert.equal(out.state, 'tunnel', JSON.stringify(out));
-  assert.equal(out.fetch, '200 ok POST /fetch?x=1', JSON.stringify(out));
-  assert.equal(out.https, '200 ok GET /https', JSON.stringify(out));
-  // The proxy got the host name, never a locally resolved address.
-  assert.deepEqual(seen, [`${TARGET_HOST}:443`, `${TARGET_HOST}:443`]);
+  // `socks://` is what GNOME writes when only a SOCKS proxy is set (#290).
+  for (const scheme of ['socks5', 'socks']) {
+    seen.length = 0;
+    const out = await runTunnelChild({ ALL_PROXY: `${scheme}://127.0.0.1:${port}/` });
+    assert.equal(out.state, 'tunnel', JSON.stringify(out));
+    assert.equal(out.fetch, '200 ok POST /fetch?x=1', JSON.stringify(out));
+    assert.equal(out.https, '200 ok GET /https', JSON.stringify(out));
+    // The proxy got the host name, never a locally resolved address.
+    assert.deepEqual(seen, [`${TARGET_HOST}:443`, `${TARGET_HOST}:443`]);
+  }
 });
 
 test('on this runtime: an HTTP proxy the runtime cannot follow goes through the tunnel', async (t) => {

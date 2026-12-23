@@ -134,13 +134,35 @@ const STOP_LABELS = Object.freeze({
 
 /**
  * The error a request fails with when the system proxy's route for it cannot
- * be worked out: `code` 'EPROXYUNRESOLVED', `stop`, `cause` (the Chinese
- * clause the sync prints) and a message with the remedy.
+ * be worked out: `code` 'EPROXYUNRESOLVED', `stop`, `cause` and `hint` (the
+ * Chinese clauses the sync prints) and a message with the remedy.
  */
 export function proxyUnresolvedError(stop) {
   const cause = `读不到系统代理（${STOP_LABELS[stop] ?? STOP_LABELS.unreadable}）的线路`;
-  const remedy = stop === 'pac' ? '可在终端设置 HTTPS_PROXY，或先打开代理软件' : '可在终端设置 HTTPS_PROXY';
-  return Object.assign(new Error(`${cause}，没有连接服务器；${remedy}`), { code: 'EPROXYUNRESOLVED', stop, cause });
+  const hint = '可在终端设置 HTTPS_PROXY';
+  const remedy = stop === 'pac' ? `${hint}，或先打开代理软件` : hint;
+  return Object.assign(new Error(`${cause}，没有连接服务器；${remedy}`), { code: 'EPROXYUNRESOLVED', stop, cause, hint });
+}
+
+/**
+ * The same error for a proxy the environment names and this process cannot
+ * follow (SOCKS4, an address it does not recognise, some cases under Bun;
+ * #290), or null. As for a vendor account, a host on the user's `NO_PROXY`
+ * goes direct by the user's own rule, and loopback always does.
+ */
+function envProxyServerBlock(url) {
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return null;
+  }
+  const block = isLoopback(target.hostname) ? null : envProxyBlockFor([target.href]);
+  if (!block) return null;
+  const hint = '请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:// 代理地址';
+  return Object.assign(new Error(`${block.cause}，没有连接服务器；${hint}`), {
+    code: 'EPROXYUNRESOLVED', stop: 'environment', cause: block.cause, hint,
+  });
 }
 
 const isLoopback = host => {
@@ -239,6 +261,17 @@ export function systemProxyServerBlock(url) {
   if (hop.route === 'stop') return proxyUnresolvedError(hop.reason);
   if (installed.mode === 'bun' && hop.route === 'proxy') return proxyUnresolvedError('bun');
   return null;
+}
+
+/**
+ * Why a request to `url` (our server, `doctor`'s probes) must not be sent now,
+ * or null: the proxy the environment names cannot be followed, or, without
+ * one, the system proxy's route cannot be worked out. The error is the same
+ * kind for both, so the sync line, the sync history (`proxy_unresolved`) and
+ * `doctor` treat them alike.
+ */
+export function serverRouteBlock(url) {
+  return envProxyServerBlock(url) ?? systemProxyServerBlock(url);
 }
 
 /** Test hook: undo `setupSystemProxy()`. */

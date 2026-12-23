@@ -31,6 +31,22 @@ export function loadConfig() {
 }
 
 /**
+ * Change only `changes` in config.json, for a command that has held its config
+ * in memory while others may have written the file: a sync runs for seconds to
+ * minutes, and a desktop app's 「重置配置」 or re-link in between used to be
+ * undone, old key included, by the sync writing its whole copy back (#266).
+ * Re-reads the file right before writing. Writes nothing and returns false when
+ * the file is gone or unreadable, or no longer holds the key the command
+ * started with. A change of `undefined` removes that field.
+ */
+export function patchConfig(apiKey, changes) {
+  const current = loadConfig();
+  if (!current?.apiKey || current.apiKey !== apiKey) return false;
+  saveConfig({ ...current, ...changes });
+  return true;
+}
+
+/**
  * Write the domain move to config.json so the desktop apps, which read the
  * file for their dashboard, follow without an app update. Re-reads the file
  * right before writing and patches only the URL fields, so a key or setting a

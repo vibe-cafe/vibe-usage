@@ -23,7 +23,7 @@ import { installRoutedTunnel, proxyFetch } from '../src/proxy-tunnel.js';
 import { systemProxyRoute, systemProxySettings } from '../src/system-proxy.js';
 import { beginSystemProxyRound, resetSystemProxyForTests, setupSystemProxy, systemProxyServerBlock } from '../src/system-route.js';
 import { syncFailureFromError } from '../src/sync-history.js';
-import { deadPort, proxyStandIns, regQuery, scutilTop, SECURE_HOST, systemProxyHook, TEST_CA_FILE } from '../test-support/proxy-stand-ins.js';
+import { deadPort, proxyStandIns, regQuery, RESOLVE_SECURE_HOST, scutilTop, SECURE_HOST, systemProxyHook, TEST_CA_FILE } from '../test-support/proxy-stand-ins.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CLI = join(ROOT, 'bin', 'vibe-usage.js');
@@ -168,7 +168,7 @@ test('where the route cannot be worked out nothing is sent, and the next sync up
   assert.match(`${summary.stdout}${summary.stderr}`, /读不到系统代理（设置读不懂）的线路，没有连接服务器；可在终端设置 HTTPS_PROXY/);
   const status = await h.cli(['status'], { VIBE_USAGE_SYSTEM_PROXY: '1' });
   assert.match(status.stdout, /账号: 读不到系统代理（设置读不懂）的线路，没有连接服务器/);
-  assert.match(status.stdout, /最近一次同步: 读不到系统代理的线路，本次未上传/);
+  assert.match(status.stdout, /最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传（下次自动重试；/);
   const doctor = JSON.parse((await h.cli(['doctor', '--json'], { VIBE_USAGE_SYSTEM_PROXY: '1' })).stdout);
   assert.equal(doctor.network.server.error, 'proxy_unresolved');
   assert.equal(doctor.network.npmRegistry.error, 'proxy_unresolved');
@@ -181,6 +181,92 @@ test('where the route cannot be worked out nothing is sent, and the next sync up
   const quiet = await h.sync({ VIBE_USAGE_SYSTEM_PROXY: h.hook('scutil', scutilTop({ https: h.httpProxy })) });
   assert.equal(quiet.code, 0, quiet.stderr);
   assert.equal(h.received.length, 3, 'nothing sent twice');
+});
+
+test('a proxy variable the CLI cannot follow (SOCKS4) stops requests to our server too, never direct (#290)', async t => {
+  const h = await harness(t);
+  // Here a direct request would arrive: the server's name resolves to this machine.
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy_test', apiUrl: h.secureDirectBase, hostname: 'proxy-test' }));
+  const direct = { NODE_OPTIONS: RESOLVE_SECURE_HOST, npm_config_registry: `${h.secureDirectBase}/registry/` };
+  const socks4 = { ...direct, HTTPS_PROXY: `socks4://${h.socks}` };
+  const nothing = { secure: [], plain: [], proxy: [] };
+
+  const paused = await h.sync(socks4);
+  assert.deepEqual(h.seen, nothing, 'not a single request');
+  assert.equal(paused.code, 1);
+  assert.match(paused.stderr, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），本次未上传，下次自动重试；请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:\/\/ 代理地址/);
+  assert.equal(h.lastFailure(), 'proxy_unresolved');
+  assert.equal(h.stateKeys(), 0, 'nothing committed');
+
+  const summary = await h.cli(['summary'], socks4);
+  assert.notEqual(summary.code, 0);
+  assert.match(`${summary.stdout}${summary.stderr}`, /设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），没有连接服务器；请把 HTTPS_PROXY 和 HTTP_PROXY 都设成 http:\/\/ 代理地址/);
+  const status = await h.cli(['status'], socks4);
+  assert.match(status.stdout, /账号: 设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），没有连接服务器/);
+  assert.match(status.stdout, /最近一次同步: 按代理设置找不到发往服务器的线路，本次未上传/);
+  const doctor = JSON.parse((await h.cli(['doctor', '--json'], socks4)).stdout);
+  assert.equal(doctor.network.server.error, 'proxy_unresolved');
+  assert.equal(doctor.network.npmRegistry.error, 'proxy_unresolved');
+  assert.deepEqual(h.seen, nothing);
+
+  // An address the user listed in NO_PROXY stays the user's own direct rule.
+  const listed = await h.sync({ ...socks4, NO_PROXY: SECURE_HOST });
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.equal(h.received.length, 3, 'everything not sent before goes up, once');
+  assert.deepEqual(h.seen.proxy, []);
+
+  // The remedy the line names works whatever ALL_PROXY says; HTTPS_PROXY alone leaves http to it.
+  h.clear();
+  const http = `http://${h.httpProxy}`;
+  const half = await h.sync({ ...direct, ALL_PROXY: `socks4://${h.socks}`, HTTPS_PROXY: http });
+  assert.equal(half.code, 1);
+  assert.deepEqual(h.seen, nothing);
+  const both = await h.sync({ ...direct, ALL_PROXY: `socks4://${h.socks}`, HTTPS_PROXY: http, HTTP_PROXY: http });
+  assert.equal(both.code, 0, both.stderr);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.every(line => line.startsWith('http CONNECT ')), h.seen.proxy.join('\n'));
+
+  // A SOCKS5 proxy the CLI can follow carries it too, nothing sent twice.
+  h.clear();
+  const followed = await h.sync({ ...direct, HTTPS_PROXY: `socks5://${h.socks}` });
+  assert.equal(followed.code, 0, followed.stderr);
+  assert.ok(h.seen.proxy.length > 0 && h.seen.proxy.length === h.seen.secure.length, h.seen.proxy.join('\n'));
+  assert.equal(h.received.length, 3);
+});
+
+test('ALL_PROXY=socks:// without a version goes through a SOCKS5 proxy; one that speaks only SOCKS4 fails, never direct (#290)', async t => {
+  const h = await harness(t);
+  // Here a direct request would arrive: the server's name resolves to this machine.
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy_test', apiUrl: h.secureDirectBase, hostname: 'proxy-test' }));
+  // A SOCKS4 server answers anything but version 4 with "request rejected".
+  const received = [];
+  const socks4 = net.createServer(socket => {
+    socket.on('error', () => {});
+    socket.on('data', data => { received.push(...data); socket.end(Buffer.from([0, 91, 0, 0, 0, 0, 0, 0])); });
+  });
+  await new Promise(resolve => socks4.listen(0, '127.0.0.1', resolve));
+  t.after(() => socks4.close());
+  const failed = await h.sync({ NODE_OPTIONS: RESOLVE_SECURE_HOST, ALL_PROXY: `socks://127.0.0.1:${socks4.address().port}/` });
+  assert.equal(failed.code, 1);
+  assert.deepEqual(h.seen, { secure: [], plain: [], proxy: [] }, 'not a single request');
+  assert.ok(received.length > 0 && received.length % 3 === 0, `${received}`);
+  assert.deepEqual([...new Set(received)].sort(), [0, 1, 5], 'only the SOCKS5 greeting, no host name');
+  assert.equal(h.lastFailure(), 'settings_unavailable');
+  assert.equal(h.stateKeys(), 0);
+
+  const followed = await h.sync({ NODE_OPTIONS: RESOLVE_SECURE_HOST, ALL_PROXY: `socks://${h.socks}/` });
+  assert.equal(followed.code, 0, followed.stderr);
+  assert.equal(h.received.length, 3);
+  assert.equal(h.seen.proxy.length, h.seen.secure.length);
+  assert.ok(h.seen.proxy.every(line => line === `socks5 ${new URL(h.secureDirectBase).host}`), h.seen.proxy.join('\n'));
+});
+
+test('a server on this machine is reached whatever the proxy variable says (#290)', async t => {
+  const h = await harness(t);
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ apiKey: 'vbu_system_proxy_test', apiUrl: h.plainBase, hostname: 'proxy-test' }));
+  const local = await h.sync({ HTTPS_PROXY: `socks4://${h.socks}`, HTTP_PROXY: `socks4://${h.socks}` });
+  assert.equal(local.code, 0, local.stderr);
+  assert.equal(h.received.length, 3);
+  assert.deepEqual(h.seen.proxy, []);
 });
 
 // Two syncs in one process, as the background service runs them: the system

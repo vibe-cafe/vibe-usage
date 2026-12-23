@@ -15,6 +15,7 @@ import { daemonSummary } from './daemon-service.js';
 import { KIRO_CREDITS_NOTICE, kiroOnCredits } from './parsers/kiro.js';
 import { sqliteImplementation } from './parsers/sqlite.js';
 import { MERGED_SOURCES, toolDetected } from './sources.js';
+import { serverRouteBlock } from './system-route.js';
 
 export { MERGED_SOURCES };
 
@@ -51,8 +52,9 @@ export const PROBE_ERRORS = Object.freeze({
   connection_reset: '连接被重置',
   tls_failed: 'TLS 证书校验失败',
   network_failed: '网络失败',
-  // The system proxy's route could not be worked out: nothing was sent (#261).
-  proxy_unresolved: '读不到系统代理的线路，没有发送',
+  // The system proxy's route could not be worked out (#261), or the proxy the
+  // environment names cannot be followed (#290): nothing was sent.
+  proxy_unresolved: '按代理设置找不到线路，没有发送',
 });
 
 export function probeErrorCode(err) {
@@ -74,7 +76,8 @@ export function probeErrorCode(err) {
  * proxy); without one, in a terminal or the background service on macOS /
  * Windows, by the system proxy -- a PAC answer included -- or not at all when
  * its route cannot be worked out (`proxy_unresolved`; `setupSystemProxy()`,
- * #261); directly only where there is no proxy to follow. Any
+ * #261) or the environment names a proxy this process cannot follow (#290);
+ * directly only where there is no proxy to follow. Any
  * HTTP response counts as reachable; only the time to the response is kept.
  * The request is destroyed after the response, so no keep-alive socket holds
  * the process open.
@@ -86,6 +89,11 @@ export function probeUrl(url, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
       target = new URL(url);
     } catch {
       resolve({ reachable: false, latencyMs: null, error: 'network_failed' });
+      return;
+    }
+    const blocked = serverRouteBlock(target);
+    if (blocked) {
+      resolve({ reachable: false, latencyMs: null, error: probeErrorCode(blocked) });
       return;
     }
     const started = Date.now();

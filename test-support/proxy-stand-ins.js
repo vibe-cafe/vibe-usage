@@ -15,6 +15,17 @@ const FIXTURE = new URL('../test/fixtures/proxy-tunnel/', import.meta.url);
 // The only name the test certificate is valid for; `.invalid` never resolves,
 // so a direct attempt cannot reach it.
 export const SECURE_HOST = 'tunnel-target.vibe-usage-proxy-test.invalid';
+/**
+ * `NODE_OPTIONS` for a child process in which the made-up name resolves to
+ * this machine. With the stand-in's own port in the address
+ * (`secureDirectBase`), a request sent direct is then received and recorded
+ * instead of failing unseen.
+ */
+export const RESOLVE_SECURE_HOST = `--import=data:text/javascript,${encodeURIComponent(`
+  import dns from 'node:dns';
+  const lookup = dns.lookup;
+  dns.lookup = (host, ...rest) => lookup(host === '${SECURE_HOST}' ? '127.0.0.1' : host, ...rest);
+`)}`;
 /** For `NODE_EXTRA_CA_CERTS` in a child process. */
 export const TEST_CA_FILE = fileURLToPath(new URL('cert.pem', FIXTURE));
 
@@ -104,6 +115,7 @@ export async function proxyStandIns(t, handler) {
   return {
     seen,
     secureBase: `https://${SECURE_HOST}`,
+    secureDirectBase: `https://${SECURE_HOST}:${securePort}`,
     plainBase: `http://127.0.0.1:${plainPort}`,
     plainPort,
     httpProxy: `127.0.0.1:${httpProxyPort}`,

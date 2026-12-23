@@ -159,11 +159,11 @@ function fixture(t) {
     read(name) { return JSON.parse(readFileSync(join(root, name))); },
   };
 }
-async function server(t, f, settings = {}) {
+async function server(t, f, settings = {}, { onSettings } = {}) {
   const received = [];
   const stored = new Map();
   const http = createServer((req, res) => {
-    if (req.url.split('?')[0] === '/api/usage/settings') { res.end(JSON.stringify({ uploadProject: false, ...settings })); return; }
+    if (req.url.split('?')[0] === '/api/usage/settings') { onSettings?.(); res.end(JSON.stringify({ uploadProject: false, ...settings })); return; }
     if (req.url === '/api/usage/account') { res.end('{}'); return; }
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -869,6 +869,20 @@ test('sync automatically chooses none on first use and current half-hour end aft
   assert.match(changed.stderr, /已确定切点/);
   const cut = Date.parse(f.read('config.json').magpieStartAt);
   assert.ok(cut > before && cut <= Date.now() + 1_800_000);
+});
+
+test('a cut that cannot be stored because the config was reset meanwhile is not applied (#266)', async t => {
+  const f = fixture(t);
+  const reset = { hostname: 'fixture-host' };
+  const { apiUrl, received } = await server(t, f, {}, { onSettings: () => f.write('config.json', reset) });
+  f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host' });
+  seedOmp(f); seedLedger(f);
+  const synced = await f.run(restrict(['omp']) + `const { runSync } = await import('./src/sync.js'); await runSync({ quiet: true, surface: 'daemon', throws: true });`);
+  assert.doesNotMatch(synced.stderr, /已确定切点/);
+  assert.deepEqual(f.read('config.json'), reset);
+  // Nobody will remember a cut, so the running sync keeps the original name:
+  // the next one cannot upload the same window again under another.
+  assert.deepEqual(received.flatMap(p => p.buckets).map(b => b.model), ['group/lab']);
 });
 
 test('an installed daemon leaves manual sync unrenamed until a daemon run sets the cut', { skip: process.platform !== 'darwin' }, async t => {

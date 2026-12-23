@@ -23,7 +23,8 @@
 // those requests still go through the user's proxy instead of being skipped.
 // Only what neither can follow (SOCKS4 and other unknown kinds, and Bun, which
 // cannot host the tunnel) is recorded, so callers holding a vendor credential
-// refuse to send (`envProxyBlock()`).
+// refuse to send (`envProxyBlock()`), and so do the requests to our own server
+// (`serverRouteBlock()` in system-route.js, #290).
 //
 // Loopback is always bypassed: the Antigravity quota and parser talk to a
 // language server on 127.0.0.1, which must never be sent to a proxy.
@@ -202,19 +203,22 @@ const BLOCK_MESSAGES = {
   unsupported: 'A proxy is configured but cannot be followed here (an unrecognised proxy address, or Bun without a full HTTPS_PROXY=http://…); not sent, to avoid a direct connection.',
 };
 
-const BLOCK_NOTICES = {
-  socks: '设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持），为避免直连已跳过',
-  unsupported: '设置了代理但无法照着走（代理地址无法识别，或在 Bun 下没有写成完整的 HTTPS_PROXY=http://…），为避免直连已跳过',
+const BLOCK_CAUSES = {
+  socks: '设置的 SOCKS 代理无法照着走（只支持 SOCKS5，Bun 下不支持）',
+  unsupported: '设置了代理但无法照着走（代理地址无法识别，或在 Bun 下没有写成完整的 HTTPS_PROXY=http://…）',
 };
 
 /**
- * Why a request carrying a vendor account must not be sent right now, or
- * null when it may. `message` is English free text for the quota contract;
- * `notice` is the Chinese clause for terminal and log output.
+ * Why a request that has to follow the environment's proxy must not be sent
+ * right now, or null when it may: one carrying a vendor account, and one to
+ * our own server (`serverRouteBlock()`, system-route.js). `message` is English
+ * free text for the quota contract; `notice` is the Chinese clause for
+ * terminal and log output, `cause` the same without what was skipped.
  */
 export function envProxyBlock(state = current.state) {
   if (state !== 'socks' && state !== 'unsupported') return null;
-  return { reason: state, message: BLOCK_MESSAGES[state], notice: BLOCK_NOTICES[state] };
+  const cause = BLOCK_CAUSES[state];
+  return { reason: state, message: BLOCK_MESSAGES[state], cause, notice: `${cause}，为避免直连已跳过` };
 }
 
 const DEFAULT_PORTS = { 'https:': '443', 'http:': '80' };
