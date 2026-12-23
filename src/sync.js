@@ -658,6 +658,11 @@ async function runSyncPasses({
           previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('kiro|')),
           uploadKey: b => bucketKey({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' }),
         } : {}),
+        // Its days keep the bucket start they were uploaded under when the
+        // computer's time zone changes (parsers/qwenpaw.js).
+        ...(source === 'qwenpaw' ? {
+          previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('qwenpaw|')),
+        } : {}),
         magpie,
         ...(source === 'antigravity' && guard?.scopes.has(source) ? { callModels: true } : {}),
         ...(source === 'codex' ? {

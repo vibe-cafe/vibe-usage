@@ -71,6 +71,8 @@ const CASES = [
   ['kiro: upload withheld: no token history available.', 'upload_withheld'],
   ['workbuddy: cannot read a session file', 'read_failed'],
   ['workbuddy: cannot stat a session file', 'read_failed'],
+  ['qwenpaw: 无法读取 token_usage.json (EACCES)，已保留上次同步数据', 'read_failed'],
+  ['qwenpaw: token_usage.json 结构不兼容或已损坏，已保留上次同步数据', 'unsupported_format'],
   [`codebuddy: 无法读取目录 ${HOME}/.codebuddy/projects: EACCES`, 'dir_unreadable'],
   [`codebuddy: 无法读取会话 ${HOME}/.codebuddy/projects/p/s.jsonl: EACCES`, 'read_failed'],
   // Cline
