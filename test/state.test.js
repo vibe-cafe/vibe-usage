@@ -11,7 +11,9 @@ const dir = mkdtempSync(join(tmpdir(), 'vibe-usage-state-test-'));
 process.env.VIBE_USAGE_STATE_DIR = dir;
 process.env.VIBE_USAGE_CONFIG_DIR = dir;
 
-const { loadState, saveState, clearState, pruneState, getStatePath, stateIdentity } = await import('../src/state.js');
+const {
+  loadState, saveState, clearState, pruneState, getStatePath, markStateReset, stateIdentity, watchStateReset,
+} = await import('../src/state.js');
 const { saveConfig, getConfigPath } = await import('../src/config.js');
 
 test('saveState/loadState round-trips buckets and sessions', () => {
@@ -46,6 +48,43 @@ test('saveState writes atomically without leaving temp files behind', () => {
 test('loadState treats a corrupt state file as empty (full re-upload)', () => {
   writeFileSync(getStatePath(), 'not json{', 'utf-8');
   assert.deepEqual(loadState(), { buckets: {}, sessions: {} });
+});
+
+test('a running sync sees a reset, and only a reset (#307)', () => {
+  const old = { buckets: { a: '1' }, sessions: {} };
+  clearState();
+  // Before the first state.json, and through any number of saves by others.
+  const first = watchStateReset();
+  assert.equal(first(), false);
+  saveState(old);
+  assert.equal(first(), false);
+  saveState({ buckets: {}, sessions: {} });
+  assert.equal(first(), false);
+  // An older CLI's reset, or the file deleted by hand: no mark, no file.
+  clearState();
+  assert.equal(first(), true);
+
+  // This CLI's reset is still seen once its re-upload has saved the file again.
+  saveState(old);
+  const second = watchStateReset();
+  clearState();
+  markStateReset();
+  saveState(old);
+  assert.equal(second(), true);
+  // The mark an earlier reset left means nothing to a sync that starts later.
+  const third = watchStateReset();
+  assert.equal(third(), false);
+  saveState(old);
+  assert.equal(third(), false);
+});
+
+test('saveState leaves the file alone when its caller is superseded', () => {
+  saveState({ buckets: { a: '1' }, sessions: {} });
+  assert.equal(saveState({ buckets: { a: '2' }, sessions: {} }, undefined, () => true), false);
+  assert.deepEqual(loadState().buckets, { a: '1' });
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false);
+  assert.equal(saveState({ buckets: { a: '2' }, sessions: {} }, undefined, () => false), true);
+  assert.deepEqual(loadState().buckets, { a: '2' });
 });
 
 test('clearState deletes the state file so the next sync re-uploads everything', () => {

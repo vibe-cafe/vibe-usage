@@ -877,12 +877,14 @@ test('a cut that cannot be stored because the config was reset meanwhile is not 
   const { apiUrl, received } = await server(t, f, {}, { onSettings: () => f.write('config.json', reset) });
   f.write('config.json', { apiKey: 'vbu_fixture', apiUrl, hostname: 'fixture-host' });
   seedOmp(f); seedLedger(f);
-  const synced = await f.run(restrict(['omp']) + `const { runSync } = await import('./src/sync.js'); await runSync({ quiet: true, surface: 'daemon', throws: true });`);
-  assert.doesNotMatch(synced.stderr, /已确定切点/);
+  // Nobody will remember a cut, and the account is gone: the running sync stops (#307).
+  await assert.rejects(f.run(restrict(['omp']) + `const { runSync } = await import('./src/sync.js'); await runSync({ quiet: true, surface: 'daemon', throws: true });`), (err) => {
+    assert.match(err.stderr, /CONFIG_CHANGED/);
+    assert.doesNotMatch(err.stderr, /已确定切点/);
+    return true;
+  });
   assert.deepEqual(f.read('config.json'), reset);
-  // Nobody will remember a cut, so the running sync keeps the original name:
-  // the next one cannot upload the same window again under another.
-  assert.deepEqual(received.flatMap(p => p.buckets).map(b => b.model), ['group/lab']);
+  assert.deepEqual(received, []);
 });
 
 test('an installed daemon leaves manual sync unrenamed until a daemon run sets the cut', { skip: process.platform !== 'darwin' }, async t => {

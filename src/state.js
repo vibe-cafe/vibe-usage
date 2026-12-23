@@ -3,7 +3,7 @@ import { DEFAULT_API_URL, isLegacyApiUrl, sameApiServer } from './api-url.js';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
-import { moveDirectoryOutOfFilePath } from './path-repair.js';
+import { isMissing, moveDirectoryOutOfFilePath } from './path-repair.js';
 
 // Persisted sync state, kept next to config.js's files (same dir + dev split).
 // Maps a stable item key -> hash of its mutable fields, recording what we have
@@ -16,6 +16,9 @@ import { moveDirectoryOutOfFilePath } from './path-repair.js';
 const STATE_DIR = process.env.VIBE_USAGE_STATE_DIR?.trim() || join(homedir(), '.vibe-usage');
 const isDev = process.env.VIBE_USAGE_DEV === '1';
 const STATE_FILE = join(STATE_DIR, isDev ? 'state.dev.json' : 'state.json');
+// A random mark `reset` replaces whenever it clears state.json (#307). A file
+// of its own, because an older CLI drops unknown fields when it saves state.json.
+const RESET_FILE = join(STATE_DIR, isDev ? 'state.dev.reset' : 'state.reset');
 
 export function getStatePath() {
   return STATE_FILE;
@@ -148,7 +151,12 @@ export function inspectStateIdentity(identity) {
   return sameIdentity(parsed.identity, identity) ? 'match' : 'mismatch';
 }
 
-export function saveState(state, identity) {
+/**
+ * Write state.json. `superseded` (a running sync's check, #307) is asked right
+ * before the file is replaced; when it answers yes nothing is written and the
+ * result is false.
+ */
+export function saveState(state, identity, superseded) {
   mkdirSync(STATE_DIR, { recursive: true });
   // Same EISDIR repair as config: a directory where the state file belongs
   // would block every save, and with it every incremental sync.
@@ -184,7 +192,9 @@ export function saveState(state, identity) {
   const tempPath = `${STATE_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     writeFileSync(tempPath, JSON.stringify(payload) + '\n', 'utf-8');
+    if (superseded?.()) return false;
     renameSync(tempPath, STATE_FILE);
+    return true;
   } finally {
     // No-op after a successful rename (the temp file is already gone); cleans
     // up the partial write if writeFileSync threw.
@@ -203,6 +213,43 @@ export function clearState() {
     // keeping the file would make reset's re-sync upload zero unchanged items.
     if (err?.code !== 'ENOENT') throw err;
   }
+}
+
+function resetMark() {
+  try {
+    return readFileSync(RESET_FILE, 'utf-8');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Tell the syncs already running that the state they loaded is void. Call after
+ * clearing it: watchStateReset() reads the mark before the state, so no sync
+ * can hold the old state together with the new mark.
+ */
+export function markStateReset() {
+  try {
+    writeFileSync(RESET_FILE, randomBytes(8).toString('hex'), 'utf-8');
+  } catch { /* Not worth failing the reset: a missing state.json is noticed too. */ }
+}
+
+/**
+ * Call right before loadState(); the function returned says whether the state
+ * was cleared since: `reset` left a new mark, or a state.json that was there is
+ * gone (an older CLI's reset, deleted by hand). Another sync's save is neither:
+ * it does not touch the mark and replaces the file in one rename.
+ */
+export function watchStateReset() {
+  const before = resetMark();
+  let existed = !isMissing(STATE_FILE);
+  return () => {
+    const mark = resetMark();
+    if (mark && mark !== before) return true;
+    if (isMissing(STATE_FILE)) return existed;
+    existed = true;
+    return false;
+  };
 }
 
 // Composite key must mirror the server dedup key so a project rename or

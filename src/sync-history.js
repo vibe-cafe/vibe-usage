@@ -60,9 +60,10 @@ export const SYNC_FAILURE_CODES = Object.freeze({
   // unreadable settings, Bun; #261), or the environment names a proxy the CLI
   // cannot follow (SOCKS4; #290): nothing was sent, the next sync retries.
   proxy_unresolved: '按代理设置找不到发往服务器的线路，本次未上传',
-  // The rebuild after a `reset` found config.json reset or linked to another
-  // account (#266): nothing was sent, the rebuild waits for the account.
-  config_changed: '同步期间配置被重置或换了账号，本次未上传',
+  // What the sync started with is void: config.json was reset or linked to
+  // another account (#266), or a `reset` cleared the upload state (#307). It
+  // stopped there; `partial` when batches had already gone up.
+  config_changed: '同步期间配置被重置、换了账号或运行了 reset，已停止上传',
   unexpected_error: '意外错误',
 });
 

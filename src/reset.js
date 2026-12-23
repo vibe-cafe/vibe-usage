@@ -4,7 +4,7 @@ import { hostname as getHostname } from 'node:os';
 import { loadConfig, patchConfig } from './config.js';
 import { deleteAllData } from './api.js';
 import { runSync } from './sync.js';
-import { clearState, inspectStateIdentity, loadState, saveState, stateIdentity } from './state.js';
+import { clearState, inspectStateIdentity, loadState, markStateReset, saveState, stateIdentity } from './state.js';
 import { success, failure, arrow, link, dim } from './output.js';
 
 function prompt(question) {
@@ -128,9 +128,11 @@ export async function runReset(args = [], deps = {}) {
   // must leave the next ordinary run with empty hashes and a pending rebuild.
   // Progress an account linked meanwhile already saved is not touched: the
   // deleted account starts empty next to it anyway.
+  const cleared = { buckets: {}, sessions: {}, ...(rebuildMagpie ? { rebuildMagpie: true } : {}) };
   if (!replaced || inspectStateIdentity(identity) !== 'mismatch') {
-    if (rebuildMagpie) saveState({ rebuildMagpie: true }, identity);
+    if (rebuildMagpie) saveState(cleared, identity);
     else clearState();
+    markStateReset();
   }
   if (replaced) {
     console.error(failure('删除期间配置被重置或换了账号，没有重新上传。'));
@@ -145,7 +147,9 @@ export async function runReset(args = [], deps = {}) {
 
   console.log();
   console.log(dim('  从本地日志重新同步...'));
-  await resync();
+  // Handed over, not read back from the file: a background service that still
+  // runs an older CLI may have written its copy of the old state there (#307).
+  await resync({ uploadState: cleared });
 
   console.log();
   console.log(`${arrow('Dashboard')} ${link(`${apiUrl}/usage`)}`);
