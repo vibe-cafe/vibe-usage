@@ -1193,11 +1193,12 @@ Test hooks (env vars honored at module load, set them before importing):
 ### Releasing
 
 1. Merge the version PR into `main`.
-2. Push the tag `vX.Y.Z` on that commit. (Creating a GitHub Release with a new `v*` tag pushes one too.)
+2. Tag `main` as it is after the merge and push the tag: `git fetch origin main && git tag vX.Y.Z origin/main && git push origin vX.Y.Z`. Not the version PR's own commit: it may lack what `main` gained meanwhile. (Creating a GitHub Release with a new `v*` tag pushes one too.)
 3. `.github/workflows/release.yml` does the rest: `preflight` (tag against both package files, `main` and the registry, then the tests), `publish` (`npm publish` through npm trusted publishing, no stored token), `verify` (`scripts/release.sh --verify X.Y.Z`: waits for the registry, unpacks the tarball, starts it with `npx`).
 
 **Pushing the tag is releasing: the version reaches every desktop user within about 30 minutes, so it needs Hogan's explicit go-ahead at the time.**
 
+- **If `preflight` fails, nothing was published**: fix the cause, then re-run it; a tag on the wrong commit has to be deleted and pushed again. If `publish` fails, check the registry first (`npm view --prefer-online @vibe-cafe/vibe-usage version`); re-running it is releasing again and needs the same go-ahead.
 - **If `verify` fails, first re-run only that job** ("Re-run failed jobs"): the version is already published, and the registry may just be slow. Never publish again to retry; npm refuses a version it already has. If it fails again, read its log: a package that is really broken needs a new version.
 - **One-time setup on npmjs.com** (package Settings → Trusted Publisher → GitHub Actions): organization `vibe-cafe`, repository `vibe-usage`, workflow filename `release.yml`, environment empty; tick `Allow npm publish`, leave `Allow npm dist-tag` unticked. npm does not check these values when saving, and a wrong one shows up only when the `publish` job fails, usually with `ENEEDAUTH`. Organization, repository and filename cannot be changed later; delete the connection and create a new one. A new connection expires unless a publish succeeds through it within 2 days, so create it right before a release.
 - npm's staged publishing (approve each version on npmjs.com) was built first and not adopted, because it adds a web step to every release.

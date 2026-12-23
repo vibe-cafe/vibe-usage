@@ -52,8 +52,9 @@ verify_release() {
   # 只认 exit code 不够，要拆开看 src/ 真的在包里。
   # 不用 grep -q：它一匹配就退出，GNU tar 会收到 SIGPIPE，在 pipefail 下被误判成没有 src/
   tmp=$(mktemp -d) || die "建不出临时目录"
-  ( cd "${tmp}" && npm pack "${PKG}@${VER}" --prefer-online >/dev/null 2>&1 \
-    && tar tzf ./*.tgz | grep '^package/src/' >/dev/null ) \
+  ( cd "${tmp}" && npm pack "${PKG}@${VER}" --prefer-online --loglevel=error >/dev/null ) \
+    || die "下载 ${PKG}@${VER} 失败，原因见上面 npm 的报错"
+  ( cd "${tmp}" && tar tzf ./*.tgz | grep '^package/src/' >/dev/null ) \
     || die "解包验收失败：${PKG}@${VER} 的 tarball 里没看到 src/"
   echo "tarball 里 src/ 存在 ✓"
 
