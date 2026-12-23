@@ -15,6 +15,10 @@ const { saveConfig } = await import('../src/config.js');
 const { saveState, loadState, getStatePath } = await import('../src/state.js');
 const { runReset } = await import('../src/reset.js');
 
+// The runner reads this file's results from the same stdout: printing there now
+// and then breaks its parsing ("Unable to deserialize cloned data") on CI.
+test.beforeEach((t) => { t.mock.method(console, 'log', () => {}); });
+
 function seed() {
   saveConfig({ apiKey: 'vbu_test', hostname: 'persisted-host' });
   saveState({

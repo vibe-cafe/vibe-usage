@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSy
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { moveDirectoryOutOfFilePath } from './path-repair.js';
-import { migrateConfigApiUrl, sameApiServer, DEFAULT_API_URL } from './api-url.js';
+import { isMissing, moveDirectoryOutOfFilePath } from './path-repair.js';
+import { currentApiUrl, migrateConfigApiUrl, sameApiServer, DEFAULT_API_URL } from './api-url.js';
 import { migrateStateIdentityApiUrl } from './state.js';
 
 // VIBE_USAGE_CONFIG_DIR overrides the dir (test hook).
@@ -44,6 +44,17 @@ export function patchConfig(apiKey, changes) {
   if (!current?.apiKey || current.apiKey !== apiKey) return false;
   saveConfig({ ...current, ...changes });
   return true;
+}
+
+/**
+ * Whether config.json stopped naming the account and server a sync started
+ * with: another key or server, no key, or no file (#307). A file that does not
+ * parse is one being written (saveConfig() is not atomic) and says nothing.
+ */
+export function linkReplaced(apiKey, apiUrl) {
+  const current = loadConfig();
+  if (!current) return isMissing(CONFIG_FILE);
+  return current.apiKey !== apiKey || !sameApiServer(currentApiUrl(current.apiUrl), apiUrl);
 }
 
 /**

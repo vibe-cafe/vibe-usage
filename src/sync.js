@@ -1,9 +1,9 @@
 import { hostname as osHostname } from 'node:os';
 import { currentApiUrl, sameApiServer } from './api-url.js';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { loadConfig, patchConfig, persistApiUrlMigration } from './config.js';
+import { linkReplaced, loadConfig, patchConfig, persistApiUrlMigration } from './config.js';
 import {
-  loadState, saveState, pruneState, stateIdentity, migrateStateIdentityApiUrl,
+  loadState, saveState, pruneState, stateIdentity, migrateStateIdentityApiUrl, watchStateReset,
   bucketKey, bucketHash, sessionKey, sessionHash, activityKey, activityHash,
 } from './state.js';
 import { ingest, fetchSettings, registerCodexUltrafastStart } from './api.js';
@@ -339,6 +339,7 @@ async function runSyncPasses({
   quiet = false,
   surface = 'cli',
   codexExtraHome,
+  uploadState,
 } = {}, config, record) {
 
   // Every write below changes only its own fields in the file as it is now, and
@@ -433,10 +434,49 @@ async function runSyncPasses({
     }
   }
 
+  // What the server accepted so far in this runSync, across both passes. A
+  // pass that uploaded only sessions (e.g. Qoder CLI) counts as an upload too.
+  // The sync record owns the counter, so every failure records it as well.
+  const uploadedSoFar = record.uploaded;
+  const uploadedAnything = () => uploadedSoFar.buckets > 0 || uploadedSoFar.sessions > 0;
+  const partialLabel = () => {
+    const parts = [`${uploadedSoFar.buckets} buckets`];
+    if (uploadedSoFar.sessions > 0) parts.push(`${uploadedSoFar.sessions} sessions`);
+    return `部分完成（已上传 ${parts.join(' · ')}）`;
+  };
+
+  // Once `reset` cleared the upload state, or config.json names another account
+  // or server, what this sync holds in memory is void (#307): writing it back
+  // would hide the deleted history from the re-upload, and the rest would go to
+  // the account it started with. Asked before every upload request and right
+  // before state.json is replaced; the next sync takes over what is left.
+  const stateReset = watchStateReset();
+  const superseded = () => {
+    if (linkReplaced(config.apiKey, apiUrl)) {
+      return ['同步期间配置被重置或换了账号，已停止上传，剩下的由下一次同步上传',
+        'config.json was reset or linked to another account during the sync'];
+    }
+    return stateReset() && ['同步期间上传进度被清空（运行了 reset），已停止上传，历史会重新上传',
+      'the upload state was cleared by a reset during the sync'];
+  };
+  const stopIfSuperseded = () => {
+    const reason = superseded();
+    if (!reason) return;
+    status.stop();
+    console.error(failure(`${uploadedAnything() ? partialLabel() : '同步未完成'}: ${reason[0]}`));
+    record.finish({ failure: { code: 'config_changed' } });
+    if (throws) throw Object.assign(new Error(reason[1]), { code: 'CONFIG_CHANGED' });
+    process.exit(1);
+  };
+  const commitState = () => {
+    if (!saveState(state, identity, superseded)) stopIfSuperseded();
+  };
+
   // Loaded before parsing so a stateful parser can use the previous run's
   // diagnostics (Cursor uses the last event time to gate its events fallback
   // and avoid re-uploading already-known history under a different model id).
-  const state = loadState(identity);
+  // `uploadState`: the empty state a `reset` hands its own re-upload.
+  const state = uploadState ?? loadState(identity);
   const rebuildMagpie = state.rebuildMagpie === true;
   let rebuildIncomplete = false;
   const guard = readWindowSettings(confirmedSettings, host);
@@ -455,6 +495,7 @@ async function runSyncPasses({
     }
     config.magpieStartAt = 'none';
   }
+  stopIfSuperseded();
   // Asked by both cut rules below, at most once per sync and only if one of
   // them needs it: on Windows the answer is a PowerShell call. Only a service
   // that can still start counts (#238): one whose registered node/npx/bin is
@@ -564,7 +605,7 @@ async function runSyncPasses({
       && !ledger.incomplete && !rebuildIncomplete && !codexHeld
       && ![...windowIssues.keys()].some(source => MAGPIE_SOURCES.has(source))) {
       delete state.rebuildMagpie;
-      saveState(state, identity);
+      commitState();
     }
     const notice = windowNotice();
     if (!codexHeld && !windowFailure) {
@@ -585,16 +626,6 @@ async function runSyncPasses({
   // the upload client (one syncId per runSync) is created once.
   let syncClient = null;
   let batchesSent = 0;
-  // What the server accepted so far in this runSync, across both passes. A
-  // pass that uploaded only sessions (e.g. Qoder CLI) counts as an upload too.
-  // The sync record owns the counter, so every failure records it as well.
-  const uploadedSoFar = record.uploaded;
-  const uploadedAnything = () => uploadedSoFar.buckets > 0 || uploadedSoFar.sessions > 0;
-  const partialLabel = () => {
-    const parts = [`${uploadedSoFar.buckets} buckets`];
-    if (uploadedSoFar.sessions > 0) parts.push(`${uploadedSoFar.sessions} sessions`);
-    return `部分完成（已上传 ${parts.join(' · ')}）`;
-  };
   let identityNoticeShown = false;
   let projectNoticeShown = false;
   const announceIdentityChange = () => {
@@ -688,6 +719,7 @@ async function runSyncPasses({
   // Any early return can leave the reserved last batch empty. Count requests,
   // since a real batch can carry only sessions or have zero accepted buckets.
   if (firstPassBatches > 0 && batchesSent === firstPassBatches) {
+    stopIfSuperseded();
     try {
       await ingest(apiUrl, config.apiKey, [], {
         client: forBatch(syncClient, batchesSent, batchesSent + 1),
@@ -887,7 +919,7 @@ async function runSyncPasses({
       const pruned = before - size();
       for (const { source, code } of reportParserInfoChanges(state, parserInfos)) record.noteWarning(source, code);
       const metaChanged = recordParserInfos(state, parserInfos);
-      if (pruned > 0 || metaChanged) saveState(state, identity);
+      if (pruned > 0 || metaChanged) commitState();
       if (!quiet && parserProgress.length > 0) {
         for (const p of parserProgress) {
           console.log(dim(`  ${p.source}: 正在建立本地索引 ${p.completed}/${p.total}（下次同步继续）`));
@@ -1112,7 +1144,7 @@ async function runSyncPasses({
     }
     pruneState(state, liveBucketKeys, liveSessionKeys, completeSources, liveActivityKeys);
     const pruned = before - stateSize();
-    if (pruned > 0 || metaChanged || plan.retriesPruned) saveState(state, identity);
+    if (pruned > 0 || metaChanged || plan.retriesPruned) commitState();
 
     if (changedBuckets.length === 0 && changedSessions.length === 0 && changedActivity.length === 0
       && !plan.send.length && !plan.held.length) {
@@ -1200,6 +1232,7 @@ async function runSyncPasses({
         // passes numbers what it sent, and the next pass continues from there.
         const batchIndex = final ? passStart + batchIdx : batchesSent;
         let batchBytes = 0;
+        stopIfSuperseded();
         const result = await ingest(apiUrl, config.apiKey, batch, {
           client: forBatch(syncClient, batchIndex, batchCount),
           windowGuard,
@@ -1317,7 +1350,7 @@ async function runSyncPasses({
             activityUnacknowledged = true;
           }
         }
-        if (batchStateChanged) saveState(state, identity);
+        if (batchStateChanged) commitState();
         // Same moment the batch is committed to state.json: if a desktop app
         // kills the process later (its 120s timeout while Cursor is still
         // exporting), the history still shows what reached the server, and
@@ -1369,6 +1402,7 @@ async function runSyncPasses({
 
       return totalIngested;
     } catch (err) {
+      if (err.code === 'CONFIG_CHANGED') throw err; // already reported
       // Every failure line says what this runSync already delivered (both
       // passes, buckets and sessions): when only the slow source's pass fails,
       // the other tools did reach the server. It goes to stderr on one line,

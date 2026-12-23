@@ -25,3 +25,17 @@ export function moveDirectoryOutOfFilePath(path) {
     if (err?.code !== 'ENOENT') throw err;
   }
 }
+
+/**
+ * Whether there is no file at `path`. Only ENOENT says so: on Windows a file
+ * another process is replacing can refuse the stat for a moment, and
+ * existsSync() reports that as missing too.
+ */
+export function isMissing(path) {
+  try {
+    statSync(path);
+    return false;
+  } catch (err) {
+    return err?.code === 'ENOENT';
+  }
+}
