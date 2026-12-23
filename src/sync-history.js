@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { COLLECTOR_VERSION, SURFACES, resolveSurface } from './client-meta.js';
 import { isWarningCode } from './warning-codes.js';
-import { windowReasons } from './window-guard.js';
+import { guardSource, windowReasons } from './window-guard.js';
 
 /**
  * Local record of the last 10 syncs, ~/.vibe-usage/sync-history.json
@@ -346,7 +346,7 @@ function sanitizeTool(source, raw) {
     const reasons = {};
     for (const code of windowReasons) if (count(stats.reasons?.[code])) reasons[code] = count(stats.reasons[code]);
     tool.windowGuard = { accepted: count(stats.accepted), held: count(stats.held), rejected: count(stats.rejected), reasons };
-    if (source === 'antigravity' && count(stats.retainedHistory)) tool.windowGuard.retainedHistory = stats.retainedHistory;
+    if (guardSource(source) && count(stats.retainedHistory)) tool.windowGuard.retainedHistory = stats.retainedHistory;
   }
   return tool;
 }

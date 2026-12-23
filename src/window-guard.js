@@ -152,7 +152,7 @@ function partitionWindows(buckets, sources, state) {
 }
 
 function matchesRetainedTarget(unit, hostname, state) {
-  if (unit.source !== 'antigravity' || !unit.rows.length || !state.windowRetries) return false;
+  if (!unit.rows.length || !state.windowRetries) return false;
   unit.retryKey = sha([hostname, unit.source, unit.time]);
   const hint = state.windowRetries[unit.retryKey];
   if (hint?.mode !== 'retained') return false;
@@ -285,12 +285,12 @@ export function receipts(request, reply) {
   return grouped;
 }
 
-// ag-call-v1 covers all history. A model borrowed by an older collector
-// cannot be reassigned on the server. Remember the local target so only a
-// change to that half hour triggers another comparison.
-export function isRetainedHistory(source, { status, code }) {
-  return source === 'antigravity' && status === 'held'
-    && (code === 'retained_rows' || code === 'row_regression');
+// The server cannot rename what an older collector uploaded: a model that
+// Antigravity borrowed, or a Magpie group whose ledger had rotated (#311).
+// Remember the local target so only a change to that half hour triggers
+// another comparison.
+export function isRetainedHistory({ status, code }) {
+  return status === 'held' && (code === 'retained_rows' || code === 'row_regression');
 }
 
 export function commitWindow(state, unit, decision) {
@@ -300,7 +300,7 @@ export function commitWindow(state, unit, decision) {
     if (state.windowRetries) delete state.windowRetries[unit.retryKey];
     return true;
   }
-  if (isRetainedHistory(unit.source, decision)) {
+  if (isRetainedHistory(decision)) {
     // A 0.15.18 daemon still diffs against these hashes. Replacing them
     // would make it resend the original rows and abort its batch on 409.
     const retries = state.windowRetries ??= {};

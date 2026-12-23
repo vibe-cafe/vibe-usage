@@ -327,13 +327,17 @@ In practice this affects the half hour in which you upgrade while using
 Antigravity. An explicit `reset` clears cloud data and re-uploads everything
 still in the local logs with the new attribution.
 
+The same applies to the five tools that can use Magpie. Through 0.15.18, the
+CLI did not read rotated Magpie ledgers and uploaded those calls under their
+routing group, such as `group/lab`. The cloud keeps these half hours under
+the group name, which has no price, and later syncs finish normally.
+
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes
-on later syncs. Other holds, including the same model conflicts for Magpie
-tools, report a failed or partially completed sync and retry. Upgrade all
-collectors and restart installed background services. An older collector
-cannot write protected rows. A server without the capability uses the prior
-attribution and local checks. No reset is needed to upgrade.
+on later syncs. Other holds report a failed or partially completed sync and
+retry. Upgrade all collectors and restart installed background services. An
+older collector cannot write protected rows. A server without the capability
+uses the prior attribution and local checks. No reset is needed to upgrade.
 
 ## Magpie model attribution
 
@@ -432,7 +436,8 @@ Restore the ledger, upgrade all collectors, and check its location. In
 particular, a service may not inherit your `XDG_CONFIG_HOME`; this can cause
 held windows until the service can see the same ledger. Uninstalling Magpie
 with ledger deletion also holds already-restored windows; new windows retain
-their original names.
+their original names. With server verification, the cloud keeps its value in
+both cases, and `status` counts these half hours as **云端沿用原值的时间段**.
 
 For less reliance on the ledger, set Magpie's `replyModel` to `member`. Claude
 Code records the actual provider/model directly, and Pi records it in

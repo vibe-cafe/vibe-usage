@@ -124,7 +124,8 @@ async function fixture(t) {
         continue;
       }
       const key = b.source + b.bucketStart;
-      const row = [b.project, b.model, b.inputTokens, 0, 0, 0, 0, 0];
+      const row = [b.project, b.model, b.inputTokens, b.outputTokens ?? 0, b.cachedInputTokens ?? 0,
+        b.reasoningOutputTokens ?? 0, b.cacheCreation5mTokens ?? 0, b.cacheCreation1hTokens ?? 0];
       if (!table.has(key)) table.set(key, new Map());
       table.get(key).set(rowKey(row), row);
     }
@@ -284,16 +285,20 @@ test('a permanent Antigravity split exits cleanly on upgrade and three more CLI 
   assert.match(status.stdout, /Antigravity.*已上传 1 buckets \/ 0 sessions/);
 });
 
-for (const scenario of ['split', 'split and rename', 'split and Cursor progress']) {
-  test('0.15.18 daemon and current CLI share retained history: ' + scenario, async t => {
+for (const [source, high, medium, corrected] of [
+  [ag, 'High', 'Medium', 'unknown'],
+  ['codex', 'group/lab', 'group/other', 'magpie/codex/lab'],
+]) for (const scenario of ['split', 'split and rename', 'split and Cursor progress']) {
+  test('0.15.18 daemon and current CLI share retained ' + source + ' history: ' + scenario, async t => {
     const f = await fixture(t);
     const rename = scenario === 'split and rename';
     const cursor = scenario === 'split and Cursor progress';
-    const original = [bucket('High', 100)];
-    const target = [bucket('High', 60), bucket('unknown', 40)];
+    const row = (model, tokens, at = start) => bucket(model, tokens, at, 'project', source);
+    const original = [row(high, 100)];
+    const target = [row(high, 60), row(corrected, 40)];
     if (rename) {
-      original.push(bucket('Medium', 23, next));
-      target.push(bucket('unknown', 23, next));
+      original.push(row(medium, 23, next));
+      target.push(row(corrected, 23, next));
     }
     // Optional real 0.15.18 checkout. Otherwise use the legacy sync path
     // and emulate the fields its state writer drops on an unrelated save.
@@ -305,7 +310,7 @@ for (const scenario of ['split', 'split and rename', 'split and Cursor progress'
         import { parsers } from './src/parsers/index.js';
         import { runSync } from './src/sync.js';
         for (const id of Object.keys(parsers)) delete parsers[id];
-        parsers.antigravity = async () => ${JSON.stringify(legacy ? original : target)};
+        parsers['${source}'] = async () => ${JSON.stringify(legacy ? original : target)};
         if (${round > 0}) parsers.hermes = async () => Array.from({ length: 103 }, (_, i) => ({
           source: 'hermes', project: 'p', model: 'm' + i, bucketStart: '${start}', inputTokens: 1, totalTokens: 1,
         }));
@@ -324,7 +329,7 @@ for (const scenario of ['split', 'split and rename', 'split and Cursor progress'
     }
     await sync(true, 0);
     await sync(false, 0);
-    assert.equal(history().tools[ag].windowGuard.retainedHistory, original.length);
+    assert.equal(history().tools[source].windowGuard.retainedHistory, original.length);
     for (let round = 1; round <= 4; round++) {
       const offset = f.bodies.length;
       await sync(true, round);
@@ -336,11 +341,11 @@ for (const scenario of ['split', 'split and rename', 'split and Cursor progress'
       assert.equal(loadState().windowRetries === undefined, rewritten);
       await sync(false, round);
       assert.equal(f.bodies.length, offset + batches.length + Number(rewritten));
-      assert.equal(history().tools[ag].windowGuard?.retainedHistory, rewritten ? original.length : undefined);
+      assert.equal(history().tools[source].windowGuard?.retainedHistory, rewritten ? original.length : undefined);
       assert.equal(history().uploaded.buckets, 0);
       for (const b of original) {
-        assert.equal(f.total(ag, b.bucketStart), b.totalTokens);
-        assert.deepEqual([...f.table.get(ag + b.bucketStart).values()].map(row => row[1]), [b.model]);
+        assert.equal(f.total(source, b.bucketStart), b.totalTokens);
+        assert.deepEqual([...f.table.get(source + b.bucketStart).values()].map(row => row[1]), [b.model]);
       }
     }
   });
@@ -366,23 +371,30 @@ test('growth in a split half hour is rechecked against the original cloud rows',
   assert.equal(f.bodies.length, 4);
 });
 
-test('a retained half hour and a retryable delta in the same batch stay separate', async t => {
+for (const [source, corrected] of [[ag, 'unknown'], ['codex', 'magpie/codex/lab']]) test(source
+  + ': a retained half hour and a retryable delta in the same batch stay separate', async t => {
   const f = await fixture(t);
-  f.rows = [bucket('High', 100), bucket('High', 60, next), bucket('unknown', 40, next)];
+  const row = (model, tokens, at) => bucket(model, tokens, at, 'project', source);
+  if (source !== ag) {
+    f.guard.magpie.sources[source].startAt = epoch;
+    parsers[source] = parsers[ag];
+    delete parsers[ag];
+  }
+  f.rows = [row('High', 100), row('High', 60, next), row(corrected, 40, next)];
   await f.sync();
-  // A separate writer grew High. Only unknown changed locally, so the
+  // A separate writer grew High. Only the other row changed locally, so the
   // server detects the regression on the full retry after a digest mismatch.
-  const cloud = f.table.get(ag + next);
+  const cloud = f.table.get(source + next);
   cloud.get(rowKey(['project', 'High']))[2] = 100;
-  f.rows[0] = bucket('unknown', 100);
-  f.rows[2] = bucket('unknown', 41, next);
+  f.rows[0] = row(corrected, 100);
+  f.rows[2] = row(corrected, 41, next);
   f.revision++;
   await f.fail();
-  assert.deepEqual(history().tools[ag].windowGuard, {
+  assert.deepEqual(history().tools[source].windowGuard, {
     accepted: 0, retainedHistory: 1, held: 1, rejected: 0, reasons: { snapshot_mismatch: 1 },
   });
-  assert.equal(history().tools[ag].warnings.upload_withheld, 1);
-  assert.equal(loadState().parserMeta[ag].revision, 1);
+  assert.equal(history().tools[source].warnings.upload_withheld, 1);
+  assert.equal(loadState().parserMeta[source].revision, 1);
   const modes = () => Object.values(loadState().windowRetries).map(hint => hint.mode).sort();
   assert.deepEqual(modes(), ['full', 'retained']);
   assert.match(f.stderr, /暂未更新的时间段 1 个/);
@@ -390,11 +402,11 @@ test('a retained half hour and a retryable delta in the same batch stay separate
   const { windows } = f.bodies.at(-1).windowGuard;
   assert.deepEqual(windows.map(w => w.bucketStart), [next]);
   assert.equal(windows[0].changed.length, 2);
-  assert.equal(history().tools[ag].windowGuard.retainedHistory, 1);
+  assert.equal(history().tools[source].windowGuard.retainedHistory, 1);
   assert.equal(history().result, 'success');
-  assert.equal(loadState().parserMeta[ag].revision, 2);
+  assert.equal(loadState().parserMeta[source].revision, 2);
   assert.deepEqual(modes(), ['retained', 'retained']);
-  assert.equal(f.total(ag, next), 140);
+  assert.equal(f.total(source, next), 140);
   await f.sync();
   assert.equal(f.bodies.length, 3);
 });
@@ -556,8 +568,9 @@ test('privacy mapping precedes proof, no local evidence in body or diagnostics',
   const raw = structuredClone(history());
   raw.tools[ag].windowGuard = { accepted: -3, retainedHistory: 'private-value', held: 1, rejected: 'oops',
     reasons: { invalid_window: 1, 'private-code': 10, ledger_pending: -1 }, private: 'private-value' };
-  raw.tools.codex = { windowGuard: { retainedHistory: 12 } };
-  assert.equal(sanitizeSyncEntry(raw).tools.codex.windowGuard.retainedHistory, undefined);
+  for (const source of [...tools, 'grok']) raw.tools[source] = { windowGuard: { retainedHistory: 12 } };
+  for (const source of tools) assert.equal(sanitizeSyncEntry(raw).tools[source].windowGuard.retainedHistory, 12);
+  assert.equal(sanitizeSyncEntry(raw).tools.grok.windowGuard.retainedHistory, undefined);
   assert.deepEqual(sanitizeSyncEntry(raw).tools[ag].windowGuard,
     { accepted: 0, held: 1, rejected: 0, reasons: { invalid_window: 1 } });
 });
@@ -963,12 +976,14 @@ test('Magpie enrollment guards both sides and every project even after ledger lo
   assert.deepEqual(f.bodies[0].windowGuard.scopes, [{ source: 'omp', rule: 'mg-tier-v2', startAt: next, action: 'enroll' }]);
   rows = [bucket('base', 60, start, 'p', 'omp'), bucket('magpie/openai/gpt-ultrafast', 40, start, 'x', 'omp'),
     bucket('base', 100, next, 'p', 'omp')];
-  await f.fail();
+  await f.sync();
+  assert.equal(history().tools.omp.windowGuard.retainedHistory, 1);
   assert.equal(f.total('omp'), 100);
   assert.equal(f.bodies.at(-1).windowGuard.windows[1].format, 'mg-tier-v2');
   clearState();
   parsers.omp = async () => [bucket('ordinary', 100, next, 'p', 'omp')];
-  await f.fail();
+  await f.sync();
+  assert.equal(history().tools.omp.windowGuard.retainedHistory, 1);
   assert.equal(f.total('omp', next), 100);
   assert.equal(f.bodies.at(-1).windowGuard.scopes[0].action, 'check');
   assert.equal(f.bodies.at(-1).buckets.length, 0);
@@ -1163,25 +1178,151 @@ test('real Codex parser: late ledger would split 100 into 60+40, new Ultrafast w
     t: start, agent: 'codex', response_id, status: 200, provider: 'openai', host: 'api.openai.com',
     model: 'gpt-6.2-astra', tier_served: 'ultrafast', tier_sent: 'flex', in: 40, out: 0, cache_read: 0, cache_write: 0,
   })));
-  await f.fail();
+  await f.sync();
   assert.equal(f.total('codex'), 100);
   assert.equal(f.total('codex', next), 40);
   assert.equal(loadState().buckets[Object.keys(old)[0]], Object.values(old)[0]);
-  assert.equal(history().tools.codex.windowGuard.reasons.row_regression, 1);
+  assert.equal(history().tools.codex.windowGuard.retainedHistory, 1);
   assert.equal(f.bodies[1].windowGuard.windows.find(w => w.bucketStart === next).changed[0][1], model + '-ultrafast');
   assert.doesNotMatch(JSON.stringify(f.bodies), /private-[123]|tier_sent|api.openai.com|local-id/);
+  // The cost of a ledger this late: more usage in that half hour stays local.
+  records.splice(4, 0, call('2026-11-05T09:20:00.000Z', 'private-4', 7, 107));
+  jsonl(file, records);
+  assert.equal(await f.sync(), 0);
+  assert.equal(history().tools.codex.windowGuard.retainedHistory, 1);
+  assert.equal(f.total('codex'), 100);
+  // Without the ledger the names fall back to the tool's. The first half hour
+  // matches the cloud again and grows, the second is settled at its cloud value.
   rmSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE);
-  await f.fail();
+  assert.equal(await f.sync(), 1);
+  assert.equal(f.total('codex'), 107);
   assert.equal(f.total('codex', next), 40);
-  assert.equal(history().tools.codex.windowGuard.reasons.retained_rows, 1);
-  const pending = loadState().buckets;
-  await f.fail();
-  assert.equal(history().result, 'failed');
-  assert.equal(history().tools.codex.warnings.upload_withheld, 1);
-  assert.deepEqual(history().tools.codex.windowGuard, { accepted: 0, held: 1, rejected: 0, reasons: { retained_rows: 1 } });
-  assert.deepEqual(f.bodies[3].windowGuard.windows, f.bodies[2].windowGuard.windows);
-  assert.deepEqual(loadState().buckets, pending);
-  assert.equal(f.total('codex', next), 40);
+  assert.deepEqual(history().tools.codex.windowGuard, { accepted: 1, retainedHistory: 1, held: 0, rejected: 0, reasons: {} });
+  const settled = loadState();
+  await f.sync();
+  assert.equal(f.bodies.length, 4);
+  assert.equal(history().result, 'success');
+  assert.deepEqual(loadState(), settled);
+});
+
+// Each writer adds one routed call of 100 tokens. No call names its model.
+function routedCalls(t, source, DatabaseSync) {
+  if (source === 'claude-code') {
+    const write = claudeFiles(t);
+    return (id, at) => write(id, at, 'group/lab', 82);
+  }
+  if (source === 'codex') {
+    const { write } = codexFiles(t);
+    return (id, at) => write(id, at, 100, { model: 'group/lab' });
+  }
+  if (source !== 'opencode') {
+    const write = piFiles(t, source);
+    return (id, at) => write(id, at, id, null, 82);
+  }
+  const dir = mkdtempSync(join(home, 'opencode-'));
+  isolate(t, { VIBE_USAGE_OPENCODE_DIRS: dir });
+  parsers.opencode = originals.opencode;
+  const db = new DatabaseSync(join(dir, 'opencode.db'));
+  t.after(() => db.close());
+  db.exec('CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)');
+  const insert = db.prepare('INSERT INTO message VALUES (?, ?, ?)');
+  return (id, at) => insert.run(id, 'session', JSON.stringify({ role: 'assistant', providerID: 'magpie', modelID: 'group/lab',
+    time: { created: Date.parse(at), completed: Date.parse(at) }, tokens: { input: 82, output: 18 } }));
+}
+
+for (const source of tools) for (const [scenario, live, rows, code] of [
+  // Which of the two calls the live-only reader matched, and what it uploaded.
+  ['rename', [], { 'group/lab': 200 }, 'retained_rows'],
+  ['merge', ['second'], { 'group/lab': 100, 'magpie/codex/gpt-6.2-sol': 100 }, 'retained_rows'],
+  ['split', [], { 'group/lab': 200 }, 'row_regression'],
+]) test(source + ': history uploaded before a rotated ledger was readable settles, ' + scenario, async t => {
+  let DatabaseSync;
+  if (source === 'opencode') {
+    try { ({ DatabaseSync } = await import('node:sqlite')); }
+    catch { return t.skip('node:sqlite unavailable'); }
+  }
+  const f = await fixture(t);
+  const ledger = join(mkdtempSync(join(home, 'ledger-')), 'usage.jsonl');
+  isolate(t, { VIBE_USAGE_MAGPIE_TEST_FILE: ledger });
+  f.settings.uploadProject = false;
+  f.guard.magpie.sources[source].candidateStartAt = next;
+  const at = { first: start, second: '2026-11-05T09:10:00.000Z', later: next, extra: '2026-11-05T09:20:00.000Z' };
+  const agent = { 'claude-code': 'claude', 'pi-coding-agent': 'pi' }[source] ?? source;
+  const lines = ids => ids.map(id => JSON.stringify({ t: at[id], agent, response_id: id, session: 'session', status: 200,
+    provider: 'codex', model: 'gpt-6.2-sol', in: source === 'codex' ? 100 : 82, out: source === 'codex' ? 0 : 18,
+    cache_read: 0, cache_write: 0 }) + '\n').join('');
+  const add = routedCalls(t, source, DatabaseSync);
+  const cloud = (time = start) => Object.fromEntries([...f.table.get(source + time).values()].map(row => [row[1], sum(row)]));
+  const decisions = [];
+  f.modify = result => { if (result.windowGuard) decisions.push(...result.windowGuard.windows.map(w => w.code)); };
+
+  // 0.15.18 and earlier on a server that has not enrolled this device yet.
+  delete f.settings.windowGuard;
+  add('first', at.first);
+  add('second', at.second);
+  writeFileSync(ledger, lines(live));
+  await f.sync();
+  assert.deepEqual(cloud(), rows);
+  const uploaded = loadState().buckets;
+
+  // The archive names the first call, and the second one except in the split.
+  mkdirSync(join(ledger, '..', 'usage-archive'));
+  writeFileSync(join(ledger, '..', 'usage-archive', 'usage-000001.jsonl'),
+    lines(scenario === 'split' ? ['first'] : ['first', 'second']));
+  writeFileSync(ledger, lines(['later', 'extra']));
+  add('later', at.later);
+  parsers.grok = async () => [bucket('grok-4-fast', 17, start, 'x', 'grok')];
+  f.settings.windowGuard = f.guard;
+  assert.equal(await f.sync(), 2);
+  assert.deepEqual(decisions, [code, 'applied']);
+  assert.deepEqual(cloud(), rows);
+  assert.deepEqual(cloud(next), { 'magpie/codex/gpt-6.2-sol': 100 });
+  assert.equal(f.total('grok'), 17);
+  assert.equal(history().result, 'success');
+  assert.equal(history().failure, null);
+  assert.equal(history().tools[source].warnings, undefined);
+  assert.deepEqual(history().tools[source].windowGuard,
+    { accepted: 1, retainedHistory: 1, held: 0, rejected: 0, reasons: {} });
+  assert.doesNotMatch(f.stderr, /暂未更新|部分完成|同步未完成|暂停上传/);
+  assert.equal(f.bodies[1].windowGuard.windows[0].format, 'mg-legacy');
+  const kept = () => Object.fromEntries(Object.entries(loadState().buckets).filter(([key]) =>
+    key.startsWith(source + '|') && key.endsWith('|' + start)));
+  assert.deepEqual(kept(), uploaded);
+  assert.deepEqual(Object.values(loadState().windowRetries),
+    [{ mode: 'retained', targetSha256: f.bodies[1].windowGuard.windows[0].targetSha256 }]);
+  const report = await collectDoctorReport({ probe: async () => ({ ok: true, latencyMs: 1 }),
+    daemon: () => ({ installed: false, platform: 'test' }) });
+  const tool = report.tools.find(item => item.id === source);
+  assert.deepEqual(tool.lastSync.windowGuard, history().tools[source].windowGuard);
+  assert.ok(renderDoctorText(report).split('\n').some(line =>
+    line.includes(tool.name) && line.includes('云端沿用原值的时间段 1 个')));
+  const { stdout } = await execFileAsync(process.execPath, ['bin/vibe-usage.js', 'status']);
+  assert.ok(stdout.includes(tool.name + ' · 云端沿用原值的时间段 1 个'));
+  assert.doesNotMatch(renderDoctorText(report) + stdout, /暂未更新|upload_withheld/);
+
+  assert.equal(await f.sync(), 0);
+  assert.equal(f.bodies.length, 2);
+  assert.equal(history().tools[source].windowGuard, undefined);
+
+  // New usage there is compared once more and stays local.
+  add('extra', at.extra);
+  assert.equal(await f.sync(), 0);
+  assert.deepEqual(f.bodies[2].windowGuard.windows.map(w => w.bucketStart), [start]);
+  assert.deepEqual(decisions.slice(2), [code]);
+  assert.equal(history().result, 'success');
+  assert.equal(history().tools[source].windowGuard.retainedHistory, 1);
+  await f.sync();
+  assert.equal(f.bodies.length, 3);
+  assert.deepEqual(cloud(), rows);
+  assert.deepEqual(kept(), uploaded);
+
+  // A server without the capability gets the local guard, not a second row.
+  delete f.settings.windowGuard;
+  await f.sync();
+  assert.equal(f.bodies.length, 3);
+  assert.match(f.stderr, /模型归属发生翻转.*暂停上传 1 个窗口/);
+  assert.equal(history().tools[source].warnings.upload_withheld, 1);
+  assert.deepEqual(kept(), uploaded);
 });
 
 test('blocked enrollment, pending ledger, failed ledger and incomplete indexing keep the whole window', async t => {
@@ -1284,14 +1425,15 @@ test('an unfinished bridge check preserves pre-cut Claude state and shared activ
   assert.equal(f.bodies.length, 2);
 });
 
-function piFiles(t) {
+function piFiles(t, source = 'pi-coding-agent') {
   const dir = mkdtempSync(join(home, 'pi-reset-'));
-  isolate(t, { VIBE_USAGE_PI_SESSION_DIRS: dir, VIBE_USAGE_CINDY_DIRS: join(dir, 'absent') });
-  parsers['pi-coding-agent'] = originals['pi-coding-agent'];
-  return (id, timestamp, responseId, responseModel = 'openai/actual') => writeFileSync(join(dir, id + '.jsonl'), [
+  isolate(t, { [source === 'omp' ? 'VIBE_USAGE_OMP_SESSION_DIRS' : 'VIBE_USAGE_PI_SESSION_DIRS']: dir,
+    VIBE_USAGE_CINDY_DIRS: join(dir, 'absent') });
+  parsers[source] = originals[source];
+  return (id, timestamp, responseId, responseModel = 'openai/actual', input = 100) => writeFileSync(join(dir, id + '.jsonl'), [
     { type: 'session', id, timestamp, cwd: '/fixture/project' },
     { type: 'message', id, timestamp, message: { role: 'assistant', provider: 'magpie', model: 'group/lab',
-      responseId, responseModel, usage: { input: 100, output: 18 } } },
+      responseId, responseModel, usage: { input, output: 18 } } },
   ].map(JSON.stringify).join('\n') + '\n');
 }
 
@@ -1605,4 +1747,49 @@ test('explicit reset rewinds an established local cut before the protected rebui
   assert.equal(loadConfig().magpieStartAt, 'none');
   assert.equal(f.bodies.at(-1).windowGuard.resetGeneration, 5);
   assert.equal(f.bodies.at(-1).windowGuard.scopes.find(s => s.source === 'omp').startAt, epoch);
+});
+
+test('a rebuild settles what an older service uploaded first and keeps its marker for windows still waiting', async t => {
+  const f = await fixture(t);
+  const write = piFiles(t, 'omp');
+  const latest = '2026-11-05T10:00:00.000Z';
+  for (const [id, at] of [['call', start], ['refused', next], ['recent', latest]]) write(id, at, id, null);
+  const line = (response_id, t) => JSON.stringify({ t, agent: 'omp', response_id, status: 200, provider: 'openai',
+    model: 'actual', in: 100, out: 18, cache_read: 0, cache_write: 0 }) + '\n';
+  writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, line('call', start) + line('refused', next));
+  t.mock.method(Date, 'now', () => Date.parse(latest) + 1);
+  // The delete is through and no device start is registered: an older service
+  // gets its live-only names in before the rebuild.
+  const row = ['project', 'group/lab', 100, 18, 0, 0, 0, 0];
+  f.onSettings = () => {
+    f.table.set('omp' + start, new Map([[rowKey(row), row]]));
+    f.onSettings = null;
+  };
+  f.modify = result => {
+    const refused = result.windowGuard?.windows[1];
+    if (refused) Object.assign(refused, { status: 'held', code: 'snapshot_mismatch', written: 0 });
+    f.table.delete('omp' + next);
+  };
+  await assert.rejects(resetLocal(), { code: 'WINDOW_GUARD_HELD' });
+  assert.deepEqual(history().tools.omp.windowGuard, { accepted: 0, retainedHistory: 1, held: 2, rejected: 0,
+    reasons: { ledger_pending: 1, snapshot_mismatch: 1 } });
+  assert.deepEqual([...f.table.keys()], ['omp' + start]);
+  // Neither the refused window nor the waiting one counts as settled.
+  assert.deepEqual(Object.values(loadState().windowRetries).map(hint => hint.mode).sort(), ['full', 'retained']);
+  assert.equal(loadState().rebuildMagpie, true);
+
+  f.modify = null;
+  await f.sync();
+  assert.equal(f.total('omp', next), 118);
+  assert.deepEqual(history().tools.omp.windowGuard.reasons, { ledger_pending: 1 });
+  assert.equal(loadState().rebuildMagpie, true);
+
+  fs.appendFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, line('recent', latest));
+  await f.sync();
+  assert.deepEqual([...f.table.get('omp' + latest).values()].map(r => r[1]), ['magpie/openai/actual']);
+  assert.equal(loadState().rebuildMagpie, undefined, 'the settled half hour does not hold the marker');
+  assert.deepEqual([...f.table.get('omp' + start).values()], [row]);
+  await f.sync();
+  assert.equal(history().uploaded.buckets, 0);
+  assert.equal(history().tools.omp.windowGuard, undefined);
 });
