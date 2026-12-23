@@ -502,7 +502,7 @@ history is visible in local diagnostics. Outstanding holds still get a
 per-tool explanation even in quiet runs. See `test/window-guard*.test.js`
 and the parser and cache suites.
 
-**Proposed 2026-12-23, waiting for the maintainer's approval — config writes during a command (#266), OpenCode Go with an unreadable database (#278), our own server behind a proxy variable the CLI cannot follow (#290).** Plan: the maintenance workspace's 《交接笔记/2026-12-23-审批门方案-CLI四条（#266 #278 #218 #290）.md》. Its fourth item, #218 point 1, needed no change: the plan B entry above already covers it.
+**Approved 2026-12-23 by the maintainer (Hogan) — config writes during a command (#266), OpenCode Go with an unreadable database (#278), our own server behind a proxy variable the CLI cannot follow (#290).** Plan: the maintenance workspace's 《交接笔记/2026-12-23-审批门方案-CLI四条（#266 #278 #218 #290）.md》. Its fourth item, #218 point 1, needed no change: the plan B entry above already covers it.
 
 | | |
 |---|---|
