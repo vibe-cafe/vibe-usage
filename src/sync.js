@@ -168,10 +168,12 @@ export function resolveCodexExtraHome(configured, temporary) {
 // identity. Merge those buckets before hashing/uploading so no project's usage
 // wins by iteration order.
 export function reaggregateHiddenProjectBuckets(buckets) {
+  // The starts are final. Rounding them again changes nothing for a start of
+  // this time zone, but moves the ones QwenPaw keeps from another.
   return aggregateToBuckets(buckets.map(bucket => ({
     ...bucket,
     timestamp: new Date(bucket.bucketStart),
-  })));
+  })), { exactStarts: true });
 }
 
 /**

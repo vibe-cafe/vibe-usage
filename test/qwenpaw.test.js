@@ -72,6 +72,11 @@ test('QwenPaw ledger path follows QwenPaw\'s own directory and file rules', () =
     assert.equal(path({ QWENPAW_TOKEN_USAGE_FILE: 'usage.json' }), join(home, '.copaw', 'usage.json'));
     const absolute = resolve(home, 'elsewhere', 'usage.json');
     assert.equal(path({ QWENPAW_WORKING_DIR: join(home, 'new'), QWENPAW_TOKEN_USAGE_FILE: absolute }), absolute);
+    // QwenPaw joins the file name to the directory first, then expands `~`.
+    assert.equal(
+      path({ QWENPAW_WORKING_DIR: join(home, 'new'), QWENPAW_TOKEN_USAGE_FILE: '~/usage.json' }),
+      join(home, 'new', '~', 'usage.json'),
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -162,6 +167,37 @@ test('QwenPaw rows written before 2.2.0 keep their model id and count as plain i
   });
 });
 
+test('QwenPaw uploads only the last name of a model id that is a path or URL', async () => {
+  const locations = [
+    '/home/alice/models/Qwen3.5', '/home/alice/models/Qwen3.5/', '~/alice/Qwen3.5', './alice/Qwen3.5', '../alice/Qwen3.5',
+    'C:\\Users\\alice\\Qwen3.5', 'C:/Users/alice/Qwen3.5', '\\\\nas\\alice\\Qwen3.5\\',
+    'file:///home/alice/Qwen3.5', 'file:///C:/Users/alice/Qwen3.5', 's3://alice-bucket/models/Qwen3.5',
+    'https://alice.example.com/v1/Qwen3.5', 'http://alice.example.com:8000/Qwen3.5/?path=/home/alice',
+  ];
+  const nameless = ['/', '~/', 'https://alice.example.com', 'https://alice.example.com/?token=alice'];
+  const kept = ['org/model-x', 'openrouter/auto', 'qwen3:8b', '@cf/meta/llama', '~anthropic/claude-latest'];
+  // Rows without `model_name` take the model from their key.
+  const { model_name: _, ...unnamed } = row('vllm', '', 1, 0);
+  const day = Object.fromEntries([
+    ...[...locations, ...nameless, ...kept, 'Qwen3.5', '/home/alice/auto']
+      .map(model => [key('default', 'vllm', model), row('vllm', model, 1, 0)]),
+    ...[...locations, ...nameless, ...kept].flatMap(model => [
+      [key('no-name', 'vllm', model), unnamed],
+      [`vllm:${model}`, unnamed],
+    ]),
+  ]);
+  await withLedger({ '2026-12-20': day }, async () => {
+    const result = await parse();
+    assert.deepEqual(byModel(result.buckets), {
+      'Qwen3.5': [3 * locations.length + 1, 0, 0, 0],
+      unknown: [3 * nameless.length, 0, 0, 0],
+      'qwenpaw-auto': [1, 0, 0, 0],
+      ...Object.fromEntries(kept.map(model => [model, [3, 0, 0, 0]])),
+    });
+    assert.doesNotMatch(JSON.stringify(result), /alice|home|Users|example/);
+  });
+});
+
 test('QwenPaw: no ledger is an empty result, an unusable one keeps the previous state', async () => {
   await withLedger(undefined, async ({ file, write }) => {
     assert.deepEqual(await parse(), { buckets: [], sessions: [] });
@@ -197,7 +233,8 @@ test('QwenPaw days already uploaded keep their bucket start after a time zone ch
   });
 });
 
-test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, and does not hold up other tools', async () => {
+/** Run real syncs in child processes against a local stand-in server. */
+async function withSync({ uploadProject = false }, run) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-qwenpaw-e2e-'));
   const home = join(root, 'home');
   const configDir = join(root, 'config');
@@ -207,11 +244,11 @@ test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, a
   const ledgerFile = join(ledgerDir, 'token_usage.json');
   const writeLedger = value => writeFileSync(ledgerFile, JSON.stringify(value));
   const received = [];
-  let known = false;
+  const service = { known: true };
   const server = createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.method === 'GET' && req.url.split('?')[0] === '/api/usage/settings') {
-      res.end(JSON.stringify({ uploadProject: false }));
+      res.end(JSON.stringify({ uploadProject }));
     } else if (req.method === 'POST' && req.url === '/api/usage/ingest') {
       const chunks = [];
       req.on('data', chunk => chunks.push(chunk));
@@ -219,7 +256,7 @@ test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, a
         const body = Buffer.concat(chunks);
         const { buckets } = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body);
         received.push(buckets);
-        const dropped = known ? [] : buckets.filter(b => b.source === 'qwenpaw');
+        const dropped = service.known ? [] : buckets.filter(b => b.source === 'qwenpaw');
         res.end(JSON.stringify({
           ingested: buckets.length - dropped.length,
           sessions: 0,
@@ -260,12 +297,22 @@ test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, a
       return { text: stdout + stderr, buckets: received.flat() };
     };
     const state = () => Object.keys(JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')).buckets).sort();
+    await run({ service, sync, state, received, ledgerFile, writeLedger });
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, and does not hold up other tools', async () => {
+  await withSync({}, async ({ service, sync, state, received, ledgerFile, writeLedger }) => {
     const today = prompt => ({
       '2026-12-20': { [key('private-agent', 'private-host', 'glm-5.2')]: row('private-host', 'glm-5.2', 100, 10, { agent: 'private-agent' }) },
       '2026-12-21': { [key('private-agent', 'private-host', 'glm-5.2')]: row('private-host', 'glm-5.2', prompt, 20, { agent: 'private-agent' }) },
     });
 
     // A server from before this source: cola is committed, QwenPaw waits.
+    service.known = false;
     writeLedger(today(200));
     const first = await sync();
     assert.deepEqual(first.buckets.map(b => b.source).sort(), ['cola', 'qwenpaw', 'qwenpaw']);
@@ -273,7 +320,7 @@ test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, a
     assert.ok(first.buckets.every(b => b.project === 'unknown'));
     assert.equal(state().length, 1);
 
-    known = true;
+    service.known = true;
     const second = await sync();
     assert.deepEqual(second.buckets.map(b => b.source), ['qwenpaw', 'qwenpaw']);
     const uploaded = state();
@@ -305,8 +352,41 @@ test('QwenPaw sync sends only what grew, survives a damaged or cleared ledger, a
     rmSync(ledgerFile);
     await sync();
     assert.equal(received.length, 0);
-  } finally {
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
+
+// Read in the next zone, the first one's midnight falls into the hour repeated
+// when daylight saving time ends, or off the half hours of the local clock.
+const JOURNEYS = [
+  {
+    zones: ['Asia/Singapore', 'Australia/Sydney', 'Asia/Singapore'],
+    days: { '2026-04-04': '2026-04-03T16:00', '2026-04-05': '2026-04-04T16:00', '2026-04-06': '2026-04-05T16:00' },
+  },
+  { zones: ['Asia/Shanghai', 'Asia/Kathmandu'], days: { '2026-12-20': '2026-12-19T16:00', '2026-12-21': '2026-12-20T16:00' } },
+  { zones: ['America/Denver', 'America/New_York'], days: { '2026-11-01': '2026-11-01T06:00', '2026-11-02': '2026-11-02T07:00' } },
+];
+for (const { zones, days } of JOURNEYS) {
+  for (const uploadProject of [false, true]) {
+    test(`QwenPaw keeps every uploaded key from ${zones.join(' to ')}, project names ${uploadProject ? 'on' : 'off'}`, async (t) => {
+      const starts = Object.values(days).map(start => `${start}:00.000Z`);
+      const ledger = prompt => Object.fromEntries(Object.keys(days)
+        .map(day => [day, { [key('default', 'p', 'glm-5.2')]: row('p', 'glm-5.2', prompt, 1) }]));
+      const sent = result => result.buckets.filter(b => b.source === 'qwenpaw').map(b => b.bucketStart).sort();
+      await withSync({ uploadProject }, async ({ sync, state, writeLedger }) => {
+        writeLedger(ledger(100));
+        const first = sent(await sync({ TZ: zones[0] }));
+        if (first[0] !== starts[0]) return t.skip(`this platform does not honor TZ=${zones[0]}`);
+        assert.deepEqual(first, starts);
+        const uploaded = state();
+        for (const TZ of zones.slice(1)) {
+          assert.deepEqual((await sync({ TZ })).buckets, [], TZ);
+          assert.deepEqual(state(), uploaded, TZ);
+        }
+        // Growth abroad goes up under the same keys.
+        writeLedger(ledger(200));
+        assert.deepEqual(sent(await sync({ TZ: zones[1] })), starts);
+        assert.deepEqual(state(), uploaded);
+      });
+    });
+  }
+}

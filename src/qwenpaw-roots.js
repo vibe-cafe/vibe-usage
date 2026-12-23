@@ -8,11 +8,14 @@ function expandHome(path, home) {
 
 /**
  * QwenPaw's daily token ledger. The rule is QwenPaw's own (v2.3.1
- * `src/qwenpaw/constant.py:101-117,228-231`, `token_usage/manager.py:103-121`,
+ * `src/qwenpaw/constant.py:101-117,228-231`, `token_usage/manager.py:104`,
  * desktop launcher `console/src-tauri/src/backend/runtime.rs:109-131`):
- * `QWENPAW_WORKING_DIR`, then `COPAW_WORKING_DIR` (the project's former name),
- * then `~/.copaw` when it exists, then `~/.qwenpaw`; the file name is
- * `QWENPAW_TOKEN_USAGE_FILE`, and an absolute one replaces the directory.
+ * `QWENPAW_WORKING_DIR`, then `COPAW_WORKING_DIR` (the project's former name;
+ * since v2.2.1 only the desktop launcher reads it and the Python side ignores
+ * it), then `~/.copaw` when it exists, then `~/.qwenpaw`. The file name is
+ * `QWENPAW_TOKEN_USAGE_FILE`; an absolute one replaces the directory. QwenPaw
+ * joins the two before it expands `~`, so a `~/` in the file name is a
+ * directory named `~` inside the working directory.
  *
  * Exactly one ledger is read. QwenPaw uses one working directory at a time, and
  * a directory copied to the new name would hold the same days twice.
@@ -24,7 +27,7 @@ export function getQwenpawLedgerPath(env = process.env, home = homedir()) {
     ? expandHome(configured, home)
     : existsSync(legacy) ? legacy : join(home, '.qwenpaw');
   const file = env.QWENPAW_TOKEN_USAGE_FILE?.trim() || 'token_usage.json';
-  return resolve(workingDir, expandHome(file, home));
+  return resolve(workingDir, file);
 }
 
 export function findQwenpawLedgers() {
