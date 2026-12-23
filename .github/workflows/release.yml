@@ -1,0 +1,84 @@
+name: release
+
+# Puts a tagged version into npm's staging area. It never publishes: users get
+# the version only after the maintainer approves it on npmjs.com with 2FA.
+# See "Releasing" in AGENTS.md. npm trusts this workflow by its file name, so
+# renaming the file breaks releases.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the tagged commit is looked up on origin/main.
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the tag and version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          pkg=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          lock=$(node -p "require('./package-lock.json').version")
+
+          case "${TAG}" in
+            *-*) fail "${TAG} 是预发布版本号（带 -），本仓库不发预发布版" ;;
+          esac
+          [ "${TAG}" = "v${ver}" ] || fail "标签 ${TAG} 与 package.json 的版本 ${ver} 不一致，标签应为 v${ver}"
+          [ "${ver}" = "${lock}" ] || fail "package.json（${ver}）与 package-lock.json（${lock}）的版本不一致"
+          git merge-base --is-ancestor HEAD origin/main || fail "${TAG} 指向的提交不在 main 上，先合并版本 PR 再打标签"
+
+          published=$(npm view --prefer-online "${pkg}" versions --json) || fail "读不到 npm 上的版本列表，稍后重跑"
+          case "${published}" in
+            *"\"${ver}\""*) fail "${pkg}@${ver} 已经发布过，npm 不允许覆盖，要换版本号" ;;
+          esac
+          echo "${pkg}@${ver}: OK"
+      # Zero dependencies — no install step needed, as in test.yml.
+      - run: npm test
+
+  stage:
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # npm trusted publishing (OIDC): no npm token is stored anywhere.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the npm version
+        run: |
+          need=11.15.0 # the first release with staged publishing
+          have=$(npm --version)
+          if [ "$(printf '%s\n' "${need}" "${have}" | sort -V | head -n 1)" != "${need}" ]; then
+            echo "::error::npm ${have} 太旧，npm stage 需要 ${need} 以上；把 release.yml 的 node-version 换成自带新版 npm 的 Node"
+            exit 1
+          fi
+      - run: npm stage publish --access public
+      - name: Write the summary
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## ${ver} 已进入待批准，还没有对用户发布
+
+          1. 登录 [npmjs.com](https://www.npmjs.com/)，在账户设置里打开 **Staged Packages**。
+          2. 找到 \`@vibe-cafe/vibe-usage\` ${ver}，点 **Approve**，过一次 2FA。批准后才会发给所有用户。
+          3. 批准之后跑 \`scripts/release.sh --verify ${ver}\` 验收。
+
+          不想发这个版本，就在同一处点 **Reject**。
+          EOF
