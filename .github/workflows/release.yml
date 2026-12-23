@@ -1,0 +1,88 @@
+name: release
+
+# Pushing a v* tag publishes that version to npm, and from there to every user.
+# See "Releasing" in AGENTS.md. npm trusts this workflow by its file name, so
+# renaming the file breaks releases.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the tagged commit is looked up on origin/main.
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the tag and version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          pkg=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          lock=$(node -p "require('./package-lock.json').version")
+
+          case "${TAG}" in
+            *-*) fail "${TAG} 是预发布版本号（带 -），本仓库不发预发布版" ;;
+          esac
+          [ "${TAG}" = "v${ver}" ] || fail "标签 ${TAG} 与 package.json 的版本 ${ver} 不一致，标签应为 v${ver}"
+          [ "${ver}" = "${lock}" ] || fail "package.json（${ver}）与 package-lock.json（${lock}）的版本不一致"
+          # First parents only: a commit of the version PR's own branch is on main
+          # after the merge too, but may lack what main gained in the meantime.
+          on_main=$(git rev-list --first-parent origin/main | grep -cx "$(git rev-parse HEAD)" || true)
+          [ "${on_main}" = 1 ] || fail "${TAG} 没有打在 main 上。先合并版本 PR，再把标签打在合并后的 main 上"
+
+          published=$(npm view --prefer-online "${pkg}" versions --json) || fail "读不到 npm 上的版本列表，稍后重跑"
+          case "${published}" in
+            *"\"${ver}\""*) fail "${pkg}@${ver} 已经在 npm 上了，这次没有再发。刚发完又重跑的话，只重跑 verify 就行，不要换版本号；要发新内容才换" ;;
+          esac
+          echo "${pkg}@${ver}: OK"
+      # Zero dependencies — no install step needed, as in test.yml.
+      - run: npm test
+
+  publish:
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # npm trusted publishing (OIDC): no npm token is stored anywhere.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm publish --access public
+      - name: Write the summary
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## npm 已接受 ${ver}，正在验收
+
+          本页的 **verify** 变绿才算发版完成，约 30 分钟内到所有桌面端用户。它失败时先只重跑它（Re-run failed jobs），不要重发，仍失败再看它的日志。
+          EOF
+
+  # Separate from publish, so re-running a failed check never publishes again.
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify the published version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: scripts/release.sh --verify "${TAG#v}"
