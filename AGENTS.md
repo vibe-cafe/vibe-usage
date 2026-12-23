@@ -1187,21 +1187,20 @@ Test hooks (env vars honored at module load, set them before importing):
   (`npm version <x.y.z> --no-git-tag-version` updates both; hand-editing one is how they drift)
 - Published as `@vibe-cafe/vibe-usage` on npm
 - Users run via `npx @vibe-cafe/vibe-usage`
-- Releases go through a tag and npm's staging area, see [Releasing](#releasing).
+- Releases are made by pushing a tag, see [Releasing](#releasing).
 - **Backup: publishing from a Mac with `scripts/release.sh`** — run it from a real terminal, never behind a pipe. `scripts/release.sh --dry-run` runs every preflight and stops before publishing; `scripts/release.sh [<expected-version>]` publishes the version in `package.json`, asserting it equals the argument when one is given. It mechanises the rules in this section and the next: main branch, clean tree, `--ff-only` pull, `package.json`/`package-lock.json` version agreement, the version not already on the registry (`npm view --prefer-online` — the cached form reports the *previous* release), a green `node --test`, a logged-in npm, `script(1)` instead of a pipe so passkey 2FA still opens a browser, and post-publish verification by unpacking the published tarball and running `npx` from a temporary directory. The prose below is *why* each check exists — read it before weakening one. The script is not shipped to npm (`files` is `bin/` + `src/`). Verified through the login check on a machine with no npm credentials. 0.14.6 (2026-11-07) went through the publish step, but the registry took about 5.5 minutes to show it and the script, then waiting only 150s, stopped there as a failure; it now polls up to ~10 minutes, and on timeout exits 3 with instructions to confirm (`PUT … 202` in the logs, `npm view --prefer-online` later) instead of re-publishing. The checks after it (registry, tarball, `npx`) are shared with `--verify`, which passed against 0.15.21 on 2026-12-23.
 
 ### Releasing
 
 1. Merge the version PR into `main`.
 2. Push the tag `vX.Y.Z` on that commit. (Creating a GitHub Release with a new `v*` tag pushes one too.)
-3. `.github/workflows/release.yml` checks the tag against both package files, `main` and the registry, runs the tests, then runs `npm stage publish`. The version now waits on npm; no user gets it yet.
-4. The maintainer approves it with 2FA under Staged Packages on npmjs.com (a phone browser is enough). Now it is live for everyone.
-5. Run `scripts/release.sh --verify X.Y.Z`: waits for the registry, unpacks the tarball, starts it with `npx`. It needs no npm login, terminal or particular branch.
+3. `.github/workflows/release.yml` does the rest: `preflight` (tag against both package files, `main` and the registry, then the tests), `publish` (`npm publish` through npm trusted publishing, no stored token), `verify` (`scripts/release.sh --verify X.Y.Z`: waits for the registry, unpacks the tarball, starts it with `npx`).
 
-**Pushing the tag and approving each count as releasing: both need Hogan's explicit go-ahead at the time.** The workflow must never call `npm publish`.
+**Pushing the tag is releasing: the version reaches every desktop user within about 30 minutes, so it needs Hogan's explicit go-ahead at the time.**
 
-- **One-time setup on npmjs.com** (package Settings → Trusted publishing → GitHub Actions): organization `vibe-cafe`, repository `vibe-usage`, workflow filename `release.yml`, environment empty; leave direct `npm publish` and `npm dist-tag` unchecked (staging is always allowed). npm does not check these values when saving, and a wrong one shows up only as `ENEEDAUTH` in the stage step. A connection cannot be edited, only deleted and recreated, and a new one expires unless a publish succeeds through it within 2 days, so create it right before a release.
-- **A staged version number is taken.** Re-running the workflow or falling back to `scripts/release.sh` for the same version needs the staged one rejected on npmjs.com first. The workflow cannot see staged versions (OIDC may only stage).
+- **If `verify` fails, first re-run only that job** ("Re-run failed jobs"): the version is already published, and the registry may just be slow. Never publish again to retry; npm refuses a version it already has. If it fails again, read its log: a package that is really broken needs a new version.
+- **One-time setup on npmjs.com** (package Settings → Trusted Publisher → GitHub Actions): organization `vibe-cafe`, repository `vibe-usage`, workflow filename `release.yml`, environment empty; tick `Allow npm publish`, leave `Allow npm dist-tag` unticked. npm does not check these values when saving, and a wrong one shows up only when the `publish` job fails, usually with `ENEEDAUTH`. Organization, repository and filename cannot be changed later; delete the connection and create a new one. A new connection expires unless a publish succeeds through it within 2 days, so create it right before a release.
+- npm's staged publishing (approve each version on npmjs.com) was built first and not adopted, because it adds a web step to every release.
 
 ### Publishing with 2FA on the account
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# 平时发版推标签走 .github/workflows/release.yml，在 npmjs.com 批准后用这里的 --verify
-# 验收；从本机发布是备用办法。详见 AGENTS.md「Releasing」。
+# 平时发版推标签走 .github/workflows/release.yml，它发布后会跑这里的 --verify 验收；
+# 从本机发布是备用办法。详见 AGENTS.md「Releasing」。
 #
 # 从本机发布必须在**真终端**里跑：passkey 2FA 只在 stdout 是 TTY 时才开浏览器，
 # behind a pipe 会跳过浏览器直接 EOTP。详见 AGENTS.md「Publishing with 2FA on the account」。
@@ -49,10 +49,11 @@ verify_release() {
   echo "registry version = ${got} ✓"
 
   step "验收：解包看真正发出去的东西"
-  # 只认 exit code 不够，要拆开看 src/ 真的在包里
+  # 只认 exit code 不够，要拆开看 src/ 真的在包里。
+  # 不用 grep -q：它一匹配就退出，GNU tar 会收到 SIGPIPE，在 pipefail 下被误判成没有 src/
   tmp=$(mktemp -d) || die "建不出临时目录"
   ( cd "${tmp}" && npm pack "${PKG}@${VER}" --prefer-online >/dev/null 2>&1 \
-    && tar tzf ./*.tgz | grep -q '^package/src/' ) \
+    && tar tzf ./*.tgz | grep '^package/src/' >/dev/null ) \
     || die "解包验收失败：${PKG}@${VER} 的 tarball 里没看到 src/"
   echo "tarball 里 src/ 存在 ✓"
 
@@ -69,7 +70,7 @@ if [ "${VERIFY}" = "1" ]; then
   [ -n "${EXPECT}" ] || die "--verify 后面要写版本号，例如 --verify 0.12.1"
   VER="${EXPECT}"
   verify_release || die "等了约 $(( WAIT_TRIES * WAIT_INTERVAL / 60 )) 分钟，registry 仍显示 ${got:-空}。
-还没批准就先去 npmjs.com 的 Staged Packages 批准；刚批准过就过几分钟再跑一次本命令。不要重发，也不要换版本号"
+发布已经成功的话，多半是 registry 还没处理完，过几分钟再验收一次。不要重发，也不要换版本号"
   exit 0
 fi
 
