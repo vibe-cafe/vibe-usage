@@ -329,8 +329,9 @@ still in the local logs with the new attribution.
 
 The same applies to the five tools that can use Magpie. Through 0.15.18, the
 CLI did not read rotated Magpie ledgers and uploaded those calls under their
-routing group, such as `group/lab`. The cloud keeps these half hours under
-the group name, which has no price, and later syncs finish normally.
+routing group, such as `group/lab`, which has no price. The cloud switches a
+half hour to the actual model when its token counts match exactly. Otherwise it
+keeps the group name, and later syncs finish normally.
 
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes

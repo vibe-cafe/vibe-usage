@@ -487,6 +487,11 @@ on v1. Preserve the local migration rules above for legacy servers.
   `state.rebuildMagpie`, a waiting or refused one does. A server without the
   capability ignores the hint, and the flip and archive guards above still
   hold the window by its old keys.
+  The rule depends on the receipt, not on its cause. On these sources it also
+  settles a half hour whose logs a tool has partly deleted, all history after
+  the project-name switch is flipped, and a computer sharing its name with
+  another one. Those used to fail on every sync as well. When usage looks low,
+  check `retainedHistory` in `doctor`.
   Running collectors of 0.15.19 to 0.15.22 keep the hint but fail until
   restarted. A 0.15.18 daemon may drop it, which costs one more comparison.
   Known trade-offs: these half hours keep the group name, which has no price
@@ -497,9 +502,12 @@ on v1. Preserve the local migration rules above for legacy servers.
   cannot see the ledger (a service without `XDG_CONFIG_HOME`). Every half hour
   such a service uploads first keeps the group name, now shown as a count in
   `status` and `doctor` instead of a failed sync.
-  A later server-side rename needs no extra state. A CLI that finds the new
-  capability in the settings answer can treat `retained` as `full`. The old
-  keys keep the window dirty while its logs and ledger rows still exist.
+  **Release the server-side rename (approved 2026-12-23 by Hogan, #311 step 2)
+  before the first CLI with this rule.** The server then replaces `group/…`
+  rows with the resolved ones when all six token counts match per project, and
+  answers `applied`. 0.15.19 to 0.15.22 re-send these half hours on every sync,
+  so they get their price without any user action. A half hour already settled
+  as `retained` is not sent again and would miss it.
 - A successful explicit reset rewinds registered server cuts and rebuilds
   an existing local Magpie cut as `none` on v1 even with a working daemon.
   Optional `state.rebuildMagpie` survives retries until settings are confirmed,
@@ -522,8 +530,8 @@ generation and each source's rule, enroll/check action and applicable cut,
 along with the window fields above. The proof contains no credentials,
 conversations, ledger rows, upstream addresses or call identifiers. Requests
 authenticate to our server with the existing key.
-(6) Other tools, sessions and activity keep syncing. Retained Antigravity
-history is visible in local diagnostics. Outstanding holds still get a
+(6) Other tools, sessions and activity keep syncing. Retained Antigravity and
+Magpie history is visible in local diagnostics. Outstanding holds still get a
 per-tool explanation even in quiet runs. See `test/window-guard*.test.js`
 and the parser and cache suites.
 
