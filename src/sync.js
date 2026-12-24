@@ -1279,7 +1279,7 @@ async function runSyncPasses({
           const confirmed = receipts(windowGuard, result.windowGuard);
           for (const unit of units) {
             const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
-            const retained = isRetainedHistory(unit.source, decision);
+            const retained = isRetainedHistory(decision);
             noteWindow(unit, retained ? { status: 'retainedHistory' } : decision);
             if (commitWindow(state, unit, decision)) batchStateChanged = true;
             if (decision.status === 'accepted' || retained) markCommitted('w:' + unit.key);

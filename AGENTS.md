@@ -445,7 +445,7 @@ on v1. Preserve the local migration rules above for legacy servers.
   1,000 changes for one large window, 4 MiB compressed and 8 MiB raw.
 - Validate the entire receipt before committing any window. Keep every old
   hash and hold parser progress until `applied`, `already_current` or the
-  final Antigravity decision below. A removed
+  final retained decision below. A removed
   key in a live window can send an empty delta. Fully vanished windows still
   prune locally on complete reads. Keys and hashes stay unchanged. Optional
   `state.windowRetries` maps hashed coordinates to target digest and retry mode
@@ -458,8 +458,8 @@ on v1. Preserve the local migration rules above for legacy servers.
 - **Antigravity upgrade (approved 2026-12-20 by Hogan).** Through 0.15.18,
   a call without model evidence could inherit the preceding call's model.
   Since `ag-call-v1` covers all history, that difference can persist forever.
-  Only for `antigravity`, treat a validated `held` receipt with `retained_rows`
-  or `row_regression` as final. The server keeps the entire original half hour.
+  Treat a validated `held` receipt with `retained_rows` or `row_regression`
+  as final. The server keeps the entire original half hour.
   Leave every uploaded key and hash in `state.buckets` unchanged. A 0.15.18
   daemon still compares its original attribution against those hashes and
   would otherwise get a 409 that stops its remaining batches. Record
@@ -469,12 +469,45 @@ on v1. Preserve the local migration rules above for legacy servers.
   the comparison. A changed target or a hint lost to an older writer goes
   through the ordinary comparison again. Only a fresh retained receipt
   increments `windowGuard.retainedHistory` for sync history, `status` and
-  `doctor`. It adds no upload, hold, warning or failure. The same codes for
-  Magpie sources still fail and retry. `snapshot_mismatch` and `missing_base`
-  still fail and trigger the usual full comparison on the next sync.
+  `doctor`. It adds no upload, hold, warning or failure. `snapshot_mismatch`
+  and `missing_base` still fail and trigger the usual full comparison on the
+  next sync.
   New usage in a conflicting half hour also stays off the server, typically
   only when Antigravity is in use during the upgrade. An explicit `reset`
   clears cloud data and re-uploads available logs with per-call attribution.
+- **Magpie history (approved 2026-12-23 by Hogan, #311).** The same rule now
+  covers all five Magpie sources. Through 0.15.18 the CLI did not read
+  `usage-archive/`, so calls in a rotated ledger went up under their routing
+  group (`group/…`). From 0.15.19 they resolve to `magpie/<provider>/<model>`,
+  the server keeps the old row, and 0.15.19 to 0.15.22 re-sent those half
+  hours and failed on every sync. Only a server receipt can settle a window.
+  Local holds (`ledger_pending`, `ledger_unavailable`, `indexing`,
+  `incomplete_read`) are never sent or recorded as `retained`. All other holds
+  and refusals fail and retry as before. A settled window does not keep
+  `state.rebuildMagpie`, a waiting or refused one does. A server without the
+  capability ignores the hint, and the flip and archive guards above still
+  hold the window by its old keys.
+  The rule depends on the receipt, not on its cause. On these sources it also
+  settles a half hour whose logs a tool has partly deleted, all history after
+  the project-name switch is flipped, and a computer sharing its name with
+  another one. Those used to fail on every sync as well. When usage looks low,
+  check `retainedHistory` in `doctor`.
+  Running collectors of 0.15.19 to 0.15.22 keep the hint but fail until
+  restarted. A 0.15.18 daemon may drop it, which costs one more comparison.
+  Known trade-offs: these half hours keep the group name, which has no price
+  ($0). New usage in one stays local while the names conflict, typically only
+  in the half hour of the upgrade. A ledger row more than ten minutes late has
+  the same effect on its half hour. Magpie writes the row, with its duration,
+  when the response ends, so this takes a stalled writer or a collector that
+  cannot see the ledger (a service without `XDG_CONFIG_HOME`). Every half hour
+  such a service uploads first keeps the group name, now shown as a count in
+  `status` and `doctor` instead of a failed sync.
+  **Release the server-side rename (approved 2026-12-23 by Hogan, #311 step 2)
+  before the first CLI with this rule.** The server then replaces `group/…`
+  rows with the resolved ones when all six token counts match per project, and
+  answers `applied`. 0.15.19 to 0.15.22 re-send these half hours on every sync,
+  so they get their price without any user action. A half hour already settled
+  as `retained` is not sent again and would miss it.
 - A successful explicit reset rewinds registered server cuts and rebuilds
   an existing local Magpie cut as `none` on v1 even with a working daemon.
   Optional `state.rebuildMagpie` survives retries until settings are confirmed,
@@ -497,8 +530,8 @@ generation and each source's rule, enroll/check action and applicable cut,
 along with the window fields above. The proof contains no credentials,
 conversations, ledger rows, upstream addresses or call identifiers. Requests
 authenticate to our server with the existing key.
-(6) Other tools, sessions and activity keep syncing. Retained Antigravity
-history is visible in local diagnostics. Outstanding holds still get a
+(6) Other tools, sessions and activity keep syncing. Retained Antigravity and
+Magpie history is visible in local diagnostics. Outstanding holds still get a
 per-tool explanation even in quiet runs. See `test/window-guard*.test.js`
 and the parser and cache suites.
 
