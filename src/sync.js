@@ -168,10 +168,12 @@ export function resolveCodexExtraHome(configured, temporary) {
 // identity. Merge those buckets before hashing/uploading so no project's usage
 // wins by iteration order.
 export function reaggregateHiddenProjectBuckets(buckets) {
+  // The starts are final. Rounding them again changes nothing for a start of
+  // this time zone, but moves the ones QwenPaw keeps from another.
   return aggregateToBuckets(buckets.map(bucket => ({
     ...bucket,
     timestamp: new Date(bucket.bucketStart),
-  })));
+  })), { exactStarts: true });
 }
 
 /**
@@ -657,6 +659,11 @@ async function runSyncPasses({
         ...(source === 'kiro' ? {
           previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('kiro|')),
           uploadKey: b => bucketKey({ ...b, hostname: host, project: uploadProject ? b.project : 'unknown' }),
+        } : {}),
+        // Its days keep the bucket start they were uploaded under when the
+        // computer's time zone changes (parsers/qwenpaw.js).
+        ...(source === 'qwenpaw' ? {
+          previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('qwenpaw|')),
         } : {}),
         magpie,
         ...(source === 'antigravity' && guard?.scopes.has(source) ? { callModels: true } : {}),

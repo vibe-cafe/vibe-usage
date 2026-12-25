@@ -33,13 +33,18 @@ function toTokenCount(value) {
   return Math.round(n);
 }
 
-export function aggregateToBuckets(entries) {
+/**
+ * Sum entries into buckets. With `exactStarts` every timestamp already is a
+ * bucket start and is kept as it is: rounding goes by the computer's local
+ * clock and would move a start that was set in another time zone.
+ */
+export function aggregateToBuckets(entries, { exactStarts = false } = {}) {
   const map = new Map();
 
   for (const e of entries) {
     const model = bucketModel(e.model);
     const project = bucketProject(e.project);
-    const bucketStart = roundToHalfHour(e.timestamp).toISOString();
+    const bucketStart = (exactStarts ? new Date(e.timestamp) : roundToHalfHour(e.timestamp)).toISOString();
     const key = `${e.source}|${model}|${project}|${e.hostname || ''}|${bucketStart}`;
 
     if (!map.has(key)) {
