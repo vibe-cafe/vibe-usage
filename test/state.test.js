@@ -12,7 +12,7 @@ process.env.VIBE_USAGE_STATE_DIR = dir;
 process.env.VIBE_USAGE_CONFIG_DIR = dir;
 
 const {
-  loadState, saveState, clearState, pruneState, getStatePath, markStateReset, stateIdentity, watchStateReset,
+  bucketHash, loadState, saveState, clearState, pruneState, getStatePath, markStateReset, stateIdentity, watchStateReset,
 } = await import('../src/state.js');
 const { saveConfig, getConfigPath } = await import('../src/config.js');
 
@@ -194,4 +194,23 @@ test('saveConfig writes the API key file readable only by the owner', { skip: pr
   saveConfig({ apiKey: 'vbu_secret' });
   const mode = statSync(getConfigPath()).mode & 0o777;
   assert.equal(mode, 0o600);
+});
+
+// The expected values were computed by 0.15.x. If the first three change, every
+// installed client re-uploads its whole history on upgrade.
+test('bucketHash changes only for rows above the former server caps', () => {
+  const ordinary = [
+    [{}, 'bca96b90dbfb7c79'],
+    [{ inputTokens: 1200, outputTokens: 340, cachedInputTokens: 56_000, reasoningOutputTokens: 78, totalTokens: 57_618,
+      cacheCreation5mTokens: 9, cacheCreation1hTokens: 10 }, '9993c49e6744f8a5'],
+    // Exactly at both caps: the server accepted this row.
+    [{ inputTokens: 1, outputTokens: 4_000_000, cachedInputTokens: 2_000_000_000, reasoningOutputTokens: 1_000_000,
+      totalTokens: 2_005_000_001 }, '37e05dc34f639c7b'],
+  ];
+  for (const [row, uploaded] of ordinary) assert.equal(bucketHash(row), uploaded);
+  const refused = [
+    [{ outputTokens: 4_000_000, reasoningOutputTokens: 1_000_001, totalTokens: 5_000_001 }, 'd58faba2d625b666'],
+    [{ cachedInputTokens: 2_000_000_001, totalTokens: 2_000_000_001 }, 'bb22b6e81fda6a30'],
+  ];
+  for (const [row, uploaded] of refused) assert.notEqual(bucketHash(row), uploaded);
 });
