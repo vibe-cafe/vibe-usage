@@ -243,6 +243,35 @@ for (const [before, after, code] of [
   assert.equal(f.total(ag, next), 33);
 });
 
+// Until 2026-12 the server dropped such rows and the CLI recorded them anyway.
+for (const guarded of [false, true]) test(`rows over the former server caps are sent once more, ${guarded ? 'as windows' : 'as buckets'}`, async t => {
+  const f = await fixture(t);
+  if (guarded) f.guard.antigravity.enabled = true;
+  else delete f.settings.windowGuard;
+  const small = bucket('small', 100);
+  const later = bucket('small', 200, '2026-11-05T10:00:00.000Z');
+  const output = { ...bucket('output', 1), outputTokens: 30_000_000, reasoningOutputTokens: 6_000_000, totalTokens: 36_000_001 };
+  const cached = { ...bucket('cached', 1, next), cachedInputTokens: 6_700_000_000, totalTokens: 6_700_000_001 };
+  f.rows = [small, output, cached, later];
+  // state.json as 0.15.x left it: all four recorded, the large two never stored.
+  const oldHash = b => createHash('sha256').update([b.inputTokens, b.outputTokens || 0, b.cachedInputTokens || 0,
+    b.reasoningOutputTokens || 0, b.totalTokens, 0, 0].join('\u0000')).digest('hex').slice(0, 16);
+  saveState({ buckets: Object.fromEntries(f.rows.map(b => [bucketKey({ ...b, hostname: 'machine' }), oldHash(b)])),
+    sessions: {} }, stateIdentity(loadConfig()));
+  for (const b of [small, later]) {
+    const row = [b.project, b.model, b.inputTokens, 0, 0, 0, 0, 0];
+    f.table.set(ag + b.bucketStart, new Map([[rowKey(row), row]]));
+  }
+  await f.sync();
+  assert.equal(f.bodies.length, 1);
+  const sent = guarded ? f.bodies[0].windowGuard.windows.flatMap(w => w.changed.map(row => row[1])) : f.bodies[0].buckets.map(b => b.model);
+  assert.deepEqual(sent.sort(), ['cached', 'output']);
+  assert.equal(f.total(), 36_000_101);
+  assert.equal(f.total(ag, next), 6_700_000_001);
+  await f.sync();
+  assert.equal(f.bodies.length, 1, 'nothing is sent the second time');
+});
+
 test('a permanent Antigravity split exits cleanly on upgrade and three more CLI syncs', async t => {
   const f = await fixture(t);
   mkdirSync(join(home, '.gemini', ag), { recursive: true });
