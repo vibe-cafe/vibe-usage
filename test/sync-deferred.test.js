@@ -319,7 +319,7 @@ test('a source still indexing uploads what it read and keeps the state of what i
 test('a failing first pass stops the sync before the slow source uploads', async () => {
   await withBackend(async (backend) => {
     await inSandbox(backend, async ({ fails, statePath }) => {
-      const error = await fails(script(LOCAL_FAST + slowCursor()));
+      const error = await fails(script(LOCAL_FAST + slowCursor({ waitForUpload: false })));
       assert.equal(error.code, 1);
       assert.match(error.stderr, /同步失败/);
       assert.doesNotMatch(error.stderr, /部分完成/);
