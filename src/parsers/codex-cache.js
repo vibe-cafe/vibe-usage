@@ -254,10 +254,12 @@ export function loadCodexFileCache(codexHome, filePath, signature) {
     const entry = readSummary(path, filePath, version => version === CODEX_PARSER_ALGORITHM_VERSION);
     return entry && (!signature || signatureMatches(entry.signature, signature)) ? entry : null;
   };
-  const shared = read(entryPath(codexHome, filePath));
-  const native = hasNativeGroup(shared?.result);
-  if (shared?.result && !native) return shared;
-  return read(ownFile(entryPath(codexHome, filePath))) ?? (native ? { ...shared, result: null } : shared);
+  const path = entryPath(codexHome, filePath);
+  // Where a rollout has both, its own is the later one (saveCodexFileCache()).
+  const own = read(ownFile(path));
+  if (own) return own;
+  const shared = read(path);
+  return hasNativeGroup(shared?.result) ? { ...shared, result: null } : shared;
 }
 
 /**
@@ -314,7 +316,8 @@ export function saveCodexFileCache(codexHome, filePath, signature, data) {
   const dir = codexCacheDir(codexHome);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const shared = entryPath(codexHome, filePath);
-  const path = hasGroupOnlyCalls(data.result) ? ownFile(shared) : shared;
+  const own = hasGroupOnlyCalls(data.result);
+  const path = own ? ownFile(shared) : shared;
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = {
     schemaVersion: CODEX_CACHE_SCHEMA_VERSION,
@@ -326,6 +329,8 @@ export function saveCodexFileCache(codexHome, filePath, signature, data) {
   try {
     writeFileSync(tempPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
     renameSync(tempPath, path);
+    // A fork whose parent is back no longer counts the parent's group calls.
+    if (!own && data.result) rmSync(ownFile(shared), { force: true });
   } finally {
     // A killed writer can leave a unique temp file; a normal failed writer
     // should not. rmSync is safe here because the target is this call's exact,

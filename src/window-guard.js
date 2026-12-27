@@ -61,13 +61,16 @@ export function digestWindow(rows) {
   return sha(sorted.map(item => item.row));
 }
 
+// The service takes no Codex row without a model (some old logs), and refuses a
+// half hour that has one. It goes without it, or the rest would never go up.
+const isPlaceholder = b => b.source === 'codex' && String(b.model).trim().toLowerCase() === 'unknown';
+
 function wireRow(b) {
   if (!validText(b.model)) return null;
   const model = b.model.replace(/#billing=(?:api|subscription)$/i, '');
   const values = [b.inputTokens, b.outputTokens, b.cachedInputTokens, b.reasoningOutputTokens,
     b.cacheCreation5mTokens, b.cacheCreation1hTokens].map(n => n ?? 0);
   if (!validText(b.project) || b.project.length > 200 || !validText(model) || model.length > 100
-    || (b.source === 'codex' && model.trim().toLowerCase() === 'unknown')
     || !values.every(count) || !values.some(Boolean)) return null;
   return [b.project, model, ...values];
 }
@@ -141,6 +144,7 @@ function partitionWindows(buckets, sources, state) {
   }
   for (const b of buckets) {
     if (!sources.has(b.source)) { ordinary.push(b); continue; }
+    if (isPlaceholder(b)) continue;
     const unit = get(b);
     unit.rows.push(b);
     const key = bucketKey(b);
@@ -187,7 +191,7 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
   for (const key of priorKeys) {
     if (!plan.sources.has(key.slice(0, key.indexOf('|')))) continue;
     const b = splitBucketKey(key);
-    if (b.hostname === host) get(b).old.push(key);
+    if (b.hostname === host && !isPlaceholder(b)) get(b).old.push(key);
   }
   for (const [items, code] of [[magpie.pending, 'ledger_pending'], [replayWindows, 'incomplete_read'],
     [magpie.tooLong, 'model_too_long']]) {

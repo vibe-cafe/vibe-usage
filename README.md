@@ -335,8 +335,9 @@ keeps the group name, and later syncs finish normally.
 
 Through 0.15.23 this also happened to Codex signed in with ChatGPT (see
 [Magpie model attribution](#magpie-model-attribution)). If the half hour in
-which you upgrade also has new usage, the next two syncs add that usage under
-the old name and then switch the name. With manual syncs, run `sync` again.
+which you upgrade also has new usage, the first sync leaves that half hour as
+it is, the second adds the usage under the old name and the third switches the
+name. With manual syncs, run `sync` three times.
 
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes

@@ -230,6 +230,31 @@ test('a session that goes from native calls to a group is continued from its own
   }
 });
 
+test('a fork whose parent disappears and returns is read once each time', async () => {
+  const f = home();
+  // The copied history calls the group, the fork's own turns do not.
+  const history = [turn('group/smart', 0), call('p1', 1, 100, 120)];
+  const parent = [meta('parent'), ...history];
+  const path = f.put('rollout-parent.jsonl', parent);
+  f.put('rollout-fork.jsonl', [meta('fork', 60, { forked_from_id: 'parent' }), ...history,
+    turn('gpt-6.3-astra', 61), call('f1', 61, 300, 440)]);
+  writeFileSync(ledgerFile, jsonl([answered('p1', 1, 100)]));
+  const run = () => parse({ magpie: context() });
+  const goes = () => unlinkSync(path);
+  const returns = () => writeFileSync(path, jsonl(parent));
+  for (const change of [() => {}, goes, returns, goes, returns]) {
+    change();
+    const result = await run();
+    assert.deepEqual(totals(result), { [FLASH]: 100, 'gpt-6.3-astra': 300 });
+    for (const manifest of ['kept', 'lost']) {
+      if (manifest === 'lost') for (const file of files(join(f.dir, 'cache'))) if (file.endsWith('manifest.v1')) unlinkSync(file);
+      const again = await run();
+      same(again, result);
+      assert.equal(again.cache.filesRead, 0, manifest);
+    }
+  }
+});
+
 test('a half hour that grows first goes back to the uploaded names as a whole, in any time zone', async () => {
   const f = home();
   const zone = process.env.TZ;

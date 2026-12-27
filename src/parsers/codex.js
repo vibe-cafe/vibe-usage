@@ -1517,7 +1517,7 @@ function unresolvedReplay(project, result) {
     activityStarts: (session?.activity || []).map(([start]) => start) };
 }
 
-async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
+async function mergeFileResults(results, magpie, ultrafastStartMs = null, cindyBuckets = []) {
   const entries = [];
   const magpieEntries = [];
   const sessions = [];
@@ -1548,7 +1548,9 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs, entries) : magpieEntries;
+  // Cindy's rows join later (parse()), in the same half hours of the upload.
+  const others = [...entries, ...cindyBuckets.map(bucket => ({ ...bucket, timestamp: new Date(bucket.bucketStart) }))];
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs, others) : magpieEntries;
   for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
@@ -1649,8 +1651,8 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
       || (file.cacheSource != null && olderEntryRecordable(file.cacheSource));
     // Older collectors read this manifest too, and not what is kept from them
     // (hasGroupOnlyCalls()). A record of theirs for such a rollout stays theirs.
-    // One without a summary, from a run that got no further, is no use to them,
-    // and here the lookup would stop at it and read the rollout on every run.
+    // One that does not count its group calls, from a run that got no further or
+    // from before a fork lost its parent, would stop our lookup on every run.
     const ownOnly = hasGroupOnlyCalls(file.cache?.result);
     const usable = !!file.cache && recordableSource && !ownOnly && (file.cache.result
       || (!file.members && file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION && file.cache.header && file.cache.index));
@@ -1682,7 +1684,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
       }
       records.set(file.filePath, manifestRecord(cache, signature, file.cacheSource, boundaryParent ?? undefined,
         file.filePath, parentIds.has(cache.header?.sessionId), entrySignature));
-    } else if (previous && ownOnly && !previous.result) {
+    } else if (previous && ownOnly && !hasNativeGroup(previous.result)) {
       manifests.get(file.codexHome).delete(file.filePath);
       dropped.add(file.codexHome);
     } else if (previous) {
@@ -1702,7 +1704,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   }
 }
 
-async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded } = {}, discovery) {
+async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded, cindyBuckets } = {}, discovery) {
   // null: this machine has no Ultrafast cut, every window keeps the merged format.
   const ultrafastStartMs = codexUltrafastStartMs(codexUltrafastStartAt);
   let extraCodexHomePath = null;
@@ -2448,7 +2450,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   for (const id of duplicateIds) if (groups.has(id)) files.push(groups.get(id));
   // In the order one pass over every file produces them.
   const results = files.filter(file => resultByFile.has(file)).map(file => resultByFile.get(file));
-  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs, cindyBuckets), cache: cacheStats };
   if (unresolvedReplays.size) merged.unresolvedReplays = [...unresolvedReplays.values()];
   try {
     writeCodexManifests(manifests, files, pendingPaths.size === 0, referencedParentIds);
@@ -2485,6 +2487,6 @@ function sameRequestUsage(left, right) {
 }
 
 export async function parse(options = {}) {
-  const nativeResult = await parseNativeCodex(options);
-  return mergeCindyHarnessUsage(nativeResult, readCindyHarnessUsage('codex'));
+  const cindy = readCindyHarnessUsage('codex');
+  return mergeCindyHarnessUsage(await parseNativeCodex({ ...options, cindyBuckets: cindy.buckets }), cindy);
 }

@@ -505,9 +505,11 @@ on v1. Preserve the local migration rules above for legacy servers.
     entry, tail or manifest. Sharing them let an older service continue such a
     tail natively and upload one half hour under two sets of names. The server
     refused it for good, and 10 to 80 percent of its usage never went up. A
-    shared manifest record without a summary, left by a run that stopped at its
-    budget, is removed once the rollout has a file of its own: the lookup would
-    stop at that record and read the rollout again on every run.
+    shared manifest record that does not count the group calls (from a run that
+    stopped at its budget, or from before a fork lost its parent) is removed
+    once the rollout has a file of its own: the lookup would stop at that record
+    and read the rollout again on every run. Of the two files the rollout's own
+    is read first, and a later native summary deletes it.
   - **Upgrade half hour.** The server renames a group only while the token
     sums stay the same, so a rename with new usage is refused whole, native
     calls included. After such an answer (`retained`) `windowsToGrow()` sends
@@ -518,21 +520,26 @@ on v1. Preserve the local migration rules above for legacy servers.
     that distinction, a service refused because the half hour was renamed
     already sent this version back to the old names, and all later usage of the
     half hour stayed local. Only `groupOnly` calls take the old name. The other
-    sources and `magpie` headers keep the rule above.
+    sources and `magpie` headers keep the rule above. New usage is judged on the
+    whole upload, so the parser passes its native rows and Cindy's daily ones.
   - **Participation.** Without a Magpie cut these calls do not make Codex a
     window guard participant, and after a `reset` without a ledger they go up
     as `group/...` instead of being held.
   - **Known limits.** Some calls match no row: Magpie books other counts than
     Codex for a web search it runs itself, several replies in one call, and the
     Cursor and agy-cli plugins, and an old Codex writes no response id. They
-    keep their group, and so does an already uploaded half hour that has one.
+    keep their group, and so do the other calls of their project (all projects
+    when names are hidden) in an already uploaded half hour.
     Where no call ever matches, the half hour in use waits until ten minutes
     after its last group call, native usage included: up to about 40 minutes.
-    A machine whose only Magpie calls were these gets its cut at the upgrade,
-    so its history keeps the group unless `magpieStartAt` is set to `none`. A
-    0.15.22 service still running reports the renamed half hours as held on
+    A 0.15.22 service still running reports the renamed half hours as held on
     every sync until it is restarted, totals stay right. Ledger failures now
     hold post-cut Codex windows for these users too.
+  - **Rows without a model.** Some old Codex logs name no model. The service
+    drops such `unknown` rows, but refuses a guarded half hour that has one, so
+    a first sync or a `reset` lost the rest of it and failed every time. They
+    are now left out before the comparison (`isPlaceholder()`), for every
+    guarded Codex machine.
   The rule depends on the receipt, not on its cause. On these sources it also
   settles a half hour whose logs a tool has partly deleted, all history after
   the project-name switch is flipped, and a computer sharing its name with
