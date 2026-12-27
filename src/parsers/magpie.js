@@ -205,7 +205,10 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, growFi
     },
     // `others`: the parser's remaining usage, which shares its half hours.
     async attribute(entries, kind, nativeStart = null, others = []) {
-      const candidates = entries.filter(e => e.magpie);
+      // The names of such a call may only change in a half hour the server
+      // compares. Without that offer (readWindowSettings()) they stay.
+      const isCandidate = e => e.magpie && (!e.magpie.groupOnly || tierCuts.has(e.source));
+      const candidates = entries.filter(isCandidate);
       if (!candidates.length) return entries;
       // Claude already prepared this snapshot for bridge exclusion.
       if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
@@ -248,7 +251,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, growFi
         if (kind === 'opencode') for (const row of rows) claims.set(row, (claims.get(row) || 0) + 1);
       }
       const attributed = entries.map(e => {
-        if (!e.magpie) return e;
+        if (!isCandidate(e)) return e;
         const time = new Date(e.timestamp).getTime();
         if (time < cut) return e;
         const m = e.magpie;

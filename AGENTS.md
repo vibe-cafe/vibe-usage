@@ -490,8 +490,10 @@ on v1. Preserve the local migration rules above for legacy servers.
   capability ignores the hint, and the flip and archive guards above still
   hold the window by its old keys.
 - **Codex signed in with ChatGPT (2026-12-27, #315).** Magpie then only sets
-  Codex's `openai_base_url`, so the session header keeps `openai` (or the id a
-  switcher such as CC Switch wrote). Through 0.15.23 only a `magpie` header
+  Codex's `openai_base_url`, so the session header keeps `openai`. Without that
+  sign-in it can be another id too: Magpie moves a paginated conversation
+  started on OpenAI or on a relay (`custom`) by its row in Codex's state
+  database, and the header stays. Through 0.15.23 only a `magpie` header
   made a call a candidate, and those calls stayed `group/...` with no price.
   Now the raw model decides per call, for any header (`isMagpieGroup()`, the
   server's rule). The entries carry `magpie.groupOnly`. This restores the
@@ -524,7 +526,12 @@ on v1. Preserve the local migration rules above for legacy servers.
     whole upload, so the parser passes its native rows and Cindy's daily ones.
   - **Participation.** Without a Magpie cut these calls do not make Codex a
     window guard participant, and after a `reset` without a ledger they go up
-    as `group/...` instead of being held.
+    as `group/...` instead of being held. The same while the settings answer
+    offers Codex no comparison (`tierCuts`): an older server, a failed read of
+    the guard settings, or paused enrollment. Renaming part of an uploaded
+    group there would leave the old total next to the new row for good. Once
+    names have changed, a half hour whose `magpie/...` row is missing stays
+    held by the flip guard.
   - **Known limits.** Some calls match no row: Magpie books other counts than
     Codex for a web search it runs itself, several replies in one call, and the
     Cursor and agy-cli plugins, and an old Codex writes no response id. They
@@ -1226,31 +1233,32 @@ Every completed output matched all four uncached reads byte for byte, including 
 
 Against the copied `state.json` keys and hashes (23:43:15 +08:00, 3,564 Codex buckets, 5,167 sessions and 2,415 activity rows, projects hidden), both versions' first runs from the current cache, without `v7` and after a simulated reboot would send one changed bucket, two new sessions and one changed activity row. Both sessions started after the state write. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs 15, with the same two new sessions and activity deferred until completion. All additional changes were lower totals under existing historical keys whose complete hashes matched the copied state. Every series would send the same one bucket (564,195 tokens) and two sessions for the day in run 1, with no further bucket or session changes for that day. No upload was performed. There was no Magpie participation, so the measurement covers native Codex and the candidate-cut path only.
 
-**Magpie groups under a ChatGPT sign-in, before merge (2026-12-27, #316 against 0.15.23 `93770d0`).** The maintainer's cache and `state.json` were copied at 10:39 +08:00. All configured homes and `~/.codex` alone were the same input (zero Codex extra roots): 6,814 rollouts, 59 GB, held to the paths captured with the copy. Non-TTY, the default 45 s budget, no Magpie ledger, `codexGuarded: false`, the recorded Ultrafast cut `2026-11-18T09:30:00.000Z`. Node 24 was the Mac app's runtime; local Node 22.19.0 stood in for the Windows app's. Both versions share cache v10, so its removal stands for a machine that never ran 0.15.19 or later. Entries as in the table above; each simulated reboot started from the cache 0.15.23 completed.
+**Magpie groups under a ChatGPT sign-in, before merge (2026-12-27, #316 against 0.15.23 `93770d0`, parser of `7b7725c`).** The maintainer's cache and `state.json` were copied at 10:39 +08:00. All configured homes and `~/.codex` alone were the same input (zero Codex extra roots): 6,814 rollouts, 59 GB, held to the paths captured with the copy. Non-TTY, the default 45 s budget, no Magpie ledger, `codexGuarded: false`, the recorded Ultrafast cut `2026-11-18T09:30:00.000Z`. Node 24 was the Mac app's runtime; local Node 22.19.0 stood in for the Windows app's. Both versions share cache v10, so its removal stands for a machine that never ran 0.15.19 or later. Entries as in the table above; each simulated reboot started from the cache 0.15.23 completed.
 
 | Start | Node | Code | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
 |---|---:|---|---|---|---|---:|---:|
-| Current | 24 | 0.15.23 | — | — | — | 0.357 | 218 |
-| Current | 24 | #316 | — | — | — | 0.333 | 221 |
-| Current | 22 | 0.15.23 | — | — | — | 0.330 | 170 |
-| Current | 22 | #316 | — | — | — | 0.400 | 168 |
-| Without `v10` | 24 | 0.15.23 | 2658@53.19, 3088@45.15, 3438@45.24 | — | 4555@45.26, 4781@36.19, 5049@33.79, 6558@30.10 | 16.347 | 6189 |
-| Without `v10` | 24 | #316 | 2658@53.19, 3088@45.16, 3438@45.21 | — | 4555@45.29, 4781@36.19, 5049@33.76, 6558@30.11 | 16.340 | 6179 |
-| Without `v10` | 22 | 0.15.23 | 2658@53.23, 3088@45.15, 3437@45.20 | — | 4555@45.36, 4781@36.23, 5049@36.58, 6609@30.09 | 13.599 | 3632 |
-| Without `v10` | 22 | #316 | 2658@53.21, 3088@45.14, 3437@45.17 | — | 4555@45.36, 4781@36.23, 5049@36.57, 6609@30.12 | 13.598 | 3667 |
-| Simulated reboot | 24 | 0.15.23 | — | — | — | 0.267 | 201 |
-| Simulated reboot | 24 | #316 | — | — | — | 0.269 | 205 |
-| Simulated reboot | 22 | 0.15.23 | — | — | — | 0.291 | 167 |
-| Simulated reboot | 22 | #316 | — | — | — | 0.294 | 168 |
-| Empty | 24 | 0.15.23 | 79@45.52, 541@46.87, 1439@45.06 | 1844@45.22 | 2180@37.84, 2448@31.96, 4390@30.10, 5866@30.11 | 19.078 | 8169 |
-| Empty | 24 | #316 | 79@45.55, 541@46.86, 1439@45.05 | 1844@45.22 | 2180@37.84, 2448@32.13, 4394@30.13, 5876@30.11 | 18.991 | 8096 |
-| Empty | 22 | 0.15.23 | 5@45.97, 541@46.54, 1440@45.18 | 1669@45.13 | 2180@37.77, 2448@35.10, 4607@30.12, 5961@30.38 | 16.865 | 4312 |
-| Empty | 22 | #316 | 5@45.92, 541@46.59, 1440@45.18 | 1669@45.13 | 2180@37.77, 2448@35.08, 4607@30.10, 5961@30.32 | 16.992 | 4307 |
-| Uncached reference | 24 | 0.15.23 | — | — | — | 339.822 | 8681 |
-| Uncached reference | 24 | #316 | — | — | — | 339.828 | 8941 |
-| Uncached reference | 22 | #316 | — | — | — | 339.827 | 5573 |
+| Current | 24 | 0.15.23 | — | — | — | 0.325 | 218 |
+| Current | 24 | #316 | — | — | — | 0.327 | 221 |
+| Current | 22 | 0.15.23 | — | — | — | 0.328 | 174 |
+| Current | 22 | #316 | — | — | — | 0.331 | 167 |
+| Without `v10` | 24 | 0.15.23 | 2721@45.20, 3170@45.28, 3913@45.45 | — | 4619@45.19, 5049@34.92, 6601@30.10 | 13.081 | 8745 |
+| Without `v10` | 24 | #316 | 2721@45.29, 3170@45.22, 3913@45.45 | — | 4619@45.19, 5049@34.88, 6601@30.14 | 13.091 | 8727 |
+| Without `v10` | 22 | 0.15.23 | 2658@45.74, 3173@45.10, 3913@45.19 | — | 4619@45.19, 5049@38.22, 6653@30.11 | 9.956 | 5233 |
+| Without `v10` | 22 | #316 | 2658@45.67, 3172@45.14, 3913@45.22 | — | 4619@45.20, 5049@38.16, 6651@30.10 | 10.011 | 5266 |
+| Simulated reboot | 24 | 0.15.23 | — | — | — | 0.285 | 201 |
+| Simulated reboot | 24 | #316 | — | — | — | 0.286 | 205 |
+| Simulated reboot | 22 | 0.15.23 | — | — | — | 0.275 | 168 |
+| Simulated reboot | 22 | #316 | — | — | — | 0.285 | 168 |
+| Empty | 24 | 0.15.23 | 41@45.33, 511@45.15, 1165@45.16, 1855@54.37 | — | 2180@37.82, 2448@32.29, 4228@30.09, 5961@30.23 | 11.347 | 8749 |
+| Empty | 24 | #316 | 41@45.37, 511@45.11, 1165@45.16, 1855@54.38 | — | 2180@37.81, 2448@32.34, 4238@30.09, 5961@30.19 | 11.352 | 8738 |
+| Empty | 22 | 0.15.23 | 5@48.65, 529@45.06, 1214@45.03 | 1861@51.56 | 2180@37.63, 2448@35.30, 4434@30.09, 6369@30.13 | 8.567 | 5339 |
+| Empty | 22 | #316 | 5@48.70, 530@45.35, 1226@45.05 | 1861@51.13 | 2180@37.70, 2448@35.29, 4434@30.09, 6369@30.13 | 8.571 | 5395 |
+| Uncached reference | 24 | 0.15.23 | — | — | — | 331.487 | 8818 |
+| Uncached reference | 24 | #316 | — | — | — | 331.484 | 8191 |
+| Uncached reference | 22 | 0.15.23 | — | — | — | 331.488 | 4856 |
+| Uncached reference | 22 | #316 | — | — | — | 331.493 | 4867 |
 
-Across 76 budgeted runs, zero returned `skipped` and the longest took 53.23 s (0.15.23). From the current cache and after a simulated reboot both versions completed in run 1 without reading a rollout. All 19 completed outputs, uncached reads included, were the same bytes: 5,219 parser buckets, 6,802 sessions and 928,366,384 tokens. The first empty-cache run gave the same partial output on both versions. Against the copied `state.json` (projects hidden) the first sync would send nothing: all 3,129 Codex upload buckets and 6,802 sessions match by key and hash. No upload was performed. There was no Magpie participation, so this covers native Codex only; the group path is covered by `test/codex-magpie-group.test.js` and the upgrade tests in `test/window-guard-sync.test.js`.
+Across 72 budgeted runs, zero returned `skipped` and the longest took 54.38 s (both versions, the fourth empty-cache run on Node 24). From the current cache and after a simulated reboot both versions completed in run 1 without reading a rollout. All 20 completed outputs, uncached reads included, were the same bytes: 5,219 parser buckets, 6,802 sessions and 928,366,384 tokens. Against the copied `state.json` (projects hidden) the first sync would send nothing: all 3,129 Codex upload buckets and 6,802 sessions match by key and hash. No upload was performed. There was no Magpie participation, so this covers native Codex only; the group path is covered by `test/codex-magpie-group.test.js` and the upgrade tests in `test/window-guard-sync.test.js`.
 
 ## Development & Testing
 

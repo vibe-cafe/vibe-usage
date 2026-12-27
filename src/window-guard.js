@@ -191,7 +191,10 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
   for (const key of priorKeys) {
     if (!plan.sources.has(key.slice(0, key.indexOf('|')))) continue;
     const b = splitBucketKey(key);
-    if (b.hostname === host && !isPlaceholder(b)) get(b).old.push(key);
+    if (b.hostname !== host) continue;
+    // Kept, so that an older service next to this one does not send it again.
+    if (isPlaceholder(b)) plan.preserve.add(key);
+    else get(b).old.push(key);
   }
   for (const [items, code] of [[magpie.pending, 'ledger_pending'], [replayWindows, 'incomplete_read'],
     [magpie.tooLong, 'model_too_long']]) {

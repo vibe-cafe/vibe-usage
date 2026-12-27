@@ -81,8 +81,8 @@ function reconcile(table, w, groupRenames) {
     }
     return JSON.stringify(Object.entries(projects).sort());
   };
-  const kept = new Map([...after].filter(([key, row]) => !row[1].startsWith('group/')
-    || w.changed.some(changed => rowKey(changed) === key)));
+  const kept = new Map([...after].filter(([key, row]) => !/(^|\/)group\//.test(row[1])
+    || !w.changed.some(changed => changed[0] === row[0]) || w.changed.some(changed => rowKey(changed) === key)));
   if (groupRenames && after.size > w.rowCount && total(kept) === total(original)) {
     for (const key of after.keys()) if (!kept.has(key)) after.delete(key);
   }
@@ -1548,6 +1548,65 @@ test('codex: rows without a model do not hold the half hour they are in', async 
   for (const at of [start, next]) state.buckets[`codex|unknown|unknown|machine|${at}`] = 'older';
   saveState(state);
   assert.deepEqual(await syncs(2), []);
+  // Forgetting them would make an older service next to this one send them.
+  for (const at of [start, next]) assert.equal(loadState().buckets[`codex|unknown|unknown|machine|${at}`], 'older');
+});
+
+// A server that does not compare half hours, or cannot for the moment: a name
+// that changed there would stay next to the old one.
+test('codex: a group is renamed only when the service compares the half hour', async t => {
+  const f = await fixture(t);
+  const { answered, routed, native, syncOlder, syncs, cloud } = groupCalls(t, f);
+  routed('first', 60);
+  routed('second', 40);
+  answered('first', 60);
+  const guard = f.settings.windowGuard;
+  delete f.settings.windowGuard;
+  await syncOlder();
+  await syncs(2);
+  assert.deepEqual(cloud(), { 'group/lab': 100 });
+  // Usage goes up as before, without waiting for the ledger.
+  native('native', 7);
+  routed('recent', 5, next);
+  await syncs(1);
+  assert.deepEqual(cloud(), { 'group/lab': 100, 'gpt-6.3-astra': 7 });
+  assert.deepEqual(cloud(next), { 'group/lab': 5 });
+  assert.equal(history().result, 'success');
+
+  // Enrollment is paused: the same.
+  f.settings.windowGuard = guard;
+  guard.enrollmentEnabled = false;
+  routed('recent-2', 6, next);
+  answered('recent-2', 6, next);
+  await syncs(1);
+  assert.deepEqual(cloud(next), { 'group/lab': 11 });
+  assert.equal(history().result, 'success');
+
+  guard.enrollmentEnabled = true;
+  answered('second', 40);
+  answered('recent', 5, next);
+  assert.deepEqual(await syncs(2), ['applied', 'applied']);
+  assert.deepEqual([cloud(), cloud(next)], [{ 'magpie/codex/gpt-6.2-sol': 100, 'gpt-6.3-astra': 7 },
+    { 'magpie/codex/gpt-6.2-sol': 11 }]);
+  // Gone again once the names have changed: nothing goes up twice.
+  delete f.settings.windowGuard;
+  await syncs(2);
+  assert.deepEqual(cloud(), { 'magpie/codex/gpt-6.2-sol': 100, 'gpt-6.3-astra': 7 });
+  f.settings.windowGuard = guard;
+  assert.deepEqual(await syncs(1), []);
+});
+
+test('codex: a half hour is renamed in one project while another keeps its group', async t => {
+  const f = await fixture(t);
+  const { answered, routed, syncOlder, syncs } = groupCalls(t, f);
+  f.settings.uploadProject = true;
+  routed('ours', 100);
+  answered('ours', 100);
+  routed('theirs', 50);
+  await syncOlder();
+  assert.deepEqual(await syncs(1), ['applied']);
+  assert.deepEqual([...f.table.get('codex' + start).values()].map(row => [row[1], sum(row)]).sort(),
+    [['group/lab', 50], ['magpie/codex/gpt-6.2-sol', 100]]);
 });
 
 test('blocked enrollment, pending ledger, failed ledger and incomplete indexing keep the whole window', async t => {

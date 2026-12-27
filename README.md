@@ -356,11 +356,12 @@ unambiguous match. Correct concrete names, including reasoning suffixes such
 as `:high`, stay unchanged. Missing or conflicting matches keep the original
 name. Magpie is not a separate usage source.
 
-Codex signed in with ChatGPT does not record that it went through Magpie. Vibe
-Usage then recognizes a call by its routing group name (`group/...`), and
-leaves every other call of the session as it is. Calls that Magpie does not
-record with the same response and token counts, such as some web searches, keep
-the group name and have no price.
+Codex does not always record that a call went through Magpie: not when it is
+signed in with ChatGPT, and not in some conversations started on another
+provider before. Vibe Usage then recognizes a call by its routing group name
+(`group/...`), and leaves every other call of the session as it is. Calls that
+Magpie does not record with the same response and token counts, such as some web
+searches, keep the group name and have no price.
 
 When Magpie rotates the ledger at 32 MiB, Vibe Usage also reads the
 `usage-archive/` directory beside `usage.jsonl`. It reads numbered files such

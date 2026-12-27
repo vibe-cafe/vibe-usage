@@ -39,7 +39,7 @@ const call = (id, minutes, input, total) => {
 };
 const answered = (id, minutes, input, extra) => ({ t: at(minutes), ms: 1, agent: 'codex', provider: 'deepseek',
   model: 'deepseek-flash', response_id: id, in: input, out: 20, cache_read: 0, cache_write: 0, status: 200, ...extra });
-const context = extra => createMagpieContext({ startAt: 'none', now, ...extra });
+const context = extra => createMagpieContext({ startAt: 'none', now, tierCuts: new Map([['codex', now]]), ...extra });
 const FLASH = 'magpie/deepseek/deepseek-flash';
 
 let count = 0;
