@@ -306,7 +306,7 @@ test('a cold start reads the conversations in use first; history follows, and th
 
   // 15 headers (150 ms). Pass 1, the conversations in use: the fork's index,
   // the active conversation (170 ms). Pass 2, what they lack: the parent's
-  // index, then the fork's usage (190 ms). Pass 3, history, newest first --
+  // index, then the fork's usage (190 ms). The last pass, history, newest first --
   // the parent's own usage is history too: indexes until the budget is gone.
   const runs = [await m.run(205, { extraRoots: true })];
   const first = runs[0].result;
@@ -330,6 +330,56 @@ test('a cold start reads the conversations in use first; history follows, and th
       assert.ok(bucket.totalTokens <= final.get(`${bucket.bucketStart}|${bucket.model}|${bucket.project}`), JSON.stringify(bucket));
     }
   }
+});
+
+test('a day of use is uploaded first even when the two days before it do not fit in one run', async () => {
+  const m = machine();
+  const daysAgo = days => (clock.now - days * 24 * 3600e3) / 1000;
+  // A month ago: one conversation. Two days ago: ten forks of another (each is
+  // indexed before any usage is read). All before today's in directory order.
+  const old = 'rollout-2026-06-15T08-00-00-old.jsonl';
+  writeFileSync(m.file('codex', old), jsonl([
+    sessionMeta('2026-06-15T08:00:00.000Z', 'old-1'), tokenCount('2026-06-15T08:05:00.000Z', 700, 701),
+  ]));
+  fs.utimesSync(m.file('codex', old), daysAgo(30), daysAgo(30));
+  const busy = 'rollout-2026-07-15T08-00-00-parent.jsonl';
+  writeFileSync(m.file('codex', busy), parent);
+  fs.utimesSync(m.file('codex', busy), daysAgo(2), daysAgo(2));
+  for (let i = 0; i < 10; i++) {
+    const at = `2026-07-15T09:0${i}:00.000Z`;
+    const name = `rollout-2026-07-15T09-0${i}-00-fork.jsonl`;
+    writeFileSync(m.file('codex', name), fork.replaceAll(FORK_WINDOW, at)
+      .replaceAll('fork-1', `busy-${i}`).replaceAll('2026-07-17T09:01:00.000Z', at.replace(':00.000Z', ':30.000Z')));
+    fs.utimesSync(m.file('codex', name), daysAgo(2), daysAgo(2));
+  }
+  // Today: a fork of that same conversation, and one of its own.
+  writeFileSync(m.file('codex', 'rollout-2026-07-17T09-00-00-fork.jsonl'), fork);
+  writeFileSync(m.file('codex', 'rollout-2026-07-18T10-00-00-active.jsonl'), active([tokenCount('2026-07-18T10:05:00.000Z', 40, 41)]));
+
+  // 14 headers (140 ms). The day's: the fork's index, the active conversation
+  // (160 ms), then the parent's index and the fork (180 ms). What is left of
+  // the 185 ms goes to the days before. Read as one window, their eleven
+  // indexes alone would have taken it all.
+  const runs = [(await m.run(185)).result];
+  const [first] = runs;
+  assert.equal(first.skipped, undefined, JSON.stringify(first));
+  assert.ok(first.indexing, 'the days before are left for the next runs');
+  assert.equal(input(first), 40 + 5, 'today\'s, the fork without its parent\'s copied history');
+
+  while (runs.at(-1).indexing && runs.length < 8) runs.push((await m.run(185)).result);
+  const last = runs.at(-1);
+  assert.equal(last.indexing, undefined);
+  const expected = await m.uncached();
+  assert.equal(JSON.stringify({ buckets: last.buckets, sessions: last.sessions }),
+    JSON.stringify({ buckets: expected.buckets, sessions: expected.sessions }));
+  assert.equal(input(expected), 40 + 5 + 3000 + 10 * 5 + 700);
+  // The days before come before the month-old conversation, and no run ever
+  // sent more for a window than the complete read has there.
+  const seen = text => runs.findIndex(run => run.buckets.some(bucket => bucket.bucketStart.startsWith(text)));
+  assert.ok(seen('2026-07-15') > 0 && seen('2026-07-15') <= seen('2026-06-15'), `${seen('2026-07-15')} ${seen('2026-06-15')}`);
+  const key = bucket => `${bucket.bucketStart}|${bucket.model}|${bucket.project}`;
+  const final = new Map(expected.buckets.map(bucket => [key(bucket), bucket.totalTokens]));
+  for (const run of runs) for (const bucket of run.buckets) assert.ok(bucket.totalTokens <= final.get(key(bucket)), key(bucket));
 });
 
 test('what a conversation in use needs from compressed history is read with the whole budget', needsZstd, async () => {

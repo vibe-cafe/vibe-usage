@@ -927,29 +927,34 @@ function updateFileCache(file, changes) {
 // history (see the partial-result rules in parseCodexHomes()).
 const BACKLOG_SHARE = 2 / 3;
 
-// Sessions with a plain rollout modified this recently are read first: the
-// first pass after discovery reads nothing else (see parseCodexHomes()), so
-// today's and yesterday's usage is uploaded by the first sync even when the
-// whole history has to be read again. A compressed rollout does not count:
+// Sessions with a plain rollout modified this recently are read first, the
+// last day's before the last three days' (see the passes in
+// parseCodexHomes()), so today's usage, as far as one budget goes, is uploaded
+// by the first sync even when the whole history has to be read again. One
+// window of three days was not enough: 43 GB written in it left nothing of the
+// budget for the day itself (2026-12-27). A compressed rollout does not count:
 // Codex writes it when it compresses an old conversation, so its mtime is that
 // day, not the conversation's.
-const RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+const RECENT_WINDOWS_MS = [1, 3].map(days => days * 24 * 60 * 60 * 1000);
 // Codex Desktop's MIN_ROLLOUT_AGE. A .zst written today can only contain
 // calls from a rollout that was already idle for a week.
 const COMPRESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * The order in which a run reads sessions. `recent`: the keys of sessions with
- * a plain rollout modified since `since`. `needed(key)`: those and the parent of
- * each that is a fork or a sub-agent (its replay boundary needs the parent's
- * index). `rank(key)`: the newest plain mtime of the session (a session with
- * compressed rollouts only: when it started), raised to that of any fork or
- * sub-agent of it, so a parent goes with the newest of them.
+ * The order in which a run reads sessions. `recent[i]`: the keys of sessions
+ * with a plain rollout modified since `since[i]`. `needed(i, key)`: those and
+ * the parent of each that is a fork or a sub-agent (its replay boundary needs
+ * the parent's index). `rank(key)`: the newest plain mtime of the session (a
+ * session with compressed rollouts only: when it started), raised to that of
+ * any fork or sub-agent of it, so a parent goes with the newest of them.
  */
 function sessionPriorities(files, sessionKey, since) {
-  const recent = new Set();
+  const recent = since.map(() => new Set());
   for (const file of files) {
-    if (!file.compressed && file.signature.mtimeMs >= since) recent.add(sessionKey(file));
+    if (file.compressed) continue;
+    since.forEach((from, i) => {
+      if (file.signature.mtimeMs >= from) recent[i].add(sessionKey(file));
+    });
   }
   // The rest only for a run that has to read beyond pass 1 (a warm sync does not).
   let order = null;
@@ -967,8 +972,11 @@ function sessionPriorities(files, sessionKey, since) {
     // A fork's replay boundary needs its parent's index, not the parent's
     // own parent: reading that one in pass 2 could use up the budget the
     // fork's usage was waiting for (cross-review 2026-11-25).
-    const needed = new Set(recent);
-    for (const key of recent) if (parentOf.has(key)) needed.add(parentOf.get(key));
+    const needed = recent.map(keys => {
+      const withParents = new Set(keys);
+      for (const key of keys) if (parentOf.has(key)) withParents.add(parentOf.get(key));
+      return withParents;
+    });
     // Chains are short; the bound only matters for a cycle in damaged headers.
     for (let changed = true, round = 0; changed && round < 32; round++) {
       changed = false;
@@ -983,7 +991,7 @@ function sessionPriorities(files, sessionKey, since) {
   };
   return {
     recent,
-    needed: key => (order ??= build()).needed.has(key),
+    needed: (i, key) => (order ??= build()).needed[i].has(key),
     rank: key => (order ??= build()).ranks.get(key) ?? 0,
   };
 }
@@ -1931,34 +1939,41 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // Codex compressed a long history: tens of gigabytes on a heavy user's
   // machine) only gets BACKLOG_SHARE of the budget.
   //
-  // Recent sessions first (2026-11-25). The rest of the run goes in three
-  // passes over the same three phases (replay indexes, duplicate-session
-  // groups, usage); each pass may read only some rollouts, and every session
-  // takes what the cache has in the first. Pass 1 reads plain rollouts of
-  // sessions with a plain rollout modified in the last RECENT_WINDOW_MS. Pass 2
-  // reads what those sessions still lack -- the parent of a fork or sub-agent,
-  // a compressed copy -- and nothing else, so history cannot hold them up.
-  // Pass 3 reads the rest, newest sessions first (a parent with its newest
-  // fork or sub-agent). Without this, a cache that had to be rebuilt -- on the
-  // maintainer's Mac after the reboot of 2026-11-25, or any cold start: 26,299
-  // rollouts in three homes, headers read in 15 s -- spent the rest of every
-  // run indexing history in directory order, and the first run ended with none
-  // of them done and nothing to upload. Nothing a pass computes
-  // depends on the order: results are assembled in the order one pass over
-  // every file would produce them, so a history read over many runs ends with
-  // exactly the output of one uninterrupted run.
+  // Recent sessions first (2026-11-25; the last day before the last three
+  // since 2026-12-27). The rest of the run goes in five passes over the same
+  // three phases (replay indexes, duplicate-session groups, usage); each pass
+  // may read only some rollouts, and every session takes what the cache has in
+  // the first. Pass 1 reads plain rollouts of sessions with a plain rollout
+  // modified in the last day. Pass 2 reads what those sessions still lack --
+  // the parent of a fork or sub-agent, a compressed copy -- and nothing else,
+  // so history cannot hold them up. Passes 3 and 4 do the same for the last
+  // three days (RECENT_WINDOWS_MS). Pass 5 reads the rest, newest sessions
+  // first (a parent with its newest fork or sub-agent). A window needs passes of
+  // its own, not just a place in the order: a pass builds every replay index it
+  // needs before its usage phase. Without all this, a cache that had to be
+  // rebuilt -- on the maintainer's Mac after the reboot of 2026-11-25, or any
+  // cold start: 26,299 rollouts in three homes, headers read in 15 s -- spent
+  // the rest of every run indexing history in directory order, and the first
+  // run ended with none of them done and nothing to upload. Nothing a pass
+  // computes depends on the order: results are assembled in the order one pass
+  // over every file would produce them, so a history read over many runs ends
+  // with exactly the output of one uninterrupted run.
   const sessionKey = file => file.header?.sessionId || `\u0000${file.filePath}`;
   const involvesCompressed = file => file.compressed || !!file.members?.some(member => member.compressed);
-  const { recent, needed, rank } = sessionPriorities(files, sessionKey, Date.now() - RECENT_WINDOW_MS);
-  // `limited`: compressed reads only within BACKLOG_SHARE. Not in pass 2:
-  // what it reads is for the conversations in use. `usage`: whose own usage a
-  // pass may read. Pass 2 builds a parent's replay index (and merges its
-  // copies) for its forks, but leaves the parent's own usage to pass 3: read
-  // between two forks of it, a large compressed parent could use up the
-  // budget the second fork was waiting for (cross-review round 3).
+  const now = Date.now();
+  const { recent, needed, rank } = sessionPriorities(files, sessionKey, RECENT_WINDOWS_MS.map(ms => now - ms));
+  // `limited`: compressed reads only within BACKLOG_SHARE. Not in passes 2 and
+  // 4: what they read is for the conversations in use. `usage`: whose own usage
+  // a pass may read. Passes 2 and 4 build a parent's replay index (and merge
+  // its copies, which gives its usage without another read) for its forks, but
+  // leave the usage of a parent with one file to a later one: read between two
+  // forks of it, a large compressed parent could use up the budget the second
+  // fork was waiting for (cross-review round 3).
   const passes = [
-    { mayRead: item => recent.has(sessionKey(item)) && !involvesCompressed(item), limited: false },
-    { mayRead: item => needed(sessionKey(item)), usage: item => recent.has(sessionKey(item)), limited: false },
+    ...recent.flatMap((keys, i) => [
+      { mayRead: item => keys.has(sessionKey(item)) && !involvesCompressed(item), limited: false },
+      { mayRead: item => needed(i, sessionKey(item)), usage: item => keys.has(sessionKey(item)), limited: false },
+    ]),
     { mayRead: () => true, limited: true },
   ];
   const backlogBudget = budget * BACKLOG_SHARE;
@@ -1974,7 +1989,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // compressed ones (so a compressed copy can take a plain twin's index), each
   // in directory order. It reads only recent plain rollouts, and a warm sync --
   // nothing to read, so it ends after pass 1 -- would only pay for sorting.
-  // Passes 2 and 3 go newest first, plain before compressed within a session.
+  // The later passes go newest first, plain before compressed within a session.
   const plainFirst = [...physicalFiles.filter(file => !file.compressed), ...physicalFiles.filter(file => file.compressed)];
   let newestFirst = null;
   const indexOrder = first => (first ? plainFirst
@@ -2071,7 +2086,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
 
   for (const { mayRead, usage = mayRead, limited } of passes) {
     const first = mayRead === passes[0].mayRead;
-    // A pass that left nothing for later is the last: a warm sync makes one.
+    // A pass that left nothing for later is the last: a warm sync makes one,
+    // unless the audit picked an old conversation.
     if (pendingPhase !== null || pendingPaths.size > 0 || pendingIds.size > 0) {
       pendingPaths = new Set();
       pendingIds = new Set();
