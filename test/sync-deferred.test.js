@@ -88,35 +88,36 @@ const sampleBucket = (source, model = 'm') => ({
 });
 const bucket = (source, model) => JSON.stringify(sampleBucket(source, model));
 const LOCAL_FAST = `parsers['local-fast'] = async () => ({ buckets: [${bucket('local-fast')}], sessions: [] });`;
-const cursorAfter = (ms, outcome = `return { buckets: [${bucket('cursor')}], sessions: [] };`) => `
+const cursorResult = `return { buckets: [${bucket('cursor')}], sessions: [] };`;
+const cursorInGrace = `
   parsers['cursor'] = async () => {
-    await new Promise(r => setTimeout(r, ${ms}));
-    ${outcome}
+    await new Promise(r => setTimeout(r, 200));
+    ${cursorResult}
   };
 `;
 
-// `cursor` finishes only after the local tool's upload reached the server --
-// impossible if runSync still waited for every parser before uploading.
-// `observe` runs at that moment and its string becomes the bucket's model.
-const slowCursor = (observe = `'m'`) => `
+// Normally wait for the local upload. An empty first pass (including a
+// retry) sends nothing, but still records Cursor as pending in this run.
+const slowCursor = ({ waitForUpload = true, outcome = cursorResult } = {}) => `
   parsers['cursor'] = async () => {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      const res = await fetch(process.env.TEST_API + '/test/received');
-      if ((await res.json()).length > 0) {
-        const model = ${observe};
-        return { buckets: [{ source: 'cursor', model, project: 'p', bucketStart: '${START}',
-          inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 2 }], sessions: [] };
+    const timeout = setTimeout(() => { throw new Error('Cursor timed out waiting for the first pass'); }, 15000);
+    while (true) {
+      const ready = ${waitForUpload}
+        ? (await fetch(process.env.TEST_API + '/test/received').then(res => res.json())).length > 0
+        : readSyncHistory().entries[0].pending.includes('cursor');
+      if (ready) {
+        clearTimeout(timeout);
+        ${outcome}
       }
       await new Promise(r => setTimeout(r, 50));
     }
-    return { buckets: [${bucket('cursor', 'waited-for-everything')}], sessions: [] };
   };
 `;
 
 function script(parsersCode, runOptions = '{}') {
   return `
     import { parsers } from './src/parsers/index.js';
+    import { readSyncHistory } from './src/sync-history.js';
     for (const source of Object.keys(parsers)) delete parsers[source];
     ${parsersCode}
     const { runSync } = await import('./src/sync.js');
@@ -179,7 +180,7 @@ test('a slow Cursor export no longer holds back the other tools\' upload', async
 test('a Cursor result inside the grace period keeps one pass and one summary', async () => {
   await withBackend(async (backend) => {
     await inSandbox(backend, async ({ run }) => {
-      const { stdout } = await run(script(LOCAL_FAST + cursorAfter(200)));
+      const { stdout } = await run(script(LOCAL_FAST + cursorInGrace));
       assert.doesNotMatch(stdout, /先上传其他工具/);
       assert.equal(stdout.match(/已同步/g)?.length, 1);
       assert.deepEqual(backend.ingests.map(i => i.sources), [['local-fast', 'cursor']]);
@@ -200,7 +201,7 @@ const LOCAL_TWO_BATCHES = `parsers['local-fast'] = async () => ${twoBatches('loc
 test('only the last Cursor batch closes a sync with multiple batches in each pass', async () => {
   await withBackend(async backend => {
     await inSandbox(backend, async ({ run }) => {
-      await run(script(LOCAL_TWO_BATCHES + cursorAfter(100, `return ${twoBatches('cursor')};`)));
+      await run(script(LOCAL_TWO_BATCHES + slowCursor({ outcome: `return ${twoBatches('cursor')};` })));
       assert.deepEqual(backend.ingests.map(i => i.sources.length), [100, 1, 100, 1]);
       assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 3], [1, 3], [2, 4], [3, 4]]);
       assert.ok(backend.ingests[0].syncId);
@@ -229,7 +230,7 @@ test('unchanged Cursor usage closes the first pass with just the client and two 
 test('a deferred parser error still closes the sync and keeps the parser warning', async () => {
   await withBackend(async backend => {
     await inSandbox(backend, async ({ run, state }) => {
-      const { stderr } = await run(script(LOCAL_FAST + cursorAfter(100, "throw new Error('fixture error');")));
+      const { stderr } = await run(script(LOCAL_FAST + slowCursor({ outcome: "throw new Error('fixture error');" })));
       assert.match(stderr, /cursor: fixture error/);
       assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 2], [1, 2]]);
       assert.deepEqual(backend.ingests[1].sources, []);
@@ -241,7 +242,7 @@ test('a deferred parser error still closes the sync and keeps the parser warning
 test('with no first-pass upload, Cursor starts at zero and a quiet repeat sends nothing', async () => {
   await withBackend(async backend => {
     await inSandbox(backend, async ({ run }) => {
-      const code = script(`parsers['local-fast'] = async () => [];` + cursorAfter(100));
+      const code = script(`parsers['local-fast'] = async () => [];` + slowCursor({ waitForUpload: false }));
       assert.match((await run(code)).stdout, /先上传其他工具/);
       assert.deepEqual(backend.ingests.map(i => i.sources), [['cursor']]);
       assert.deepEqual(backend.ingests.map(i => i.batch), [[0, 1]]);
@@ -254,7 +255,7 @@ test('with no first-pass upload, Cursor starts at zero and a quiet repeat sends 
 test('a 500 on the empty closing request leaves the sync successful', async () => {
   await withBackend(async backend => {
     await inSandbox(backend, async ({ run, state }) => {
-      const { stdout, stderr } = await run(script(LOCAL_FAST + cursorAfter(100, 'return [];')));
+      const { stdout, stderr } = await run(script(LOCAL_FAST + slowCursor({ outcome: 'return [];' })));
       assert.equal(backend.requests, 2);
       assert.deepEqual(backend.ingests.map(i => i.sources), [['local-fast']]);
       assert.deepEqual(keySources(state()), ['local-fast']);
@@ -282,7 +283,7 @@ test('each pass prunes only its own sources; Cursor keys survive the first pass'
       // While the first pass has already pruned and saved, look at the file:
       // Cursor's dead key must still be there (its parser had not finished).
       const observe = `JSON.parse((await import('node:fs')).readFileSync(process.env.VIBE_USAGE_STATE_DIR + '/state.json', 'utf8')).buckets['${dead('cursor')}'] ? 'cursor-keys-kept' : 'cursor-keys-pruned-early'`;
-      await run(script(LOCAL_FAST + slowCursor(observe)));
+      await run(script(LOCAL_FAST + slowCursor({ outcome: `return [{ ...${bucket('cursor')}, model: ${observe} }];` })));
       assert.deepEqual(backend.ingests.map(i => i.models), [['m'], ['cursor-keys-kept']]);
       const keys = Object.keys(state().buckets);
       assert.ok(!keys.includes(dead('local-fast')));
@@ -387,18 +388,16 @@ test('a first pass that uploaded only sessions still counts as partial success',
 
 test('an interrupted multi-batch slow pass resumes from its uncommitted batches', async () => {
   // 150 Cursor buckets = two batches; the second one fails on the first run.
-  const cursor150 = `
-    parsers['cursor'] = async () => {
-      await new Promise(r => setTimeout(r, 300));
+  const cursor150 = slowCursor({
+    waitForUpload: false,
+    outcome: `
       return {
-        buckets: Array.from({ length: 150 }, (_, i) => ({ source: 'cursor', model: 'm' + i, project: 'p',
-          bucketStart: '${START}', inputTokens: 1, outputTokens: 1, cachedInputTokens: 0,
-          reasoningOutputTokens: 0, totalTokens: 2 })),
+        buckets: Array.from({ length: 150 }, (_, i) => ({ ...${bucket('cursor')}, model: 'm' + i })),
         sessions: [],
         info: { account: 'auth0|test', latestTokenAt: '${START}' },
       };
-    };
-  `;
+    `,
+  });
   let failing = true;
   await withBackend(async (backend) => {
     await inSandbox(backend, async ({ run, fails, state }) => {
