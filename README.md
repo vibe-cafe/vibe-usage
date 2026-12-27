@@ -141,11 +141,11 @@ A Vibe Usage sign-in (even expired), an editor token (even encrypted), or a Curs
 **Known limits**
 
 - Local turns lack a billing account. Switching accounts can duplicate or miss usage between the last sync that relied on Cursor and the switch back. If a Cursor upload fails and you switch accounts before the retry, some usage may be missed.
-- `reset` or changing the Vibe Usage API key clears the saved time. Recounting all 2.x history under the current rules can duplicate or miss tokens if you changed accounts or billing routes.
+- `reset` or changing the Vibe Usage API key clears the saved time. Recounting all 2.x history under the current rules can duplicate or miss tokens if you changed accounts or billing routes. After either one, or on a new install, the time is first saved by the second sync that relies on Cursor. Switching accounts or billing routes before then counts earlier tokens twice.
 - If Grok switches away from **Use your SuperGrok** but leaves `xai-subscription-route.json` behind, Vibe counts Grok tokens billed by Cursor twice.
 - Connecting Cursor after local reads, or only on another machine, counts overlapping usage twice.
 - Relying on the Cursor bill misses calls billed separately through a personal API key or a custom model.
-- Signing out locally after syncing Cursor leaves the saved account in effect. Signing back in lets Cursor fill the gap.
+- Signing out locally after syncing Cursor leaves the saved account in effect. The same applies when the Cursor sign-in has expired or its token is encrypted. Signing back in lets Cursor fill the gap.
 
 ### Kiro upgrades and IDE credits
 

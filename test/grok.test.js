@@ -570,6 +570,12 @@ test('Grok 2.x filters only tokens by turn end and keeps all prompts, fallback s
   assert.deepEqual(billed.buckets, []);
   assert.deepEqual(billed.sessions, sessions);
   assert.equal(billed.info, undefined);
+
+  // Turns that end while the sync is running are still on the Cursor bill.
+  const syncStartedMs = Date.parse(at('10:01:00'));
+  const during = await parse({ cursorConnected: true, cursorAccountSaved: true, syncStartedMs });
+  assert.deepEqual(during.buckets, []);
+  assert.deepEqual(during.info, { cursorThroughMs: syncStartedMs });
 });
 
 test('Grok 2.x merges older and newer homes once, including prompts and turns without IDs', async t => {
