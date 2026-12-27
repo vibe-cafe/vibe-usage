@@ -210,6 +210,44 @@ test('a tail that counted group calls natively is never resumed', async () => {
   assert.equal(next.cache.tailHits, 1, 'its new tail is');
 });
 
+test('a session that goes from native calls to a group is continued from its own files', async () => {
+  const f = home();
+  const rows = [meta('turned'), turn('gpt-6.3-astra', 0), call('n1', 1, 100, 120), pad(1)];
+  const path = f.put('rollout-turned.jsonl', rows);
+  writeFileSync(ledgerFile, jsonl([answered('g1', 2, 200), answered('g2', 3, 300)]));
+  const run = () => parse({ magpie: context() });
+  await run();
+  for (const [more, tailHits, expected] of [
+    [[turn('group/smart', 2), call('g1', 2, 200, 340), pad(2)], 1, { 'gpt-6.3-astra': 100, [FLASH]: 200 }],
+    [[], 0, { 'gpt-6.3-astra': 100, [FLASH]: 200 }],
+    [[call('g2', 3, 300, 660)], 1, { 'gpt-6.3-astra': 100, [FLASH]: 500 }],
+  ]) {
+    if (more.length) appendFileSync(path, jsonl(more));
+    const result = await run();
+    assert.deepEqual(totals(result), expected);
+    assert.equal(result.cache.tailHits, tailHits);
+    assert.equal(result.cache.filesRead, tailHits);
+  }
+});
+
+test('a half hour that grows first goes back to the uploaded names as a whole, in any time zone', async () => {
+  const f = home();
+  const zone = process.env.TZ;
+  process.env.TZ = 'Asia/Kathmandu';
+  try {
+    // 09:17 and 09:40 UTC are in one local half hour, and in two of UTC.
+    f.put('rollout-zone.jsonl', [meta('zone'), turn('group/smart', 0), call('g1', 77, 100, 120), call('g2', 100, 200, 340)]);
+    writeFileSync(ledgerFile, jsonl([answered('g1', 77, 100), answered('g2', 100, 200)]));
+    const seen = [];
+    const growFirst = (entries, renamed) => { seen.push(entries.map(e => e.model), [...renamed]); return renamed; };
+    const result = await parse({ magpie: context({ growFirst }) });
+    assert.deepEqual(seen, [['group/smart', 'group/smart'], [Date.parse('2026-12-18T09:00:00Z')]]);
+    assert.deepEqual(totals(result), { 'group/smart': 300 });
+  } finally {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
+});
+
 test('an older service next to this version finds its own cache as it left it', async () => {
   const f = await olderCaches();
   const left = f.shared();

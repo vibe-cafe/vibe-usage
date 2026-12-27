@@ -1427,6 +1427,91 @@ for (const [scenario, unmatched, final] of [
   assert.equal(f.total('codex', next), 9);
 });
 
+// A service that still runs 0.15.23 sends such a half hour under the group name.
+// Once it is renamed that is refused, and the service leaves its mark in
+// state.json. Usage that follows must not go up under the old names for it.
+for (const [scenario, before] of [
+  // Both collectors began with no row of the half hour, and the older one saved last.
+  ['in a state it saved over ours', (f, state) => {
+    for (const key of Object.keys(state.buckets)) if (key.endsWith(start)) delete state.buckets[key];
+  }],
+  // The other session names Magpie, so its call had the model's name before too.
+  ['while the row of the model has the same name either way', () => {}],
+]) test('codex: a renamed half hour keeps growing after an older service was refused, ' + scenario, async t => {
+  const f = await fixture(t);
+  f.groupRenames = true;
+  f.settings.uploadProject = false;
+  const { write } = codexFiles(t);
+  const calls = [];
+  const routed = (id, at, input, provider) => {
+    write(id, at, input, { provider, model: 'group/lab' });
+    calls.push({ t: at, agent: 'codex', response_id: id, status: 200, provider: 'codex', model: 'gpt-6.2-sol',
+      in: input, out: 0, cache_read: 0, cache_write: 0 });
+    writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, calls.map(row => JSON.stringify(row) + '\n').join(''));
+  };
+  routed('ours', start, 100, 'openai');
+  routed('named', '2026-11-05T09:01:00.000Z', 80, 'magpie');
+  await f.sync();
+  assert.equal(f.total('codex'), 180);
+  for (const [id, input] of [['native', 500], ['native-2', 30]]) {
+    const state = loadState();
+    state.windowRetries = { [createHash('sha256').update(JSON.stringify(['machine', 'codex', Date.parse(start)])).digest('hex')]:
+      { mode: 'retained', targetSha256: 'older' + id } };
+    before(f, state);
+    saveState(state);
+    write(id, '2026-11-05T09:10:00.000Z', input, { provider: 'openai', model: 'gpt-6.3-astra' });
+    await f.sync();
+  }
+  assert.equal(f.total('codex'), 710);
+});
+
+test('codex: a half hour refused under both names is compared again only once something changes', async t => {
+  const f = await fixture(t);
+  f.groupRenames = true;
+  f.settings.uploadProject = false;
+  const { write } = codexFiles(t);
+  const rows = [];
+  const routed = (id, input) => write(id, start, input, { provider: 'openai', model: 'group/lab' });
+  const answered = (id, input) => {
+    rows.push({ t: start, agent: 'codex', response_id: id, status: 200, provider: 'codex', model: 'gpt-6.2-sol',
+      in: input, out: 0, cache_read: 0, cache_write: 0 });
+    writeFileSync(process.env.VIBE_USAGE_MAGPIE_TEST_FILE, rows.map(row => JSON.stringify(row) + '\n').join(''));
+  };
+  let decisions = [];
+  f.modify = result => { if (result.windowGuard) decisions.push(...result.windowGuard.windows.map(w => w.code)); };
+  const syncs = async n => {
+    decisions = [];
+    for (let i = 0; i < n; i++) await f.sync();
+    return decisions;
+  };
+  const cloud = () => Object.fromEntries([...f.table.get('codex' + start).values()].map(row => [row[1], sum(row)]));
+  const config = loadConfig();
+
+  // Uploaded by 0.15.23, one call without its ledger row: the group stays.
+  saveConfig({ ...config, magpieStartAt: '2099-01-01T00:00:00.000Z' });
+  routed('first', 60);
+  routed('second', 40);
+  answered('first', 60);
+  await f.sync();
+  saveConfig(config);
+  assert.deepEqual(await syncs(3), ['row_regression']);
+  assert.deepEqual(cloud(), { 'group/lab': 100 });
+  // The row comes after all, with no new usage.
+  answered('second', 40);
+  assert.deepEqual(await syncs(2), ['applied']);
+  assert.deepEqual(cloud(), { 'magpie/codex/gpt-6.2-sol': 100 });
+
+  // A row that comes late, together with new usage, fits neither set of names.
+  routed('third', 20);
+  assert.deepEqual(await syncs(2), ['applied']);
+  answered('third', 20);
+  write('native', start, 500, { provider: 'openai', model: 'gpt-6.3-astra' });
+  assert.deepEqual(await syncs(4), ['retained_rows', 'retained_rows']);
+  write('native-2', start, 1, { provider: 'openai', model: 'gpt-6.3-astra' });
+  assert.deepEqual(await syncs(4), ['retained_rows', 'retained_rows']);
+  assert.deepEqual(cloud(), { 'magpie/codex/gpt-6.2-sol': 100, 'group/lab': 20 });
+});
+
 test('blocked enrollment, pending ledger, failed ledger and incomplete indexing keep the whole window', async t => {
   const f = await fixture(t);
   const item = f.guard.magpie.sources.codex;

@@ -157,7 +157,7 @@ function matchesRetainedTarget(unit, hostname, state) {
   const hint = state.windowRetries[unit.retryKey];
   if (hint?.mode !== 'retained') return false;
   unit.target = windowTarget(unit, hostname, state);
-  return unit.target && hint.targetSha256 === unit.target.targetSha256;
+  return unit.target && [hint.targetSha256, hint.other].includes(unit.target.targetSha256);
 }
 
 // Defer the entire source, but report only new or changed local rows.
@@ -288,22 +288,18 @@ export function receipts(request, reply) {
 // The server renames a Magpie group only while the half hour's token sums stay
 // the same (#311). One that was still in use at the upgrade also has new usage,
 // so its rename is refused as a whole, native calls included, on every sync.
-// Take the server's answer as the sign, and send such a half hour under the
-// names it was uploaded with first; the next sync renames it. `rows` have those
-// names. A half hour with an uploaded name that is not among them has already
-// been renamed in part, and stays as it is.
+// Take that answer as the sign, and send such a half hour under the names it
+// was uploaded with first; the next sync renames it. `rows` have those names.
+// It has to be the ledger's names that were refused (commitWindow()). When it
+// was these, by us or by an older collector next to us, the half hour has been
+// renamed, and only the ledger's names can add to it.
 export function windowsToGrow(source, rows, state, host) {
   const times = new Set();
   if (!state.windowRetries) return times;
   const { units } = partitionWindows(rows, new Set([source]), state);
-  for (const key of Object.keys(state.buckets)) {
-    if (!key.startsWith(source + '|')) continue;
-    const b = splitBucketKey(key);
-    if (b.hostname === host) units.get(windowKey(b))?.old.push(key);
-  }
-  for (const { time, old, hashes, changed } of units.values()) {
+  for (const { time, changed } of units.values()) {
     const retry = state.windowRetries[sha([clientHostname(host), source, time])];
-    if (changed && retry?.mode === 'retained' && old.every(key => hashes.has(key))) times.add(time);
+    if (changed && retry?.mode === 'retained' && retry.names === 'ledger') times.add(time);
   }
   return times;
 }
@@ -316,7 +312,9 @@ export function isRetainedHistory({ status, code }) {
   return status === 'held' && (code === 'retained_rows' || code === 'row_regression');
 }
 
-export function commitWindow(state, unit, decision) {
+// `names`: which names a half hour went up under when it has a choice, those
+// it was `uploaded` with or the `ledger`'s (windowsToGrow()).
+export function commitWindow(state, unit, decision, names) {
   if (decision.status === 'accepted') {
     for (const k of unit.old) delete state.buckets[k];
     for (const [k, h] of unit.hashes) state.buckets[k] = h;
@@ -327,7 +325,16 @@ export function commitWindow(state, unit, decision) {
     // A 0.15.18 daemon still diffs against these hashes. Replacing them
     // would make it resend the original rows and abort its batch on 409.
     const retries = state.windowRetries ??= {};
-    retries[unit.retryKey] = { targetSha256: unit.windows[0].targetSha256, mode: 'retained' };
+    const prior = retries[unit.retryKey];
+    const next = { targetSha256: unit.windows[0].targetSha256, mode: 'retained' };
+    if (names) {
+      // The last target refused under the other names is not sent again either.
+      // Without `names` it is an older collector's, which only has the uploaded.
+      const other = prior?.mode === 'retained'
+        && ((prior.names ?? 'uploaded') === names ? prior.other : prior.targetSha256);
+      Object.assign(next, { names }, other && { other });
+    }
+    retries[unit.retryKey] = next;
     return true;
   }
   if (['missing_base', 'snapshot_mismatch'].includes(decision.code)) {

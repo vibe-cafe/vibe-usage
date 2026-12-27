@@ -495,7 +495,8 @@ on v1. Preserve the local migration rules above for legacy servers.
   made a call a candidate, and those calls stayed `group/...` with no price.
   Now the raw model decides per call, for any header (`isMagpieGroup()`, the
   server's rule). The entries carry `magpie.groupOnly`. This restores the
-  documented attribution. It adds no request, setting or `state.json` field.
+  documented attribution. It adds no endpoint or setting. A `retained` hint in
+  `state.windowRetries` can carry `names` and `other` (below).
   - **Cache.** Still algorithm 10, so no native rollout is read again.
     0.15.19 to 0.15.23 share that folder and may still run as a service. Their
     summaries, tails and manifest records with a group in the native buckets
@@ -503,24 +504,35 @@ on v1. Preserve the local migration rules above for legacy servers.
     `<hash>.magpie.json` and `<hash>.tail.magpie.json`, never to the shared
     entry, tail or manifest. Sharing them let an older service continue such a
     tail natively and upload one half hour under two sets of names. The server
-    refused it for good, and 10 to 80 percent of its usage never went up.
+    refused it for good, and 10 to 80 percent of its usage never went up. A
+    shared manifest record without a summary, left by a run that stopped at its
+    budget, is removed once the rollout has a file of its own: the lookup would
+    stop at that record and read the rollout again on every run.
   - **Upgrade half hour.** The server renames a group only while the token
     sums stay the same, so a rename with new usage is refused whole, native
     calls included. After such an answer (`retained`) `windowsToGrow()` sends
-    that half hour once under the uploaded names, and the next sync renames it.
-    It skips a half hour with an uploaded row that the old names do not give:
-    that one has been renamed in part. Only `groupOnly` calls take the old
-    name. The other sources and `magpie` headers keep the rule above.
+    that half hour once under the uploaded names, and the next sync renames it:
+    three syncs in all. The hint keeps which `names` were refused, `ledger` or
+    `uploaded`, and the last target refused under the `other` ones. One without
+    `names` is an older collector's, which only has the uploaded names. Without
+    that distinction, a service refused because the half hour was renamed
+    already sent this version back to the old names, and all later usage of the
+    half hour stayed local. Only `groupOnly` calls take the old name. The other
+    sources and `magpie` headers keep the rule above.
   - **Participation.** Without a Magpie cut these calls do not make Codex a
     window guard participant, and after a `reset` without a ledger they go up
     as `group/...` instead of being held.
   - **Known limits.** Some calls match no row: Magpie books other counts than
     Codex for a web search it runs itself, several replies in one call, and the
     Cursor and agy-cli plugins, and an old Codex writes no response id. They
-    keep their group, and so does an already uploaded half hour that has one. A 0.15.22 service still
-    running reports the renamed half hours as held on every sync until it is
-    restarted, totals stay right. Ledger failures now hold post-cut Codex
-    windows for these users too.
+    keep their group, and so does an already uploaded half hour that has one.
+    Where no call ever matches, the half hour in use waits until ten minutes
+    after its last group call, native usage included: up to about 40 minutes.
+    A machine whose only Magpie calls were these gets its cut at the upgrade,
+    so its history keeps the group unless `magpieStartAt` is set to `none`. A
+    0.15.22 service still running reports the renamed half hours as held on
+    every sync until it is restarted, totals stay right. Ledger failures now
+    hold post-cut Codex windows for these users too.
   The rule depends on the receipt, not on its cause. On these sources it also
   settles a half hour whose logs a tool has partly deleted, all history after
   the project-name switch is flipped, and a computer sharing its name with
@@ -1206,6 +1218,32 @@ Across 82 budgeted runs, zero returned `skipped`. The longest took 51.447 s on 0
 Every completed output matched all four uncached reads byte for byte, including row order, with 4,932 parser buckets, 5,169 sessions and 1,103,616,172 tokens. No partial run exceeded the complete result in any token field. The runs crossed midnight, so the day was fixed to the input snapshot's local date (2026-12-20, UTC+8). Every run matched the reference keys and hashes for all 27 of that day's upload buckets (11,736,890 tokens across 21 half hours, 20 closed) and all 73 sessions active that day.
 
 Against the copied `state.json` keys and hashes (23:43:15 +08:00, 3,564 Codex buckets, 5,167 sessions and 2,415 activity rows, projects hidden), both versions' first runs from the current cache, without `v7` and after a simulated reboot would send one changed bucket, two new sessions and one changed activity row. Both sessions started after the state write. The first runs without `v9` would send 16 changed buckets and the empty-cache first runs 15, with the same two new sessions and activity deferred until completion. All additional changes were lower totals under existing historical keys whose complete hashes matched the copied state. Every series would send the same one bucket (564,195 tokens) and two sessions for the day in run 1, with no further bucket or session changes for that day. No upload was performed. There was no Magpie participation, so the measurement covers native Codex and the candidate-cut path only.
+
+**Magpie groups under a ChatGPT sign-in, before merge (2026-12-27, #316 against 0.15.23 `93770d0`).** The maintainer's cache and `state.json` were copied at 10:39 +08:00. All configured homes and `~/.codex` alone were the same input (zero Codex extra roots): 6,814 rollouts, 59 GB, held to the paths captured with the copy. Non-TTY, the default 45 s budget, no Magpie ledger, `codexGuarded: false`, the recorded Ultrafast cut `2026-11-18T09:30:00.000Z`. Node 24 was the Mac app's runtime; local Node 22.19.0 stood in for the Windows app's. Both versions share cache v10, so its removal stands for a machine that never ran 0.15.19 or later. Entries as in the table above; each simulated reboot started from the cache 0.15.23 completed.
+
+| Start | Node | Code | Replay index | Segments | Usage | Complete | Peak RSS (MiB) |
+|---|---:|---|---|---|---|---:|---:|
+| Current | 24 | 0.15.23 | — | — | — | 0.357 | 218 |
+| Current | 24 | #316 | — | — | — | 0.333 | 221 |
+| Current | 22 | 0.15.23 | — | — | — | 0.330 | 170 |
+| Current | 22 | #316 | — | — | — | 0.400 | 168 |
+| Without `v10` | 24 | 0.15.23 | 2658@53.19, 3088@45.15, 3438@45.24 | — | 4555@45.26, 4781@36.19, 5049@33.79, 6558@30.10 | 16.347 | 6189 |
+| Without `v10` | 24 | #316 | 2658@53.19, 3088@45.16, 3438@45.21 | — | 4555@45.29, 4781@36.19, 5049@33.76, 6558@30.11 | 16.340 | 6179 |
+| Without `v10` | 22 | 0.15.23 | 2658@53.23, 3088@45.15, 3437@45.20 | — | 4555@45.36, 4781@36.23, 5049@36.58, 6609@30.09 | 13.599 | 3632 |
+| Without `v10` | 22 | #316 | 2658@53.21, 3088@45.14, 3437@45.17 | — | 4555@45.36, 4781@36.23, 5049@36.57, 6609@30.12 | 13.598 | 3667 |
+| Simulated reboot | 24 | 0.15.23 | — | — | — | 0.267 | 201 |
+| Simulated reboot | 24 | #316 | — | — | — | 0.269 | 205 |
+| Simulated reboot | 22 | 0.15.23 | — | — | — | 0.291 | 167 |
+| Simulated reboot | 22 | #316 | — | — | — | 0.294 | 168 |
+| Empty | 24 | 0.15.23 | 79@45.52, 541@46.87, 1439@45.06 | 1844@45.22 | 2180@37.84, 2448@31.96, 4390@30.10, 5866@30.11 | 19.078 | 8169 |
+| Empty | 24 | #316 | 79@45.55, 541@46.86, 1439@45.05 | 1844@45.22 | 2180@37.84, 2448@32.13, 4394@30.13, 5876@30.11 | 18.991 | 8096 |
+| Empty | 22 | 0.15.23 | 5@45.97, 541@46.54, 1440@45.18 | 1669@45.13 | 2180@37.77, 2448@35.10, 4607@30.12, 5961@30.38 | 16.865 | 4312 |
+| Empty | 22 | #316 | 5@45.92, 541@46.59, 1440@45.18 | 1669@45.13 | 2180@37.77, 2448@35.08, 4607@30.10, 5961@30.32 | 16.992 | 4307 |
+| Uncached reference | 24 | 0.15.23 | — | — | — | 339.822 | 8681 |
+| Uncached reference | 24 | #316 | — | — | — | 339.828 | 8941 |
+| Uncached reference | 22 | #316 | — | — | — | 339.827 | 5573 |
+
+Across 76 budgeted runs, zero returned `skipped` and the longest took 53.23 s (0.15.23). From the current cache and after a simulated reboot both versions completed in run 1 without reading a rollout. All 19 completed outputs, uncached reads included, were the same bytes: 5,219 parser buckets, 6,802 sessions and 928,366,384 tokens. The first empty-cache run gave the same partial output on both versions. Against the copied `state.json` (projects hidden) the first sync would send nothing: all 3,129 Codex upload buckets and 6,802 sessions match by key and hash. No upload was performed. There was no Magpie participation, so this covers native Codex only; the group path is covered by `test/codex-magpie-group.test.js` and the upgrade tests in `test/window-guard-sync.test.js`.
 
 ## Development & Testing
 

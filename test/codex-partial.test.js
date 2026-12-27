@@ -424,3 +424,27 @@ test('two forks made today of one compressed parent are both uploaded before the
   assert.deepEqual(view(last.result), view(await m.uncached()));
   assert.equal(input(last.result), 3000 + 5 + 9);
 });
+
+test('rollouts with Magpie group calls are read once, however many runs their history takes (#315)', async () => {
+  const m = machine();
+  const grouped = record => ({ ...record, payload: { ...record.payload,
+    info: { ...record.payload.info, model: 'group/smart' } } });
+  for (let i = 0; i < 12; i++) {
+    const own = [grouped(tokenCount('2026-07-10T08:05:00.000Z', 1000 + i, 1001 + i))];
+    writeFileSync(m.file('codex', `rollout-parent-${i}.jsonl`), jsonl([sessionMeta('2026-07-10T08:00:00.000Z', `p-${i}`), ...own]));
+    writeFileSync(m.file('codex', `rollout-fork-${i}.jsonl`), jsonl([sessionMeta(FORK_WINDOW, `f-${i}`, { forked_from_id: `p-${i}` }),
+      ...own, grouped(tokenCount('2026-07-17T09:01:00.000Z', 5, 1007 + i))]));
+  }
+  const progress = [];
+  let last;
+  do {
+    last = (await m.run(300)).result;
+    progress.push(last.indexing ? `${last.indexing.phase} ${last.indexing.completed}` : 'complete');
+  } while (last.indexing && progress.length < 12);
+  assert.equal(progress.at(-1), 'complete', progress.join(', '));
+  assert.ok(progress.some(step => step.startsWith('usage')), progress.join(', '));
+  assert.deepEqual(view(last), view(await m.uncached()));
+  const { result } = await m.run(300);
+  assert.equal(result.cache.filesRead, 0);
+  assert.deepEqual(view(result), view(last));
+});

@@ -291,13 +291,13 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, growFi
         }
         return model === e.model ? e : { ...e, model };
       });
-      if (!growFirst || !attributed.some((e, i) => e !== entries[i] && e.magpie.groupOnly)) return attributed;
+      const halfHour = e => Math.floor(roundToHalfHour(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS;
+      const renamed = new Set(attributed.filter((e, i) => e !== entries[i] && e.magpie.groupOnly).map(halfHour));
+      if (!growFirst || !renamed.size) return attributed;
       // Under the names 0.15.23 and earlier gave these calls (windowsToGrow()).
       const uploaded = attributed.map((e, i) => (e.magpie?.groupOnly ? entries[i] : e));
-      const grow = growFirst([...others, ...uploaded]);
-      if (!grow.size) return attributed;
-      return attributed.map((e, i) => (grow.has(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS)
-        ? uploaded[i] : e));
+      const grow = growFirst([...others, ...uploaded], renamed);
+      return grow.size ? attributed.map((e, i) => (grow.has(halfHour(e)) ? uploaded[i] : e)) : attributed;
     },
   };
 

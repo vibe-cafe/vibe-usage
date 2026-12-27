@@ -1640,6 +1640,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   if (!codexCacheEnabled()) return;
   const next = new Map([...manifests.keys()].map(codexHome => [codexHome, new Map()]));
   const currentSignatures = new Map(files.filter(file => !file.members).map(file => [file.filePath, file.signature]));
+  const dropped = new Set();
   for (const file of files) {
     const records = next.get(file.codexHome);
     if (!records) continue;
@@ -1648,7 +1649,10 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
       || (file.cacheSource != null && olderEntryRecordable(file.cacheSource));
     // Older collectors read this manifest too, and not what is kept from them
     // (hasGroupOnlyCalls()). A record of theirs for such a rollout stays theirs.
-    const usable = !!file.cache && recordableSource && !hasGroupOnlyCalls(file.cache.result) && (file.cache.result
+    // One without a summary, from a run that got no further, is no use to them,
+    // and here the lookup would stop at it and read the rollout on every run.
+    const ownOnly = hasGroupOnlyCalls(file.cache?.result);
+    const usable = !!file.cache && recordableSource && !ownOnly && (file.cache.result
       || (!file.members && file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION && file.cache.header && file.cache.index));
     // A group's state has more than one key (stateSignatures(): its current
     // one and those of the earlier format).
@@ -1678,6 +1682,9 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
       }
       records.set(file.filePath, manifestRecord(cache, signature, file.cacheSource, boundaryParent ?? undefined,
         file.filePath, parentIds.has(cache.header?.sessionId), entrySignature));
+    } else if (previous && ownOnly && !previous.result) {
+      manifests.get(file.codexHome).delete(file.filePath);
+      dropped.add(file.codexHome);
     } else if (previous) {
       records.set(file.filePath, previous);
     }
@@ -1685,7 +1692,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   for (const [codexHome, records] of next) {
     const previous = manifests.get(codexHome);
     if (!complete) for (const [path, record] of previous) if (!records.has(path)) records.set(path, record);
-    let changed = records.size !== previous.size;
+    let changed = dropped.has(codexHome) || records.size !== previous.size;
     if (!changed) {
       for (const [path, record] of records) {
         if (!sameManifestRecord(record, previous.get(path))) { changed = true; break; }
