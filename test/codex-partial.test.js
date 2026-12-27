@@ -306,7 +306,7 @@ test('a cold start reads the conversations in use first; history follows, and th
 
   // 15 headers (150 ms). Pass 1, the conversations in use: the fork's index,
   // the active conversation (170 ms). Pass 2, what they lack: the parent's
-  // index, then the fork's usage (190 ms). Pass 3, history, newest first --
+  // index, then the fork's usage (190 ms). The last pass, history, newest first --
   // the parent's own usage is history too: indexes until the budget is gone.
   const runs = [await m.run(205, { extraRoots: true })];
   const first = runs[0].result;
@@ -330,6 +330,43 @@ test('a cold start reads the conversations in use first; history follows, and th
       assert.ok(bucket.totalTokens <= final.get(`${bucket.bucketStart}|${bucket.model}|${bucket.project}`), JSON.stringify(bucket));
     }
   }
+});
+
+test('a day of use is uploaded first even when the two days before it do not fit in one run', async () => {
+  const m = machine();
+  const daysAgo = days => (clock.now - days * 24 * 3600e3) / 1000;
+  // Two days ago: ten sub-agents of one conversation (each is indexed before
+  // any usage is read), all before today's in directory order.
+  const busy = 'rollout-2026-07-15T08-00-00-parent.jsonl';
+  writeFileSync(m.file('codex', busy), parent);
+  fs.utimesSync(m.file('codex', busy), daysAgo(2), daysAgo(2));
+  for (let i = 0; i < 10; i++) {
+    const at = `2026-07-15T09:0${i}:00.000Z`;
+    const name = `rollout-2026-07-15T09-0${i}-00-agent.jsonl`;
+    writeFileSync(m.file('codex', name), fork.replaceAll(FORK_WINDOW, at)
+      .replaceAll('fork-1', `agent-${i}`).replaceAll('2026-07-17T09:01:00.000Z', at.replace(':00.000Z', ':30.000Z')));
+    fs.utimesSync(m.file('codex', name), daysAgo(2), daysAgo(2));
+  }
+  // Today: a fork of that same conversation, and one of its own.
+  writeFileSync(m.file('codex', 'rollout-2026-07-17T09-00-00-fork.jsonl'), fork);
+  writeFileSync(m.file('codex', 'rollout-2026-07-18T10-00-00-active.jsonl'), active([tokenCount('2026-07-18T10:05:00.000Z', 40, 41)]));
+
+  // 13 headers (130 ms). The day's: the fork's index, the active conversation
+  // (150 ms), then the parent's index and the fork (170 ms). What is left of
+  // the 175 ms goes to the days before. Read as one window, their eleven
+  // indexes alone would have taken it all.
+  const first = (await m.run(175)).result;
+  assert.equal(first.skipped, undefined, JSON.stringify(first));
+  assert.ok(first.indexing, 'the days before are left for the next runs');
+  assert.equal(input(first), 40 + 5, 'today\'s, the fork without its parent\'s copied history');
+
+  let last = first;
+  for (let i = 0; i < 8 && last.indexing; i++) last = (await m.run(175)).result;
+  assert.equal(last.indexing, undefined);
+  const expected = await m.uncached();
+  assert.equal(JSON.stringify({ buckets: last.buckets, sessions: last.sessions }),
+    JSON.stringify({ buckets: expected.buckets, sessions: expected.sessions }));
+  assert.equal(input(expected), 40 + 5 + 3000 + 10 * 5);
 });
 
 test('what a conversation in use needs from compressed history is read with the whole budget', needsZstd, async () => {
