@@ -119,6 +119,7 @@ const RULES = [
     ", opendir '",
   ].join('|'))],
   ['read_failed', new RegExp([
+    '^grok: skipped unreadable session ',
     'cannot read',
     'cannot stat',
     'could not read',

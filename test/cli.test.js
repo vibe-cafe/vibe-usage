@@ -451,6 +451,78 @@ test('config add-root accepts a Pi session store and reports it in status', () =
   }
 });
 
+test('config add-root and source discovery accept a Grok 2.x backup with only agent-host', t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-cli-grok-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const backup = join(root, 'backup');
+  mkdirSync(join(backup, 'agent-host', 'sessions'), { recursive: true });
+  const env = { HOME: root, USERPROFILE: root, GROK_HOME: join(root, 'empty'),
+    VIBE_USAGE_CONFIG_DIR: join(root, 'config'), VIBE_USAGE_GROK_SESSIONS: '' };
+  const add = runWithEnv(['config', 'add-root', 'grok', backup], env);
+  assert.equal(add.status, 0, add.stderr);
+  const found = runWithEnv(['source', 'discover', '--json'], env);
+  assert.equal(found.status, 0, found.stderr);
+  assert.equal(JSON.parse(found.stdout).sources.find(s => s.id === 'grok').detected, true);
+});
+
+test('status explains Cursor billing only for local Grok 2.x sessions on the current target', t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-cli-grok-cursor-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const backup = join(root, 'backup');
+  const agents = join(backup, 'agent-host', 'sessions');
+  const env = {
+    HOME: root, USERPROFILE: root, GROK_HOME: join(root, 'grok'), VIBE_USAGE_GROK_SESSIONS: '',
+    VIBE_USAGE_CONFIG_DIR: root, VIBE_USAGE_STATE_DIR: root, VIBE_USAGE_DEV: '0',
+    CURSOR_STATE_DB_PATH: join(root, 'absent.vscdb'),
+  };
+  const status = () => {
+    const result = runWithEnv(['status'], env);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const config = { apiKey: 'vbu_test', apiUrl: 'http://127.0.0.1:1', extraRoots: { grok: [backup] } };
+  writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+  const note = /Grok 2\.x 的 Token 由 Cursor 账单计入/;
+  const state = join(root, 'state.json');
+  const parserMeta = { cursor: { account: 'fixture' } };
+  writeFileSync(state, JSON.stringify({ parserMeta }));
+  mkdirSync(join(env.GROK_HOME, 'sessions'), { recursive: true });
+  assert.doesNotMatch(status(), note);
+  mkdirSync(agents, { recursive: true });
+  assert.doesNotMatch(status(), note);
+  mkdirSync(join(agents, 'new'));
+  writeFileSync(join(agents, 'new', 'usage.json'), JSON.stringify({ turns: [{ inputTokens: 5 }] }));
+  const pending = status();
+  assert.match(pending, /Grok  .*尚未上传过数据\n +本机检测到数据/);
+  assert.match(pending, note);
+  const signIn = sub => {
+    const key = `header.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.sig`;
+    writeFileSync(join(env.GROK_HOME, 'auth.json'), JSON.stringify({ 'cursor::session': { key } }));
+  };
+  signIn('auth0|private-grok');
+  const local = status();
+  assert.doesNotMatch(local, note);
+  assert.doesNotMatch(local, /private-grok|header\./);
+  signIn('auth0|fixture');
+  const sessions = { 'grok|fixture': 'hash' };
+  writeFileSync(state, JSON.stringify({ parserMeta, sessions }));
+  const covered = status();
+  assert.match(covered, /Grok  .*已上传 0 buckets \/ 1 sessions\n +Grok 2\.x 的 Token 由 Cursor 账单计入/);
+  parserMeta.grok = { cursorThroughMs: Date.now() };
+  writeFileSync(state, JSON.stringify({ parserMeta, sessions }));
+  assert.equal(status(), covered);
+  const route = join(env.GROK_HOME, 'xai-subscription-route.json');
+  writeFileSync(route, '');
+  assert.doesNotMatch(status(), note);
+  rmSync(route);
+  assert.match(status(), note);
+  const identity = { apiUrl: config.apiUrl, keyFingerprint: 'another-target' };
+  writeFileSync(state, JSON.stringify({ parserMeta, identity }));
+  assert.doesNotMatch(status(), note);
+  writeFileSync(join(root, 'cursor-login.json'), JSON.stringify({ rejectedAt: new Date().toISOString() }));
+  assert.match(status(), note);
+});
+
 test('config add-root rejects unsupported tools and invalid layouts', () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-cli-invalid-root-'));
   try {
@@ -466,7 +538,7 @@ test('config add-root rejects unsupported tools and invalid layouts', () => {
       { VIBE_USAGE_CONFIG_DIR: join(root, 'config') },
     );
     assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /需要包含 sessions/);
+    assert.match(invalid.stderr, /需要包含 sessions\/ 或 agent-host\/sessions\//);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

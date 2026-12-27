@@ -19,11 +19,13 @@ const { runReset } = await import('../src/reset.js');
 // and then breaks its parsing ("Unable to deserialize cloned data") on CI.
 test.beforeEach((t) => { t.mock.method(console, 'log', () => {}); });
 
+const cursorThroughMs = Date.parse('2026-12-27T10:00:00Z');
 function seed() {
   saveConfig({ apiKey: 'vbu_test', hostname: 'persisted-host' });
   saveState({
     buckets: { 'codex|m|p|persisted-host|t': 'hash' },
     sessions: { 'codex|s1': 'hash2' },
+    parserMeta: { cursor: { account: 'fixture' }, grok: { cursorThroughMs } },
   });
 }
 
@@ -37,8 +39,9 @@ function makeDeps(overrides = {}) {
         calls.deleted.push({ apiUrl, apiKey, opts });
         return { deleted: 3, sessions: 1 };
       },
-      runSync: async () => {
+      runSync: async ({ uploadState }) => {
         calls.resynced++;
+        calls.uploadState = uploadState;
         // The whole point of the fix: by the time the re-sync runs, the old
         // upload state must already be gone, or the diff uploads zero bytes.
         calls.stateAtResync = loadState();
@@ -48,8 +51,9 @@ function makeDeps(overrides = {}) {
   };
 }
 
-test('reset clears state.json before re-syncing so data is actually re-uploaded', async () => {
+test('reset clears upload hashes and the Grok cutoff both on disk and in the state handed to sync', async () => {
   seed();
+  assert.equal(loadState().parserMeta.grok.cursorThroughMs, cursorThroughMs);
   const { calls, deps } = makeDeps();
   await runReset([], deps);
 
@@ -57,6 +61,7 @@ test('reset clears state.json before re-syncing so data is actually re-uploaded'
   assert.equal(calls.deleted[0].opts, undefined); // full reset: no hostname filter
   assert.equal(calls.resynced, 1);
   assert.deepEqual(calls.stateAtResync, { buckets: {}, sessions: {} });
+  assert.deepEqual(calls.uploadState, calls.stateAtResync);
 });
 
 test('reset --local deletes using the persisted hostname, not os.hostname()', async () => {
@@ -67,6 +72,7 @@ test('reset --local deletes using the persisted hostname, not os.hostname()', as
   assert.equal(calls.deleted.length, 1);
   assert.deepEqual(calls.deleted[0].opts, { hostname: 'persisted-host' });
   assert.equal(calls.resynced, 1);
+  assert.deepEqual(calls.uploadState, { buckets: {}, sessions: {} });
 });
 
 test('legacy reset --host remains a host-only alias', async () => {
