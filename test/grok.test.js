@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from '../src/parsers/grok.js';
+import { findGrokDataDirs } from '../src/tools.js';
 
 test.beforeEach((t) => {
   const cache = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-cache-'));
@@ -421,4 +422,238 @@ test('parse warns when a session reports turns but no usage can be read', async 
     else delete process.env.VIBE_USAGE_GROK_SESSIONS;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+function unifiedFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-unified-'));
+  const home = join(root, 'primary');
+  const extra = join(root, 'extra');
+  const previous = process.env.GROK_HOME;
+  const override = process.env.VIBE_USAGE_GROK_SESSIONS;
+  process.env.GROK_HOME = home;
+  delete process.env.VIBE_USAGE_GROK_SESSIONS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GROK_HOME;
+    else process.env.GROK_HOME = previous;
+    if (override === undefined) delete process.env.VIBE_USAGE_GROK_SESSIONS;
+    else process.env.VIBE_USAGE_GROK_SESSIONS = override;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function session(id, turns, { base = home, created = '10:00:00', paths = ['/work/app'], totals = {} } = {}) {
+    const dir = join(base, 'agent-host', 'sessions', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({
+      schemaVersion: 1, sessionId: id, createdAtMs: Date.parse(at(created)), workspacePaths: paths,
+      title: 'private-title',
+    }));
+    if (turns) writeFileSync(join(dir, 'usage.json'), JSON.stringify({ sessionId: id, turns, session: totals }));
+    return dir;
+  }
+
+  function prompts(id, times, sessionsDir = join(home, 'sessions')) {
+    const group = join(sessionsDir, encodeURIComponent('/work/app'));
+    mkdirSync(group, { recursive: true });
+    writeFileSync(join(group, 'prompt_history.jsonl'), times.map(time => JSON.stringify({
+      session_id: id, timestamp: at(time), prompt: 'private-prompt', is_bash: false,
+    })).join('\n') + '\n');
+    return group;
+  }
+  return { root, home, extra, session, prompts };
+}
+
+const at = time => `2026-12-27T${time}Z`;
+const turn = (turnId, time, fields = {}) => ({
+  turnId, turnNumber: 1, endedAt: at(time), primaryModelId: 'grok-test',
+  inputTokens: 100, outputTokens: 20, ...fields,
+});
+
+test('Grok 2.x uses each end time and only matching prompt timestamps, including headless prompts', async t => {
+  const { session, prompts } = unifiedFixture(t);
+  session('a', [turn('first', '10:15:52'), turn('second', '10:48:09', { turnNumber: 2 })],
+    { paths: ['/work/first/', '/work/ignored'] });
+  prompts('a', ['10:15:41.944661', '10:48:00']);
+  const result = await parse();
+  assert.deepEqual(result.buckets.map(b => [b.project, b.model, b.bucketStart, b.inputTokens]), [
+    ['first', 'grok-test', at('10:00:00.000'), 100],
+    ['first', 'grok-test', at('10:30:00.000'), 100],
+  ]);
+  assert.equal(result.sessions.length, 1);
+  const [s] = result.sessions;
+  assert.equal(s.firstMessageAt, at('10:15:41.944'));
+  assert.equal(s.lastMessageAt, at('10:48:09.000'));
+  assert.equal(s.messageCount, 4);
+  assert.equal(s.userMessageCount, 2);
+  assert.equal(s.activeSeconds, 19);
+  assert.doesNotMatch(JSON.stringify(result), /private-|\/work\//);
+});
+
+test('Grok 2.x preserves aliases and splits inclusive counters once per model', async t => {
+  const { session } = unifiedFixture(t);
+  const counts = { inputTokens: 23100, cachedReadTokens: 20000, cacheCreationTokens: 3000,
+    outputTokens: 80, reasoningTokens: 30, totalTokens: 23180 };
+  session('a', [turn('both', '10:00:09', {
+    inputTokens: 23150, outputTokens: 85,
+    modelUsage: { 'My Alias': counts, other: { inputTokens: 50, outputTokens: 5 } },
+  }), turn('empty', '10:00:12', { modelUsage: {}, inputTokens: 0, outputTokens: 0 })]);
+  const { buckets, warnings } = await parse();
+  assert.equal(warnings, undefined);
+  assert.equal(buckets.length, 2);
+  const [alias, other] = buckets;
+  assert.deepEqual(alias, {
+    source: 'grok', project: 'app', model: 'My Alias', bucketStart: at('10:00:00.000'),
+    inputTokens: 3100, cachedInputTokens: 20000, outputTokens: 50, reasoningOutputTokens: 30,
+    cacheCreation5mTokens: 0, cacheCreation1hTokens: 0, totalTokens: 3180,
+  });
+  assert.equal(alias.totalTokens + alias.cachedInputTokens, counts.totalTokens);
+  assert.equal(other.model, 'other');
+  assert.equal(other.totalTokens, 55);
+});
+
+test('Grok 2.x resumes a 1.x session with disjoint usage and one timeline', async t => {
+  const { session, prompts } = unifiedFixture(t);
+  const legacy = join(prompts('same', ['10:05:00']), 'same');
+  mkdirSync(legacy);
+  writeFileSync(join(legacy, 'summary.json'), JSON.stringify({
+    created_at: at('10:01:00'), updated_at: at('10:01:05'), current_model_id: 'grok-test',
+  }));
+  writeFileSync(join(legacy, 'usage.json'), JSON.stringify({ turns: [{ inputTokens: 12, cacheCreationTokens: 3 }] }));
+  const before = await parse();
+  assert.equal(before.buckets[0].inputTokens, 15);
+  assert.equal(before.sessions[0].userMessageCount, 1);
+  session('same', [turn('new', '10:05:10')], { totals: { inputTokens: 115, outputTokens: 20 } });
+  const { buckets, sessions } = await parse();
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].inputTokens, 115);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].sessionHash, before.sessions[0].sessionHash);
+  assert.equal(sessions[0].messageCount, 4);
+  assert.equal(sessions[0].durationSeconds, 250);
+  assert.equal(sessions[0].activeSeconds, 15);
+});
+
+test('Grok 2.x merges older and newer homes once, including prompts and turns without IDs', async t => {
+  const { extra, session, prompts } = unifiedFixture(t);
+  const first = turn(undefined, '10:01:04');
+  session('same', [first]);
+  prompts('same', ['10:01:00']);
+  session('same', [first, turn('new', '10:02:05', { turnNumber: 2 })], { base: extra });
+  prompts('same', ['10:01:00', '10:02:00'], join(extra, 'sessions'));
+  const result = await parse({ extraRoots: [extra] });
+  assert.equal(result.buckets[0].totalTokens, 240);
+  assert.equal(result.sessions.length, 1);
+  assert.equal(result.sessions[0].messageCount, 4);
+  assert.equal(result.sessions[0].activeSeconds, 9);
+  process.env.GROK_HOME = extra;
+  assert.deepEqual(await parse(), result);
+});
+
+test('Grok 2.x attributes inherited turns to the earlier session across homes and breaks ties by id', async t => {
+  const { extra, session } = unifiedFixture(t);
+  const first = turn('parent', '10:00:05');
+  const second = turn('fork', '10:01:09', { turnNumber: 2 });
+  session('a-fork', [first, second], { created: '10:01:00', paths: ['/work/fork'] });
+  session('z-parent', [first], { base: extra });
+  session('b-fork', [first, second, turn('own', '10:01:10')], { created: '10:01:00', paths: ['/work/other'] });
+  const { buckets, sessions, warnings } = await parse({ extraRoots: [extra] });
+  assert.deepEqual(buckets.map(b => [b.project, b.totalTokens]), [['app', 120], ['fork', 120], ['other', 120]]);
+  assert.deepEqual(sessions.map(s => [s.messageCount, s.durationSeconds]), [[2, 5], [2, 9], [2, 10]]);
+  assert.equal(warnings, undefined);
+});
+
+test('Grok 2.x counts child usage without a separate reply or a warning for a missing ledger', async t => {
+  const { session, prompts } = unifiedFixture(t);
+  session('child');
+  session('parent', [turn('usage:child:8:0:1798366880583', '10:00:03', { primaryModelId: undefined }),
+    turn('parent', '10:00:07')], { paths: [] });
+  prompts('unrelated', ['09:00:00']);
+  const { buckets, sessions, warnings } = await parse();
+  assert.equal(warnings, undefined);
+  assert.deepEqual(buckets.map(b => [b.model, b.project, b.totalTokens]),
+    [['unknown', 'unknown', 120], ['grok-test', 'unknown', 120]]);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].messageCount, 2);
+  assert.equal(sessions[0].activeSeconds, 7);
+});
+
+test('Grok 2.x warns on totals without turns and never books inherited session totals', async t => {
+  const { session } = unifiedFixture(t);
+  session('missing', [], { totals: { turnCount: 4, totalTokens: 100 } });
+  session('idle', [], { totals: { turnCount: 0, totalTokens: 0 } });
+  const { buckets, warnings } = await parse();
+  assert.deepEqual(buckets, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /1 个会话有已完成轮次但未读到用量.*missing，4 轮/);
+});
+
+test('Grok 2.x isolates bad JSON in the default home and withholds the source for a broken extra home', async t => {
+  const { extra, session } = unifiedFixture(t);
+  session('ok', [turn('ok', '10:01:00')]);
+  for (const name of ['usage.json', 'meta.json']) {
+    const dir = session(name, [turn(name, '10:02:00')]);
+    writeFileSync(join(dir, name), '{"private-title":');
+  }
+  const partial = await parse();
+  assert.equal(partial.buckets[0].totalTokens, 120);
+  assert.equal(partial.sessions.length, 1);
+  assert.equal(partial.warnings.length, 2);
+  assert.doesNotMatch(JSON.stringify(partial), /private-title/);
+  const broken = session('bad', [], { base: extra });
+  writeFileSync(join(broken, 'usage.json'), '{');
+  const failed = await parse({ extraRoots: [extra] });
+  assert.equal(failed.skipped, true);
+  assert.deepEqual(failed.buckets, []);
+  assert.deepEqual(failed.sessions, []);
+  assert.match(failed.warnings[0], /额外根目录读取失败/);
+});
+
+test('Grok 2.x discovery accepts agent-host alone and the fixture override isolates both layouts', async t => {
+  const { root, home, extra, session, prompts } = unifiedFixture(t);
+  session('default', [turn('a', '10:01:00')]);
+  session('extra', [turn('b', '10:02:00')], { base: extra });
+  assert.deepEqual(findGrokDataDirs(), [join(home, 'agent-host', 'sessions')]);
+  const isolated = join(root, 'isolated');
+  const dir = join(isolated, 'custom-sessions');
+  process.env.VIBE_USAGE_GROK_SESSIONS = dir;
+  assert.deepEqual(await parse({ extraRoots: [extra] }), { buckets: [], sessions: [] });
+  session('only', [turn('c', '10:03:00')], { base: isolated });
+  assert.deepEqual(findGrokDataDirs([extra]), [join(isolated, 'agent-host', 'sessions')]);
+  prompts('only', ['10:02:55'], dir);
+  const { buckets, sessions } = await parse({ extraRoots: [extra, join(root, 'missing')] });
+  assert.equal(buckets[0].totalTokens, 120);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].durationSeconds, 5);
+});
+
+test('Grok 2.x distinguishes an inaccessible session from an absent child ledger',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async t => {
+    const { home, extra, session } = unifiedFixture(t);
+    const dir = session('locked', [turn('one', '10:00:05')]);
+    chmodSync(dir, 0o000);
+    try {
+      const partial = await parse();
+      assert.match(partial.warnings[0], /skipped unreadable session/);
+      process.env.GROK_HOME = extra;
+      const failed = await parse({ extraRoots: [home] });
+      assert.equal(failed.skipped, true);
+      assert.match(failed.warnings[0], /额外根目录读取失败/);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+test('Grok 2.x never includes a broken prompt line in warnings and preserves strict root state', async t => {
+  const { home, extra, session, prompts } = unifiedFixture(t);
+  session('a', [turn('a', '10:00:10')]);
+  const group = prompts('a', []);
+  writeFileSync(join(group, 'prompt_history.jsonl'), '{"prompt":"private-prompt"\n');
+  const partial = await parse();
+  assert.equal(partial.sessions[0].activeSeconds, 10);
+  assert.match(partial.warnings[0], /prompt_history.jsonl/);
+  assert.doesNotMatch(JSON.stringify(partial), /private-prompt/);
+  process.env.GROK_HOME = extra;
+  const failed = await parse({ extraRoots: [home] });
+  assert.equal(failed.skipped, true);
+  assert.deepEqual(failed.buckets, []);
+  assert.doesNotMatch(JSON.stringify(failed), /private-prompt/);
 });

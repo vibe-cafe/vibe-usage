@@ -10,12 +10,12 @@ import {
   validateExtraRoot,
 } from './extra-roots.js';
 import { dim as dimText, failure, hint, smallHeader, warn } from './output.js';
-import { loadState } from './state.js';
+import { inspectStateIdentity, loadState, stateIdentity } from './state.js';
 import { fetchAccount } from './api.js';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import { kikiStartTime } from './kiki-migration.js';
 import { magpieStartTime } from './magpie-migration.js';
-import { ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
+import { cursorCoversGrok, ENCRYPTED_TOKEN_NOTICE, localCursorTokenEncrypted, recentAppRecord } from './parsers/cursor.js';
 import { KIRO_CREDITS_NOTICE, kiroOnCredits } from './parsers/kiro.js';
 import { setupEnvProxy } from './env-proxy.js';
 import { setupSystemProxy } from './system-route.js';
@@ -45,6 +45,16 @@ function uploadedItemCounts(state) {
     buckets: countBySource(Object.keys(state.buckets || {})),
     sessions: countBySource(Object.keys(state.sessions || {})),
   };
+}
+
+function grokUsesCursor(config, cursorInfo) {
+  // Status counts all saved uploads, but only this target's Cursor account
+  // affects the next sync. A new target can still have a local sign-in.
+  if (cursorInfo?.account && config?.apiKey) {
+    const identity = stateIdentity({ apiUrl: currentApiUrl(config.apiUrl), apiKey: config.apiKey });
+    if (inspectStateIdentity(identity) === 'mismatch') cursorInfo = undefined;
+  }
+  return cursorCoversGrok(cursorInfo, extraRootList(config?.extraRoots?.grok), { requireLedger: true });
 }
 
 async function showStatus() {
@@ -104,12 +114,14 @@ async function showStatus() {
     for (const tool of detected) {
       const buckets = uploaded.buckets.get(tool.id) || 0;
       const sessions = uploaded.sessions.get(tool.id) || 0;
+      const grokOnCursor = tool.id === 'grok' && grokUsesCursor(config, cursorInfo);
       if (buckets || sessions) {
         console.log(`    ${tool.name}  ·  已上传 ${buckets} buckets / ${sessions} sessions`);
       } else {
         console.log(`    ${tool.name}  ·  尚未上传过数据`);
-        console.log(dimText('       本机检测到数据，但本地没有这条工具的上传记录：运行 `npx @vibe-cafe/vibe-usage` 同步'));
+        if (!grokOnCursor) console.log(dimText('       本机检测到数据，但本地没有这条工具的上传记录：运行 `npx @vibe-cafe/vibe-usage` 同步'));
       }
+      if (grokOnCursor) console.log(dimText('       Grok 2.x 的用量由 Cursor 账单计入'));
       if (tool.id === 'cursor' && cursorInfo) {
         const detail = [];
         if (cursorInfo.account) detail.push(`账号 ${cursorInfo.account}`);

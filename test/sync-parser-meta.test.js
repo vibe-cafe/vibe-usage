@@ -13,17 +13,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { bucketHash } from '../src/state.js';
+import { bucketHash, stateIdentity } from '../src/state.js';
 import { roundToHalfHour } from '../src/parsers/aggregate.js';
 
 const execFileAsync = promisify(execFile);
 const HOUR = 60 * 60 * 1000;
-const TOKEN = `header.${Buffer.from(JSON.stringify({ sub: 'auth0|parser-meta-user' })).toString('base64url')}.sig`;
+const jwt = sub => `header.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.sig`;
+const TOKEN = jwt('auth0|parser-meta-user');
 const CSV_HEADER = 'Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens';
 
-async function writeTokenDb(dbPath) {
+async function writeTokenDb(dbPath, token = TOKEN) {
   const sql = `CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
-    INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', '${TOKEN}');`;
+    INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', '${token}');`;
   let DatabaseSync;
   try {
     ({ DatabaseSync } = await import('node:sqlite'));
@@ -136,6 +137,135 @@ async function withBackend(run) {
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
   }
+}
+
+for (const scenario of [
+  { name: 'previous Cursor account', previousKey: 'vbu_grok_test' },
+  { name: 'expired CLI sign-in', expired: true },
+  { name: 'app sign-in and the same turn on the Cursor bill', app: true, grok: TOKEN, token: jwt('other') },
+  { name: 'encrypted editor token and a 2.x backup', token: 'cursor-safe-storage:v1:fixture', backup: true },
+  { name: 'plain editor token and no Grok auth file', token: TOKEN },
+  { name: 'broken Grok auth JSON', token: TOKEN, brokenAuth: true },
+  { name: 'unreadable Grok token', token: TOKEN, grok: 'opaque' },
+  { name: 'encrypted Grok token', token: TOKEN, grok: 'cursor-safe-storage:v1:fixture' },
+  { name: 'encrypted editor token without a saved account', token: 'cursor-safe-storage:v1:fixture', grok: TOKEN },
+  { name: 'matching editor account', token: TOKEN, grok: TOKEN },
+  { name: 'same user with a different sub prefix', token: jwt('auth0|user_x'), grok: jwt('user_x') },
+  { name: 'different users with identical masked labels', token: TOKEN, grok: jwt('pars-other-user'), readAgent: true },
+  { name: 'CLI login overriding the editor for a backup', cli: true, token: jwt('other'), grok: jwt('other'), backup: true, readAgent: true },
+  { name: 'editor overriding a matching saved account', previousKey: 'vbu_grok_test', token: TOKEN, grok: jwt('fixture'), readAgent: true },
+  { name: 'different saved account after editor encryption', previousKey: 'vbu_grok_test', token: 'cursor-safe-storage:v1:fixture', grok: TOKEN, readAgent: true },
+  { name: 'matching masked account in state', previousKey: 'vbu_grok_test', account: 'auth0|pars…user', grok: jwt('parser-meta-user') },
+  { name: 'no Cursor login', readAgent: true },
+  { name: 'unreadable editor database', corrupt: true, readAgent: true },
+  { name: 'previous account on another upload target', previousKey: 'vbu_other', readAgent: true },
+  { name: 'no 2.x directory', legacyOnly: true, token: TOKEN },
+]) {
+  const { name, readAgent, previousKey, app, token, backup, legacyOnly } = scenario;
+  test(`Grok sync with ${name} keeps 1.x and ${readAgent ? 'reads' : 'omits'} local 2.x`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-cursor-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = join(root, 'grok');
+    const db = join(root, 'state.vscdb');
+    const legacy = join(home, 'sessions', 'project', 'old');
+    mkdirSync(legacy, { recursive: true });
+    const start = Date.now() - 3 * HOUR;
+    writeFileSync(join(legacy, 'summary.json'), JSON.stringify({
+      current_model_id: 'legacy', created_at: start, updated_at: start + 5000,
+    }));
+    writeFileSync(join(legacy, 'usage.json'), JSON.stringify({ turns: [{ inputTokens: 12 }] }));
+    const extra = join(root, 'backup');
+    const extraRoots = backup ? { grok: [extra] } : {};
+    const auth = join(home, 'auth.json');
+    if (scenario.grok) {
+      writeFileSync(auth, JSON.stringify({ 'cursor::session': { key: scenario.grok, refresh_token: jwt('private-refresh') } }));
+    }
+    if (scenario.brokenAuth) writeFileSync(auth, '{"cursor::session":private-broken');
+    if (!legacyOnly) {
+      const agent = join(backup ? extra : home, 'agent-host', 'sessions', 'new');
+      mkdirSync(agent, { recursive: true });
+      writeFileSync(join(agent, 'meta.json'), JSON.stringify({ createdAtMs: start }));
+      writeFileSync(join(agent, 'usage.json'), JSON.stringify({
+        turns: [{ turnId: 'turn', endedAt: start + 9000, primaryModelId: 'unified', inputTokens: 25 }],
+      }));
+    }
+
+    await withBackend(async backend => {
+      const config = { apiKey: 'vbu_grok_test', apiUrl: backend.url, hostname: 'fixture', extraRoots };
+      writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+      if (previousKey) {
+        writeFileSync(join(root, 'state.json'), JSON.stringify({
+          identity: stateIdentity({ apiUrl: backend.url, apiKey: previousKey }),
+          parserMeta: { cursor: { account: scenario.account ?? 'fixture' } },
+        }));
+      }
+      if (scenario.expired) {
+        writeFileSync(join(root, 'cursor-login.json'), JSON.stringify({ rejectedAt: new Date().toISOString() }));
+      }
+      if (scenario.cli) writeFileSync(join(root, 'cursor-login.json'), JSON.stringify({ accessToken: TOKEN }));
+      if (token) await writeTokenDb(db, token);
+      if (scenario.corrupt) writeFileSync(db, 'invalid sqlite');
+      if (app) {
+        const eventTime = new Date(start + 9000).toISOString();
+        backend.billing = params => ({
+          data: params.get('product') === 'cursor' && eventTime >= params.get('startTime') && eventTime <= params.get('endTime')
+            ? [{ billingItemId: 'turn', eventTime, product: 'cursor', chargeCategory: 'usage',
+              displayExtras: { model: 'unified' }, usage: { 'prompt-text-tokens': 25 } }] : [],
+        });
+      }
+
+      const sessions = [];
+      const uploads = [];
+      backend.reply = payload => {
+        uploads.push(payload);
+        sessions.push(...(payload.sessions ?? []));
+      };
+      // Only the app case runs both parsers. Isolate Grok's database probes
+      // from the editor login that Cursor itself would read on every sync.
+      const { stdout, stderr } = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { parsers } from './src/parsers/index.js';
+        import { setProvidedCursorLogin } from './src/cursor-login.js';
+        const sources = ${JSON.stringify(app ? ['grok', 'cursor'] : ['grok'])};
+        for (const source of Object.keys(parsers)) if (!sources.includes(source)) delete parsers[source];
+        if (sources.includes('cursor')) setProvidedCursorLogin(JSON.stringify({ accessToken: '${TOKEN}' }));
+        const exists = fs.existsSync;
+        fs.existsSync = path => {
+          if (path === process.env.CURSOR_STATE_DB_PATH) console.log('editor-db-probe');
+          return exists(path);
+        };
+        const read = fs.readFileSync;
+        fs.readFileSync = (path, ...args) => {
+          if (path === ${JSON.stringify(auth)}) console.log('grok-auth-read');
+          return read(path, ...args);
+        };
+        syncBuiltinESMExports();
+        const { runSync } = await import('./src/sync.js');
+        await runSync({ throws: true, quiet: true });
+      `], { env: {
+        ...process.env, HOME: root, USERPROFILE: root, GROK_HOME: home, VIBE_USAGE_GROK_SESSIONS: '',
+        VIBE_USAGE_CONFIG_DIR: root, VIBE_USAGE_STATE_DIR: root, VIBE_USAGE_CACHE_DIR: join(root, 'cache'),
+        VIBE_USAGE_DEV: '0', VIBE_USAGE_SYSTEM_PROXY: '0', CURSOR_STATE_DB_PATH: db,
+        CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_CURSOR_API_BASE_URL: backend.url,
+      } });
+      const expected = [['grok', 'legacy', 12]];
+      if (readAgent || app) expected.push([app ? 'cursor' : 'grok', 'unified', 25]);
+      assert.deepEqual([...backend.table.values()].map(b => [b.source, b.model, b.inputTokens]), expected);
+      assert.deepEqual(sessions.map(s => s.durationSeconds).sort(), readAgent ? [5, 9] : [5]);
+      assert.doesNotMatch(stderr, /grok:|Grok 2\.x/i);
+      const connected = previousKey === config.apiKey || app || scenario.expired || scenario.cli || token;
+      assert.equal(stdout.includes('grok-auth-read'), Boolean(!legacyOnly && connected));
+      const output = stdout + stderr + JSON.stringify(uploads) + readFileSync(join(root, 'state.json'), 'utf8')
+        + readFileSync(join(root, 'sync-history.json'), 'utf8');
+      assert.doesNotMatch(output, /header\.|private-refresh|private-broken|pars-other-user|parser-meta-user|user_x/);
+      if (legacyOnly || app || scenario.cli || (!scenario.grok && (previousKey === config.apiKey || scenario.expired))) {
+        assert.doesNotMatch(stdout, /editor-db-probe/);
+      } else {
+        assert.match(stdout, /editor-db-probe/);
+      }
+    });
+  });
 }
 
 test('Kiro context calibration re-uploads a changed historical bucket at the same key', async t => {

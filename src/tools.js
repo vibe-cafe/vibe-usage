@@ -11,6 +11,7 @@ import {
   devinDbPaths,
   discoverCodexHomes,
   extraRootList,
+  grokAgentSessionsDir,
   grokSessionsDir,
   normalizeExtraRoot,
   orcaAntigravityDbDirs,
@@ -383,14 +384,33 @@ export function getGrokSessionsDir() {
   return join(getGrokHome(), 'sessions');
 }
 
-// Detect Grok when sessions/ exists under GROK_HOME (or the test override).
+// Keep the two layouts paired even if a backup contains only one of them.
+export function grokSessionRoots(extraRoots = []) {
+  const configured = new Set(process.env.VIBE_USAGE_GROK_SESSIONS?.trim() ? [] : extraRoots.map(grokSessionsDir));
+  return [...new Set([getGrokSessionsDir(), ...configured])].map(sessionsDir => ({
+    sessionsDir,
+    agentDir: grokAgentSessionsDir(sessionsDir),
+    strict: configured.has(sessionsDir),
+  }));
+}
+
 export function findGrokDataDirs(extraRoots = []) {
-  const testDir = process.env.VIBE_USAGE_GROK_SESSIONS?.trim();
-  if (testDir) return [testDir].filter(existsSync);
-  return [...new Set([
-    join(getGrokHome(), 'sessions'),
-    ...extraRoots.map(grokSessionsDir),
-  ])].filter(existsSync);
+  return grokSessionRoots(extraRoots).flatMap(({ sessionsDir, agentDir }) =>
+    [sessionsDir, agentDir].filter(existsSync));
+}
+
+// Sync only needs a directory check. For status, exclude empty stores and
+// child agents without a ledger, without opening any session files.
+export function hasGrokAgentSessions(extraRoots, { requireLedger = false } = {}) {
+  return grokSessionRoots(extraRoots).some(({ agentDir }) => {
+    try {
+      if (!requireLedger) return statSync(agentDir, { throwIfNoEntry: false })?.isDirectory();
+      return readdirSync(agentDir, { withFileTypes: true }).some(entry =>
+        entry.isDirectory() && existsSync(join(agentDir, entry.name, 'usage.json')));
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function getDimAgentDbPath() {

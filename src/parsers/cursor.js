@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { aggregateToBuckets, roundToHalfHour } from './aggregate.js';
+import { readJsonSafe } from './fs-utils.js';
 import { queryDbJsonSnapshotOnLock, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
-import { cursorRefreshURL, cursorRoute, cursorSessionCookie, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../cursor-login.js';
+import { cursorRefreshURL, cursorRoute, cursorSessionCookie, cursorUserId, endStoredCursorLogin, freshCursorLogin, resolveCursorLogin } from '../cursor-login.js';
+import { getGrokSessionsDir, hasGrokAgentSessions } from '../tools.js';
 
 const STATE_DB_RELATIVE = join('User', 'globalStorage', 'state.vscdb');
 const ACCESS_TOKEN_KEY = 'cursorAuth/accessToken';
@@ -92,17 +94,46 @@ export function isEncryptedCursorToken(token) {
   return typeof token === 'string' && token.startsWith(ENCRYPTED_TOKEN_PREFIX);
 }
 
-// For `status` (issue #144): the same read `parse()` does, reduced to one
-// yes/no. The token never leaves this function; a missing database, missing
-// SQLite or unreadable value answers false, so `status` keeps its old hint.
-export function localCursorTokenEncrypted() {
-  const dbPath = getCursorStateDbPath();
-  if (!dbPath) return false;
+// Use the parser's read for both checks. Only a boolean leaves this module.
+function localCursorToken() {
   try {
-    return isEncryptedCursorToken(readAccessToken(dbPath));
+    const dbPath = getCursorStateDbPath();
+    return dbPath ? readAccessToken(dbPath) : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function localCursorTokenEncrypted() {
+  return isEncryptedCursorToken(localCursorToken());
+}
+
+function tokenUserId(token) {
+  return isEncryptedCursorToken(token) ? null : cursorUserId(token);
+}
+
+// Cursor can backfill a gap even after a failed read or expired sign-in.
+// Count Grok 2.x locally only when disconnected or the accounts differ.
+export function cursorCoversGrok(previousInfo, extraRoots, options) {
+  if (!hasGrokAgentSessions(extraRoots, options)) return false;
+  const account = previousInfo?.account;
+  const login = resolveCursorLogin();
+  let editorToken;
+  if (!account && !login) {
+    editorToken = localCursorToken();
+    if (!editorToken) return false;
+  }
+
+  // The default home decides for all copies, including added homes.
+  const auth = readJsonSafe(join(dirname(getGrokSessionsDir()), 'auth.json'));
+  const grokId = tokenUserId(auth?.['cursor::session']?.key);
+  if (!grokId) return true;
+  const cursorId = login?.credential?.userId ?? tokenUserId(editorToken ?? localCursorToken());
+  if (cursorId) return cursorId === grokId;
+
+  // Only state stores a masked label. Ignore the sign-in provider on both sides.
+  const saved = typeof account === 'string' && account.split('|').pop().trim();
+  return !saved || saved === cursorAccountLabel(grokId);
 }
 
 function getDefaultStateDbPath() {

@@ -1,8 +1,7 @@
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join, resolve } from 'node:path';
-import { findGrokDataDirs, getGrokSessionsDir } from '../tools.js';
-import { grokSessionsDir, normalizeExtraRoot } from '../extra-roots.js';
+import { dirname, join, resolve } from 'node:path';
+import { grokSessionRoots } from '../tools.js';
 import { aggregateToBuckets, extractSessions } from './aggregate.js';
 import { projectFromPath } from './fs-utils.js';
 import {
@@ -28,13 +27,16 @@ const SESSION_INPUTS = ['summary.json', 'updates.jsonl', 'events.jsonl', 'usage.
  *     summary.json     — cwd, model, timestamps
  *     updates.jsonl    — ACP session updates; turn_completed carries exact usage
  *     events.jsonl     — turn_started / turn_ended timing
+ *   $GROK_HOME/agent-host/sessions/<session-id>/ (2.x)
+ *     meta.json        — creation time and workspace
+ *     usage.json       — dated turns, including copies inherited by forks
+ *   $GROK_HOME/sessions/<url-encoded-cwd>/prompt_history.jsonl — 2.x prompt times
  *
  * GROK_HOME defaults to ~/.grok. Override with GROK_HOME or
  * VIBE_USAGE_GROK_SESSIONS (tests / relocated session trees).
  *
- * Token usage comes from updates.jsonl `turn_completed.usage` (and per-model
- * `modelUsage` when present). inputTokens is non-cached prompt (total − cache
- * reads), matching Codex/Copilot so totalTokens does not double-count cache.
+ * Both layouts split modelUsage when present. Bucket input excludes cache
+ * reads, matching Codex/Copilot.
  */
 
 // Resolve the shared sidecar once, and only on a miss. A changed .cwd
@@ -221,7 +223,7 @@ function ledgerRecordUsage(record) {
   return total > 0 ? usage : null;
 }
 
-function listSessionDirs(sessionsDir, strict, scannedDirs) {
+function listSessionDirs(sessionsDir, strict, scannedDirs, promptFiles) {
   const results = [];
   let complete = true;
   if (!existsSync(sessionsDir)) {
@@ -253,6 +255,9 @@ function listSessionDirs(sessionsDir, strict, scannedDirs) {
     const projectGroup = { name: group.name, cwdFile: join(groupPath, '.cwd') };
 
     for (const child of children) {
+      if (child.name === 'prompt_history.jsonl') {
+        promptFiles.push({ path: join(groupPath, child.name), strict });
+      }
       if (!child.isDirectory()) continue;
       const sessionPath = join(groupPath, child.name);
       // A real session always has summary.json (or at least updates/chat history).
@@ -425,54 +430,164 @@ async function readSession(session) {
   return { project, entries, events, envelope, unreadTurns };
 }
 
+// Grok 2.x replaces these small ledgers on every turn. Read them afresh,
+// independently of the legacy session cache and its copy selection.
+function readAgentSessions(dir, strict, sessions, warnings) {
+  let children;
+  try {
+    children = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (strict) throw err;
+    warnings.push(`grok: cannot read directory ${dir}: ${err.code}`);
+    return;
+  }
+  for (const child of children) {
+    if (!child.isDirectory()) continue;
+    const sessionId = child.name;
+    const sessionPath = join(dir, sessionId);
+    try {
+      // Child agents normally have no ledger. Open it directly because
+      // existsSync also returns false when the directory denies access.
+      const { turns, session: totals } = JSON.parse(readFileSync(join(sessionPath, 'usage.json'), 'utf-8'));
+      const meta = readSessionJson({ sessionPath, strict: true }, 'meta.json');
+      if (!sessions.has(sessionId)) {
+        sessions.set(sessionId, {
+          sessionId, createdAtMs: meta?.createdAtMs ?? Infinity,
+          project: projectFromPath(meta?.workspacePaths?.[0]),
+          turns: [], prompts: new Set(),
+        });
+      }
+      const session = sessions.get(sessionId);
+      if (Array.isArray(turns)) {
+        for (const turn of turns) session.turns.push(turn);
+      }
+      // Session totals include inherited history. Use them only as evidence
+      // of a format change when no copy of this session supplies turns.
+      if (totals?.totalTokens > 0 || totals?.inputTokens > 0 || totals?.outputTokens > 0) {
+        session.unreadTurns = totals.turnCount || 1;
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      if (strict) throw err;
+      warnings.push(`grok: skipped unreadable session ${sessionPath}`);
+    }
+  }
+}
+
+async function readPromptTimes(path, sessions) {
+  // Keep only timestamps for known sessions. A JSON parse error can include
+  // prompt text, so report the file alone and discard the exception.
+  const input = {};
+  await forEachJsonlLine(path, input, row => {
+    const session = sessions.get(row?.session_id);
+    if (!session) return;
+    const time = toDate(row.timestamp);
+    if (time) session.prompts.add(time.getTime());
+  });
+  return !input.failed;
+}
+
+function emitAgentSessions(sessions, entries, events, unreadSessions) {
+  // A fork keeps its parent's turn IDs. Let the oldest session claim them
+  // before splitting models, independent of home and directory order.
+  const ordered = [...sessions.values()].sort((a, b) =>
+    a.createdAtMs - b.createdAtMs || a.sessionId.localeCompare(b.sessionId));
+  const seen = new Set();
+  for (const { sessionId, project, createdAtMs, turns, prompts, unreadTurns } of ordered) {
+    if (!turns.length && unreadTurns) unreadSessions.push({ sessionId, turnCount: unreadTurns });
+    const identity = { source: SOURCE, sessionId, project };
+    if (!prompts.size && turns.length && Number.isFinite(createdAtMs)) prompts.add(createdAtMs);
+    for (const ms of prompts) {
+      events.push({ ...identity, timestamp: new Date(ms), role: 'user' });
+    }
+    const usage = [];
+    for (const turn of turns) {
+      const timestamp = toDate(turn?.endedAt);
+      if (!timestamp) continue;
+      const id = typeof turn.turnId === 'string' ? turn.turnId : '';
+      const key = id || JSON.stringify([sessionId, turn.turnNumber, turn.endedAt]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      // Input already includes writes and reads. Only reads and reasoning
+      // need splitting out, exactly as in the ACP stream.
+      emitTurnUsage(usage, turn, timestamp, turn.primaryModelId);
+      if (!id.startsWith('usage:')) {
+        events.push({ ...identity, timestamp, role: 'assistant', outputTokens: turn.outputTokens });
+      }
+    }
+    for (const entry of usage) entries.push({ source: SOURCE, project, ...entry });
+  }
+}
+
+function extraRootReadFailed(dir) {
+  return {
+    buckets: [], sessions: [], skipped: true,
+    warnings: [`grok: 额外根目录读取失败，已保留上次同步数据: ${dir}`],
+  };
+}
+
 /**
  * Parse all Grok sessions under the configured sessions root(s).
  * @returns {Promise<{ buckets: object[], sessions: object[] }>}
  */
-export async function parse({ extraRoots = [] } = {}) {
-  if (!process.env.VIBE_USAGE_GROK_SESSIONS?.trim()) {
-    for (const root of extraRoots) {
-      const sessionsDir = grokSessionsDir(root);
-      try {
-        if (!statSync(sessionsDir).isDirectory()) throw new Error('not a directory');
-      } catch {
-        return {
-          buckets: [],
-          sessions: [],
-          skipped: true,
-          warnings: [`grok: 额外根目录不可用，已跳过本次 Grok 同步: ${normalizeExtraRoot(root)}`],
-        };
-      }
+export async function parse({ extraRoots = [], cursorConnected = false } = {}) {
+  const legacyRoots = [];
+  const agentRoots = [];
+  for (const root of grokSessionRoots(extraRoots)) {
+    const { sessionsDir, agentDir, strict } = root;
+    // Either layout may be absent. A failed stat on a configured home must
+    // not look like an absent layout when its sibling is still readable.
+    const present = dir => strict ? statSync(dir, { throwIfNoEntry: false })?.isDirectory() : existsSync(dir);
+    try {
+      const legacy = present(sessionsDir);
+      const agent = present(agentDir);
+      if (legacy) legacyRoots.push(root);
+      // A 2.x-only home remains valid even when Cursor covers all its turns.
+      if (agent && !cursorConnected) agentRoots.push(root);
+      if (!strict || legacy || agent) continue;
+    } catch {
+      // The configured home is no longer accessible.
+    }
+    return {
+      buckets: [], sessions: [], skipped: true,
+      warnings: [`grok: 额外根目录不可用，已跳过本次 Grok 同步: ${dirname(sessionsDir)}`],
+    };
+  }
+  if (!legacyRoots.length && !agentRoots.length) return { buckets: [], sessions: [] };
+
+  const warnings = [];
+  const agentSessions = new Map();
+  for (const { agentDir, strict } of agentRoots) {
+    try {
+      readAgentSessions(agentDir, strict, agentSessions, warnings);
+    } catch {
+      return extraRootReadFailed(agentDir);
     }
   }
-  const strictRoots = process.env.VIBE_USAGE_GROK_SESSIONS?.trim()
-    ? new Set()
-    : new Set(extraRoots.map(grokSessionsDir));
-  const sessionRoots = findGrokDataDirs(extraRoots);
-  for (const configuredRoot of strictRoots) {
-    if (!sessionRoots.includes(configuredRoot)) sessionRoots.push(configuredRoot);
-  }
-  // findGrokDataDirs returns sessions dirs; also allow empty → try default once
-  const roots = sessionRoots.length > 0 ? sessionRoots : [getGrokSessionsDir()].filter(existsSync);
-  if (roots.length === 0) return { buckets: [], sessions: [] };
 
+  const promptFiles = [];
   const candidates = [];
   const scannedDirs = [];
-  for (const sessionsDir of roots) {
+  for (const { sessionsDir, strict } of legacyRoots) {
     try {
-      for (const session of listSessionDirs(sessionsDir, strictRoots.has(sessionsDir), scannedDirs)) {
+      for (const session of listSessionDirs(sessionsDir, strict, scannedDirs, promptFiles)) {
         candidates.push(session);
       }
     } catch {
-      return {
-        buckets: [], sessions: [], skipped: true,
-        warnings: [`grok: 额外根目录读取失败，已保留上次同步数据: ${sessionsDir}`],
-      };
+      return extraRootReadFailed(sessionsDir);
     }
   }
 
-  const selected = roots.length > 1 ? selectCopies(candidates) : candidates;
-  const cacheOn = parserCacheAvailable();
+  if (agentSessions.size) {
+    for (const { path, strict } of promptFiles) {
+      if (await readPromptTimes(path, agentSessions)) continue;
+      if (strict) return extraRootReadFailed(path);
+      warnings.push(`grok: cannot read ${path}`);
+    }
+  }
+
+  const selected = legacyRoots.length > 1 ? selectCopies(candidates) : candidates;
+  const cacheOn = legacyRoots.length > 0 && parserCacheAvailable();
   // Local dates depend on TZ. Node majors also differ in how readline
   // splits JSON strings containing Unicode line separators.
   const context = cacheOn ? [localTimeZoneToken(), process.versions.node.split('.')[0]].join('|') : null;
@@ -496,10 +611,7 @@ export async function parse({ extraRoots = [] } = {}) {
         parsed = await readSession(session);
       } catch (err) {
         if (!strict) throw err;
-        return {
-          buckets: [], sessions: [], skipped: true,
-          warnings: [`grok: 额外根目录读取失败，已保留上次同步数据: ${configuredRoot}`],
-        };
+        return extraRootReadFailed(configuredRoot);
       }
       // Never stamp a partial read with the newer stat of a growing file.
       if (signature && !session.failed && !group.failed
@@ -527,14 +639,16 @@ export async function parse({ extraRoots = [] } = {}) {
     pruneFileEntries(SOURCE, GROK_CACHE_ALGO, scannedDirs, candidates.map(s => s.sessionPath));
   }
 
+  emitAgentSessions(agentSessions, entries, sessionEvents, unreadSessions);
+  if (unreadSessions.length) {
+    warnings.push(
+      `grok: ${unreadSessions.length} 个会话有已完成轮次但未读到用量（例如 ${unreadSessions[0].sessionId}，${unreadSessions[0].turnCount} 轮），` +
+      '可能是 Grok 又更改了用量落盘格式，请反馈；本次未上传这些会话的用量。',
+    );
+  }
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
-    ...(unreadSessions.length > 0 && {
-      warnings: [
-        `grok: ${unreadSessions.length} 个会话有已完成轮次但未读到用量（例如 ${unreadSessions[0].sessionId}，${unreadSessions[0].turnCount} 轮），` +
-        '可能是 Grok 又更改了用量落盘格式，请反馈；本次未上传这些会话的用量。',
-      ],
-    }),
+    ...(warnings.length && { warnings }),
   };
 }
