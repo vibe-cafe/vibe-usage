@@ -516,7 +516,7 @@ on v1. Preserve the local migration rules above for legacy servers.
     sums stay the same, so a rename with new usage is refused whole, native
     calls included. After such an answer (`retained`) `windowsToGrow()` sends
     that half hour once under the uploaded names, and the next sync renames it:
-    three syncs in all. The hint keeps which `names` were refused, `ledger` or
+    three syncs in all, more while the half hour keeps growing. The hint keeps which `names` were refused, `ledger` or
     `uploaded`, and the last target refused under the `other` ones. One without
     `names` is an older collector's, which only has the uploaded names. Without
     that distinction, a service refused because the half hour was renamed
@@ -535,12 +535,15 @@ on v1. Preserve the local migration rules above for legacy servers.
   - **Known limits.** Some calls match no row: Magpie books other counts than
     Codex for a web search it runs itself, several replies in one call, and the
     Cursor and agy-cli plugins, and an old Codex writes no response id. They
-    keep their group, and so do the other calls of their project (all projects
-    when names are hidden) in an already uploaded half hour.
+    keep their group, and so do the other calls of an already uploaded half
+    hour, in every project: the server takes or refuses it whole. Only a
+    project in which no call matches does not stop the others.
     Where no call ever matches, the half hour in use waits until ten minutes
     after its last group call, native usage included: up to about 40 minutes.
     A 0.15.22 service still running reports the renamed half hours as held on
-    every sync until it is restarted, totals stay right. Ledger failures now
+    every sync until it is restarted, totals stay right. A 0.15.18 one gets a
+    409 for all later Codex usage until this version syncs again or it is
+    restarted, so the release notes must ask for the restart. Ledger failures now
     hold post-cut Codex windows for these users too.
   - **Rows without a model.** Some old Codex logs name no model. The service
     drops such `unknown` rows, but refuses a guarded half hour that has one, so

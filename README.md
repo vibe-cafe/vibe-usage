@@ -337,7 +337,8 @@ Through 0.15.23 this also happened to Codex signed in with ChatGPT (see
 [Magpie model attribution](#magpie-model-attribution)). If the half hour in
 which you upgrade also has new usage, the first sync leaves that half hour as
 it is, the second adds the usage under the old name and the third switches the
-name. With manual syncs, run `sync` three times.
+name. Usage that keeps coming in between takes more syncs. If you only sync
+manually, run `sync` three times once that half hour is over.
 
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes
@@ -441,7 +442,9 @@ uploaded `magpie/` row disappears, or a new one would replace a missing original
 row, the whole tool/project/device/half-hour window is held at its last uploaded
 value while current rows remain. Entirely vanished windows follow normal
 local-state pruning. With or without server verification, recent
-unmatched Magpie requests wait up to ten minutes. A read failure in the
+unmatched Magpie requests wait up to ten minutes. Codex calls recognized only by
+their group name do not wait while the server cannot verify them: they go up
+under that name. A read failure in the
 current ledger or an archive holds post-cut windows until a later sync.
 If a read failure or an unfinished line prevents checking a Claude Code
 session for bridging, its tokens and timing also wait, even before the cut.
