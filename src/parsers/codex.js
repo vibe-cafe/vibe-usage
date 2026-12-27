@@ -20,6 +20,7 @@ import {
 import {
   addModelTimeSpan,
   aggregateToBuckets,
+  isMagpieGroup,
   modelTimeFields,
   replySpan,
   restoreModelTime,
@@ -37,6 +38,8 @@ import {
   CODEX_PARSER_ALGORITHM_VERSION,
   codexCacheEnabled,
   fileSignature,
+  hasGroupOnlyCalls,
+  hasNativeGroup,
   loadCodexFileCache,
   loadCodexFileTail,
   loadCodexManifest,
@@ -858,7 +861,7 @@ function manifestRecord(cache, signature, src, boundaryParent, filePath, withDig
  * contain a complete native-only v9 result, as in olderEntryFor().
  */
 function manifestRecordUsable(record, signature, cacheOptions, ultrafastStartMs, { group = false } = {}) {
-  if (!record || !signatureMatches(record.signature, signature)) return false;
+  if (!record || !signatureMatches(record.signature, signature) || hasNativeGroup(record.result)) return false;
   if (record.src === CODEX_PARSER_ALGORITHM_VERSION) {
     return !!record.result || (!group && !!record.header && !!record.index);
   }
@@ -1310,10 +1313,14 @@ async function parseSessionFile(filePath, snapshotSize, fm, boundary, {
         cachedInputTokens: cachedInput,
         reasoningOutputTokens: reasoningOutput,
       };
-      if (fm.modelProvider === 'magpie') {
+      const viaMagpie = fm.modelProvider === 'magpie';
+      if (viaMagpie || isMagpieGroup(rawModel)) {
+        // With a ChatGPT sign-in Magpie only redirects Codex's base URL, and
+        // the session keeps `openai` (or a switcher's id) as its provider. Only
+        // the group name tells such a call from a native one (#315).
         // Keep raw attribution in both summary and append caches. The cut and
         // ledger are evaluated only after all cached/raw results are assembled.
-        magpieEntries.push({ ...entry, magpie: { responseId: payload.response_id,
+        magpieEntries.push({ ...entry, magpie: { ...(viaMagpie ? {} : { groupOnly: true }), responseId: payload.response_id,
           rawModel, toolTier: isUltrafast || model !== rawModel ? effectiveTier : null,
           counts: [usage.input_tokens || 0, usage.output_tokens || 0, cachedInput] } });
       } else if (isUltrafast && model !== 'unknown') ultrafastEntries.push(entry);
@@ -1526,7 +1533,13 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     reasoningOutputTokens: bucket.reasoningOutputTokens,
   });
   for (const result of results) {
-    for (const entry of result.magpieEntries || []) magpieEntries.push(entry);
+    for (const entry of result.magpieEntries || []) {
+      // A group call in a session that does not name Magpie keeps the name it
+      // has as a native call, for as long as nothing tells which model answered.
+      const { groupOnly, toolTier } = entry.magpie;
+      magpieEntries.push(groupOnly && toolTier === CODEX_ULTRAFAST_TIER ? { ...entry,
+        model: codexUltrafastModel(entry.model, roundToHalfHour(entry.timestamp).toISOString(), ultrafastStartMs) } : entry);
+    }
     for (const bucket of result.buckets || []) entries.push(toEntry(bucket, bucket.model));
     // Before the cut the name is unchanged, so these tokens sum into the plain
     // model's bucket exactly as they did when the parser never told them apart.
@@ -1535,7 +1548,7 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs) : magpieEntries;
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs, entries) : magpieEntries;
   for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
@@ -1633,7 +1646,9 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
     const previous = manifests.get(file.codexHome).get(file.filePath);
     const recordableSource = file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION
       || (file.cacheSource != null && olderEntryRecordable(file.cacheSource));
-    const usable = !!file.cache && recordableSource && (file.cache.result
+    // Older collectors read this manifest too, and not what is kept from them
+    // (hasGroupOnlyCalls()). A record of theirs for such a rollout stays theirs.
+    const usable = !!file.cache && recordableSource && !hasGroupOnlyCalls(file.cache.result) && (file.cache.result
       || (!file.members && file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION && file.cache.header && file.cache.index));
     // A group's state has more than one key (stateSignatures(): its current
     // one and those of the earlier format).

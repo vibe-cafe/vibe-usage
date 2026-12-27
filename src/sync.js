@@ -25,7 +25,8 @@ import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
 import {
-  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
+  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts,
+  windowKey, windowsToGrow,
 } from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
@@ -519,6 +520,9 @@ async function runSyncPasses({
       if (!archiveMoves.has(from)) archiveMoves.set(from, new Set());
       archiveMoves.get(from).add(to);
     },
+    growFirst: entries => windowsToGrow('codex', aggregateToBuckets(entries.map(entry => ({
+      ...entry, hostname: host, project: uploadProject ? bucketProject(entry.project) : 'unknown',
+    }))), state, host),
     onPossible() {
       const startAt = chooseMagpieStartAt(state, { daemonInstalled: daemonInstalled(), surface });
       if (startAt !== undefined) {

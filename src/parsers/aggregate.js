@@ -9,6 +9,11 @@ import { createHash } from 'node:crypto';
 // per-message "events" (timing), and these two functions fold them into the
 // bucket/session shapes described in AGENTS.md.
 
+// A Magpie routing group: a name the user gave to a set of models, not a
+// model. Here and not in magpie.js, which pulls in the upload state, so the
+// Codex cache can ask without loading it. The server has the same rule.
+export const isMagpieGroup = model => /(^|\/)group\//.test(model || '');
+
 export function roundToHalfHour(date) {
   const d = new Date(date);
   d.setMinutes(d.getMinutes() < 30 ? 0 : 30, 0, 0);

@@ -5,11 +5,10 @@ import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { HALF_HOUR_MS, magpieStartTime } from '../magpie-migration.js';
-import { roundToHalfHour } from './aggregate.js';
+import { isMagpieGroup as isGroup, roundToHalfHour } from './aggregate.js';
 
 const CHUNK_SIZE = 64 * 1024;
 const BRIDGE_AGENTS = new Set(['claude', 'codex', 'pi', 'omp', 'opencode']);
-const isGroup = model => /(^|\/)group\//.test(model || '');
 const concrete = model => typeof model === 'string' && model.length > 0
   && !isGroup(model) && !['auto', 'unknown', 'default'].includes(model);
 const bareModel = model => model.split('/').at(-1).replace(/\[1m\]/gi, '')
@@ -133,7 +132,7 @@ function recentOffset(fd, size, since) {
  * has captured its snapshot. Each sealed segment is read once, followed by
  * the live tail. Only allow-listed accounting metadata survives each line.
  */
-export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCuts = new Map(), now = Date.now() } = {}) {
+export function createMagpieContext({ startAt, onPossible, onArchiveMove, growFirst, tierCuts = new Map(), now = Date.now() } = {}) {
   const file = process.env.VIBE_USAGE_MAGPIE_TEST_FILE
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl');
   const archiveDir = join(dirname(file), 'usage-archive');
@@ -204,19 +203,26 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
       }
       return unknown ? null : false;
     },
-    async attribute(entries, kind, nativeStart = null) {
+    // `others`: the parser's remaining usage, which shares its half hours.
+    async attribute(entries, kind, nativeStart = null, others = []) {
       const candidates = entries.filter(e => e.magpie);
       if (!candidates.length) return entries;
       // Claude already prepared this snapshot for bridge exclusion.
       if (kind !== 'claude') await ctx.prepare(kind === 'pi' && candidates.some(e => concrete(e.magpie.responseModel)));
       const cut = magpieStartTime(ctx.startAt);
-      if (kind !== 'claude' || candidates.some(e => isGroup(e.model))) this.sources.add(candidates[0].source);
+      // A Codex call known only by its group name can be renamed from the cut
+      // on. Until there is one, native Codex uploads as if it were not there.
+      if (kind === 'claude' ? candidates.some(e => isGroup(e.model))
+        : cut !== null || candidates.some(e => !e.magpie.groupOnly)) this.sources.add(candidates[0].source);
       // A reset removed the old hashes. Identify dependent calls before
       // attribution can replace a route name, even without a confirmed cut.
-      // Only Claude lacks a provider flag. Pi can resolve a reply locally.
+      // Claude lacks a provider flag. Pi can resolve a reply locally.
       if (this.ledgerWindowStarts) {
         for (const e of candidates) {
           if (kind === 'claude' && !isGroup(e.model)) continue;
+          // Goes up as a native call, and the server renames it if the ledger
+          // comes back. Holding it would keep native usage off the site too.
+          if (e.magpie.groupOnly) continue;
           // Without a cut even Pi would still emit the original group.
           if (kind === 'pi' && cut !== null && concrete(e.magpie.responseModel)) continue;
           this.ledgerWindowStarts.add(roundToHalfHour(e.timestamp).toISOString());
@@ -241,7 +247,7 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
         if (rows.length) this.sources.add(e.source);
         if (kind === 'opencode') for (const row of rows) claims.set(row, (claims.get(row) || 0) + 1);
       }
-      return entries.map(e => {
+      const attributed = entries.map(e => {
         if (!e.magpie) return e;
         const time = new Date(e.timestamp).getTime();
         if (time < cut) return e;
@@ -285,6 +291,13 @@ export function createMagpieContext({ startAt, onPossible, onArchiveMove, tierCu
         }
         return model === e.model ? e : { ...e, model };
       });
+      if (!growFirst || !attributed.some((e, i) => e !== entries[i] && e.magpie.groupOnly)) return attributed;
+      // Under the names 0.15.23 and earlier gave these calls (windowsToGrow()).
+      const uploaded = attributed.map((e, i) => (e.magpie?.groupOnly ? entries[i] : e));
+      const grow = growFirst([...others, ...uploaded]);
+      if (!grow.size) return attributed;
+      return attributed.map((e, i) => (grow.has(Math.floor(new Date(e.timestamp).getTime() / HALF_HOUR_MS) * HALF_HOUR_MS)
+        ? uploaded[i] : e));
     },
   };
 

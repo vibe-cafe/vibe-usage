@@ -285,6 +285,29 @@ export function receipts(request, reply) {
   return grouped;
 }
 
+// The server renames a Magpie group only while the half hour's token sums stay
+// the same (#311). One that was still in use at the upgrade also has new usage,
+// so its rename is refused as a whole, native calls included, on every sync.
+// Take the server's answer as the sign, and send such a half hour under the
+// names it was uploaded with first; the next sync renames it. `rows` have those
+// names. A half hour with an uploaded name that is not among them has already
+// been renamed in part, and stays as it is.
+export function windowsToGrow(source, rows, state, host) {
+  const times = new Set();
+  if (!state.windowRetries) return times;
+  const { units } = partitionWindows(rows, new Set([source]), state);
+  for (const key of Object.keys(state.buckets)) {
+    if (!key.startsWith(source + '|')) continue;
+    const b = splitBucketKey(key);
+    if (b.hostname === host) units.get(windowKey(b))?.old.push(key);
+  }
+  for (const { time, old, hashes, changed } of units.values()) {
+    const retry = state.windowRetries[sha([clientHostname(host), source, time])];
+    if (changed && retry?.mode === 'retained' && old.every(key => hashes.has(key))) times.add(time);
+  }
+  return times;
+}
+
 // The server cannot rename what an older collector uploaded: a model that
 // Antigravity borrowed, or a Magpie group whose ledger had rotated (#311).
 // Remember the local target so only a change to that half hour triggers

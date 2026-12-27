@@ -333,6 +333,11 @@ routing group, such as `group/lab`, which has no price. The cloud switches a
 half hour to the actual model when its token counts match exactly. Otherwise it
 keeps the group name, and later syncs finish normally.
 
+Through 0.15.23 this also happened to Codex signed in with ChatGPT (see
+[Magpie model attribution](#magpie-model-attribution)). Here nothing stays off
+the server: if the half hour in which you upgrade also has new usage, that
+usage goes up under the old name first, and a later sync switches the name.
+
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes
 on later syncs. Other holds report a failed or partially completed sync and
@@ -349,6 +354,12 @@ Magpie's local `$XDG_CONFIG_HOME/magpie/usage.jsonl` (default:
 unambiguous match. Correct concrete names, including reasoning suffixes such
 as `:high`, stay unchanged. Missing or conflicting matches keep the original
 name. Magpie is not a separate usage source.
+
+Codex signed in with ChatGPT does not record that it went through Magpie. Vibe
+Usage then recognizes a call by its routing group name (`group/...`), and
+leaves every other call of the session as it is. Calls that Magpie does not
+record with the same response and token counts, such as some web searches, keep
+the group name and have no price.
 
 When Magpie rotates the ledger at 32 MiB, Vibe Usage also reads the
 `usage-archive/` directory beside `usage.jsonl`. It reads numbered files such
