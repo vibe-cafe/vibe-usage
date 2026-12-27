@@ -97,7 +97,7 @@ async function withBackend(run) {
     }
     if (url.pathname === '/api/usage/settings') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ uploadProject: true }));
+      res.end(JSON.stringify({ uploadProject: true, activity: backend.activity }));
       return;
     }
     if (url.pathname === '/api/usage/ingest') {
@@ -121,7 +121,9 @@ async function withBackend(run) {
       }
       for (const b of payload.buckets) backend.table.set(bucketKey(b), b);
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ingested: payload.buckets.length, sessions: payload.sessions?.length || 0 }));
+      res.end(JSON.stringify({
+        ingested: payload.buckets.length, sessions: payload.sessions?.length || 0, activity: payload.activity?.length,
+      }));
       return;
     }
     res.writeHead(404).end();
@@ -167,7 +169,7 @@ for (const scenario of [
   { name: 'no 2.x directory', legacyOnly: true, token: TOKEN },
 ]) {
   const { name, readAgent, previousKey, app, token, backup, legacyOnly, superGrok, appAccount } = scenario;
-  test(`Grok sync with ${name} keeps 1.x and ${readAgent ? 'reads' : 'omits'} local 2.x`, async t => {
+  test(`Grok sync with ${name} keeps 1.x and ${readAgent ? 'counts' : 'omits'} local 2.x tokens`, async t => {
     const root = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-cursor-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const home = join(root, 'grok');
@@ -264,13 +266,15 @@ for (const scenario of [
       const expected = [['grok', 'legacy', 12]];
       if (readAgent || app) expected.push([app ? 'cursor' : 'grok', 'unified', 25]);
       assert.deepEqual([...backend.table.values()].map(b => [b.source, b.model, b.inputTokens]), expected);
-      assert.deepEqual(sessions.map(s => s.durationSeconds).sort(), readAgent ? [5, 9] : [5]);
+      assert.deepEqual(sessions.map(s => [s.durationSeconds, s.activeSeconds]).sort(), legacyOnly ? [[5, 5]] : [[5, 5], [9, 9]]);
       assert.doesNotMatch(stderr, /grok:|Grok 2\.x/i);
       const connected = previousKey === config.apiKey || app || scenario.expired || scenario.cli || token;
       assert.doesNotMatch(stdout, /route-read/);
       assert.equal(stdout.includes('grok-auth-read'), Boolean(!legacyOnly && !superGrok && connected));
       const meta = JSON.parse(readFileSync(join(root, 'state.json'), 'utf8')).parserMeta;
-      assert.equal(Boolean(meta?.grok?.cursorThroughMs), !legacyOnly && !readAgent);
+      const saved = previousKey === config.apiKey || Boolean(appAccount);
+      if (saved && !legacyOnly && !readAgent) assert.ok(meta.grok.cursorThroughMs);
+      else assert.equal(meta?.grok, undefined);
       const output = stdout + stderr + JSON.stringify(uploads) + readFileSync(join(root, 'state.json'), 'utf8')
         + readFileSync(join(root, 'sync-history.json'), 'utf8');
       assert.doesNotMatch(output, /header\.|private-refresh|private-broken|pars-other-user|parser-meta-user|user_x/);
@@ -525,17 +529,18 @@ test('info with nothing to send survives another source\'s failed upload', async
 
 // Two events-fallback counterexamples from the #139 review, reproduced on the
 // #137 baseline: each must hold end to end, server table included.
-async function cursorClient(backend, sources = ['cursor']) {
+async function cursorClient(backend, sources = ['cursor'], token = TOKEN) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-fallback-'));
   const configDir = join(root, 'config');
   const stateDir = join(root, 'state');
   mkdirSync(configDir, { recursive: true });
   const dbPath = join(root, 'state.vscdb');
-  await writeTokenDb(dbPath);
+  await writeTokenDb(dbPath, token);
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({ apiKey: 'vbu_fallback', apiUrl: backend.url, hostname: 'fallback-host' }));
   const env = {
     ...process.env, HOME: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_STATE_DIR: stateDir,
     CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_SYSTEM_PROXY: '0',
+    VIBE_USAGE_CURSOR_API_BASE_URL: backend.url,
     GROK_HOME: join(root, 'grok'), VIBE_USAGE_GROK_SESSIONS: '', VIBE_USAGE_CACHE_DIR: join(root, 'cache'),
   };
   const command = `
@@ -555,6 +560,39 @@ async function cursorClient(backend, sources = ['cursor']) {
 
 const total = table => [...table.values()].reduce((sum, b) => sum + b.inputTokens, 0);
 
+test('Grok recovers all local tokens when the first Cursor sign-in reveals a different account', async t => {
+  await withBackend(async backend => {
+    const client = await cursorClient(backend, ['grok', 'cursor'], 'cursor-safe-storage:v1:fixture');
+    t.after(client.cleanup);
+    const dir = join(client.home, 'agent-host', 'sessions', 'same');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(client.home, 'auth.json'), JSON.stringify({ 'cursor::session': { key: jwt('other') } }));
+    const old = Date.now() - HOUR;
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ createdAtMs: old - 5000 }));
+    const turns = [{ turnId: 'old', endedAt: old, inputTokens: 1000 }];
+    const writeTurns = () => writeFileSync(join(dir, 'usage.json'), JSON.stringify({ turns }));
+    writeTurns();
+    backend.activity = true;
+    const uploads = [];
+    backend.reply = payload => { uploads.push(payload); };
+    await client.sync();
+    assert.equal(total(backend.table), 0);
+    const initial = client.state().parserMeta;
+    assert.equal(initial?.cursor, undefined);
+    assert.deepEqual(uploads[0].sessions.map(s => [s.source, s.userMessageCount, s.activeSeconds]), [['grok', 1, 5]]);
+    assert.equal(uploads[0].activity.flatMap(a => a.outputSeconds).reduce((a, b) => a + b, 0), 5);
+
+    turns.push({ turnId: 'new', endedAt: client.startedMs() + 1, inputTokens: 20 });
+    writeTurns();
+    writeFileSync(join(client.configDir, 'cursor-login.json'), JSON.stringify({ accessToken: TOKEN }));
+    await client.sync();
+    assert.equal(client.state().parserMeta.cursor.account, 'auth0|pars…user');
+    assert.equal(total(backend.table), 1020);
+    assert.equal(initial?.grok, undefined);
+    assert.equal(client.state().parserMeta.grok, undefined);
+  });
+});
+
 test('Grok keeps the last Cursor start across sign-out and local syncs, until the upload target changes', async t => {
   await withBackend(async backend => {
     const client = await cursorClient(backend, ['grok', 'cursor']);
@@ -566,22 +604,25 @@ test('Grok keeps the last Cursor start across sign-out and local syncs, until th
     const writeTurns = () => writeFileSync(join(dir, 'usage.json'), JSON.stringify({ turns }));
     writeFileSync(join(dir, 'meta.json'), JSON.stringify({ createdAtMs: old - 1000 }));
     writeTurns();
-    const through = () => client.state().parserMeta.grok.cursorThroughMs;
+    const through = () => client.state().parserMeta.grok?.cursorThroughMs;
     const uploads = [];
     backend.reply = payload => { uploads.push(payload); };
     backend.csvRows = [{ at: old, model: 'unified', input: 10 }];
     await client.sync();
-    assert.equal(through(), client.startedMs());
+    assert.equal(through(), undefined);
+    assert.equal(client.state().parserMeta.cursor.account, 'auth0|pars…user');
     assert.equal(total(backend.table), 10);
 
-    // No login and no 1.x files: both parsers return zero items.
+    // Signed out with a saved Cursor account: only the session changes.
     rmSync(client.dbPath);
     turns.push({ turnId: 'signed-out', endedAt: old + 1000, inputTokens: 5 });
     writeTurns();
     await client.sync();
     const cutoff = client.startedMs();
     assert.equal(through(), cutoff);
-    assert.equal(backend.ingestCount, 1);
+    assert.equal(backend.ingestCount, 2);
+    assert.deepEqual(uploads[1].buckets, []);
+    assert.equal(uploads[1].sessions[0].messageCount, 3);
     assert.equal(client.state().parserMeta.cursor.account, 'auth0|pars…user');
 
     turns.push({ turnId: 'during-sync', endedAt: cutoff + 1, inputTokens: 20 });
@@ -596,8 +637,9 @@ test('Grok keeps the last Cursor start across sign-out and local syncs, until th
     await client.sync();
     assert.equal(through(), cutoff);
     assert.equal(total(backend.table), 30);
-    assert.equal(backend.ingestCount, 2);
+    assert.equal(backend.ingestCount, 3);
     assert.equal(Object.keys(client.state().sessions).length, 1);
+    const sessions = client.state().sessions;
 
     // Grok has nothing to upload. Cursor retries its failed bill independently.
     rmSync(auth);
@@ -606,7 +648,7 @@ test('Grok keeps the last Cursor start across sign-out and local syncs, until th
     backend.interrupt = () => 'fail';
     await assert.rejects(client.sync(), /forced failure/);
     assert.equal(through(), client.startedMs());
-    assert.deepEqual(client.state().sessions, {});
+    assert.deepEqual(client.state().sessions, sessions);
     assert.ok(Object.keys(client.state().buckets).every(key => key.startsWith('cursor|')));
     backend.interrupt = null;
     await client.sync();

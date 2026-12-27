@@ -667,6 +667,7 @@ async function runSyncPasses({
         ...(source === 'grok' ? {
           syncStartedMs: record.startedMs,
           cursorConnected: cursorCoversGrok(state.parserMeta?.cursor, extraRoots),
+          cursorAccountSaved: Boolean(state.parserMeta?.cursor?.account),
         } : {}),
         // Existing target-scoped hashes distinguish shared credits from
         // CLI tokens even on the first sync after an upgrade.

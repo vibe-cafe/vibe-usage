@@ -129,7 +129,8 @@ function emitTurnUsage(entries, usage, timestamp, fallbackModel) {
 }
 
 async function forEachJsonlLine(filePath, session, onLine) {
-  if (!existsSync(filePath)) return;
+  // Prompt histories were listed already. Open them even if a stat fails.
+  if (!session.promptHistory && !existsSync(filePath)) return;
   let stream;
   try {
     stream = createReadStream(filePath, { encoding: 'utf-8' });
@@ -148,7 +149,8 @@ async function forEachJsonlLine(filePath, session, onLine) {
       try {
         obj = JSON.parse(trimmed);
       } catch {
-        session.failed = true;
+        // Only legacy sessions need to keep a partial read out of the cache.
+        if (!session.promptHistory) session.failed = true;
         continue;
       }
       onLine(obj);
@@ -475,9 +477,8 @@ function readAgentSessions(dir, strict, sessions, warnings) {
 }
 
 async function readPromptTimes(path, sessions) {
-  // Keep only timestamps for known sessions. A JSON parse error can include
-  // prompt text, so report the file alone and discard the exception.
-  const input = {};
+  // Keep only timestamps for known sessions. Never report prompt text.
+  const input = { promptHistory: true };
   await forEachJsonlLine(path, input, row => {
     const session = sessions.get(row?.session_id);
     if (!session) return;
@@ -500,20 +501,19 @@ function emitAgentSessions(sessions, entries, events, unreadSessions, cursorThro
     const identity = { source: SOURCE, sessionId, project };
     if (!prompts.size && turns.length && Number.isFinite(createdAtMs)) prompts.add(createdAtMs);
     for (const ms of prompts) {
-      if (ms <= cursorThroughMs) continue;
       events.push({ ...identity, timestamp: new Date(ms), role: 'user' });
     }
     const usage = [];
     for (const turn of turns) {
       const timestamp = toDate(turn?.endedAt);
-      if (!timestamp || timestamp <= cursorThroughMs) continue;
+      if (!timestamp) continue;
       const id = typeof turn.turnId === 'string' ? turn.turnId : '';
       const key = id || JSON.stringify([sessionId, turn.turnNumber, turn.endedAt]);
       if (seen.has(key)) continue;
       seen.add(key);
       // Input already includes writes and reads. Only reads and reasoning
       // need splitting out, exactly as in the ACP stream.
-      emitTurnUsage(usage, turn, timestamp, turn.primaryModelId);
+      if (timestamp > cursorThroughMs) emitTurnUsage(usage, turn, timestamp, turn.primaryModelId);
       if (!id.startsWith('usage:')) {
         events.push({ ...identity, timestamp, role: 'assistant', outputTokens: turn.outputTokens });
       }
@@ -533,7 +533,9 @@ function extraRootReadFailed(dir) {
  * Parse all Grok sessions under the configured sessions root(s).
  * @returns {Promise<{ buckets: object[], sessions: object[], info?: { cursorThroughMs: number } }>}
  */
-export async function parse({ extraRoots = [], cursorConnected = false, syncStartedMs = Date.now(), previousInfo } = {}) {
+export async function parse({
+  extraRoots = [], cursorConnected = false, cursorAccountSaved = false, syncStartedMs = Date.now(), previousInfo,
+} = {}) {
   const legacyRoots = [];
   const agentRoots = [];
   for (const root of grokSessionRoots(extraRoots)) {
@@ -545,8 +547,7 @@ export async function parse({ extraRoots = [], cursorConnected = false, syncStar
       const legacy = present(sessionsDir);
       const agent = present(agentDir);
       if (legacy) legacyRoots.push(root);
-      // A 2.x-only home remains valid even when Cursor covers all its turns.
-      if (agent && !cursorConnected) agentRoots.push(root);
+      if (agent) agentRoots.push(root);
       if (!strict || legacy || agent) continue;
     } catch {
       // The configured home is no longer accessible.
@@ -641,7 +642,9 @@ export async function parse({ extraRoots = [], cursorConnected = false, syncStar
     pruneFileEntries(SOURCE, GROK_CACHE_ALGO, scannedDirs, candidates.map(s => s.sessionPath));
   }
 
-  emitAgentSessions(agentSessions, entries, sessionEvents, unreadSessions, previousInfo?.cursorThroughMs ?? -Infinity);
+  // Cursor supplies tokens only. Always build the full local session timeline.
+  const cursorThroughMs = cursorConnected ? Infinity : previousInfo?.cursorThroughMs ?? -Infinity;
+  emitAgentSessions(agentSessions, entries, sessionEvents, unreadSessions, cursorThroughMs);
   if (unreadSessions.length) {
     warnings.push(
       `grok: ${unreadSessions.length} 个会话有已完成轮次但未读到用量（例如 ${unreadSessions[0].sessionId}，${unreadSessions[0].turnCount} 轮），` +
@@ -651,8 +654,8 @@ export async function parse({ extraRoots = [], cursorConnected = false, syncStar
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
-    // Omit info on local reads so sync keeps the last Cursor boundary.
-    ...(cursorConnected && { info: { cursorThroughMs: syncStartedMs } }),
+    // An encrypted token alone cannot prove Cursor has ever read this bill.
+    ...(cursorConnected && cursorAccountSaved && { info: { cursorThroughMs: syncStartedMs } }),
     ...(warnings.length && { warnings }),
   };
 }

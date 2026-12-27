@@ -114,14 +114,15 @@ async function showStatus() {
     for (const tool of detected) {
       const buckets = uploaded.buckets.get(tool.id) || 0;
       const sessions = uploaded.sessions.get(tool.id) || 0;
-      const grokOnCursor = tool.id === 'grok' && grokUsesCursor(config, cursorInfo);
       if (buckets || sessions) {
         console.log(`    ${tool.name}  ·  已上传 ${buckets} buckets / ${sessions} sessions`);
       } else {
         console.log(`    ${tool.name}  ·  尚未上传过数据`);
-        if (!grokOnCursor) console.log(dimText('       本机检测到数据，但本地没有这条工具的上传记录：运行 `npx @vibe-cafe/vibe-usage` 同步'));
+        console.log(dimText('       本机检测到数据，但本地没有这条工具的上传记录：运行 `npx @vibe-cafe/vibe-usage` 同步'));
       }
-      if (grokOnCursor) console.log(dimText('       Grok 2.x 的用量由 Cursor 账单计入'));
+      if (tool.id === 'grok' && grokUsesCursor(config, cursorInfo)) {
+        console.log(dimText('       Grok 2.x 的 Token 由 Cursor 账单计入'));
+      }
       if (tool.id === 'cursor' && cursorInfo) {
         const detail = [];
         if (cursorInfo.account) detail.push(`账号 ${cursorInfo.account}`);

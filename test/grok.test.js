@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from '../src/parsers/grok.js';
@@ -549,21 +549,27 @@ test('Grok 2.x ignores 1.x prompts in the shared history of a resumed session', 
 
   const local = await parse({ previousInfo: { cursorThroughMs: Date.parse(at('10:05:10')) } });
   assert.deepEqual(local.buckets.map(b => b.inputTokens), [12]);
-  assert.deepEqual(local.sessions.map(s => [s.userMessageCount, s.messageCount, s.activeSeconds]), [[1, 2, 5]]);
+  assert.deepEqual(local.sessions, sessions);
+  assert.deepEqual(await parse({ cursorConnected: true }), local);
 });
 
-test('Grok 2.x applies the last Cursor sync to prompts, fallback starts and turn ends independently', async t => {
+test('Grok 2.x filters only tokens by turn end and keeps all prompts, fallback starts and replies', async t => {
   const { session, prompts } = unifiedFixture(t);
   session('same', [turn('covered', '10:01:00'), turn('new', '10:01:10')]);
   prompts('same', ['10:00:05', '10:01:00', '10:01:01']);
   session('crossing', [turn('crossing', '10:01:02')], { created: '10:01:00' });
   session('old', [turn('old', '10:00:40')]);
-  const result = await parse({ previousInfo: { cursorThroughMs: Date.parse(at('10:01:00')) } });
+  const { sessions } = await parse();
+  assert.equal(sessions.length, 3);
+  const previousInfo = { cursorThroughMs: Date.parse(at('10:01:00')) };
+  const result = await parse({ previousInfo });
   assert.deepEqual(result.buckets.map(b => b.inputTokens), [200]);
-  assert.deepEqual(result.sessions.map(s => [s.firstMessageAt, s.messageCount, s.userMessageCount]), [
-    [at('10:01:01.000'), 2, 1],
-    [at('10:01:02.000'), 1, 0],
-  ]);
+  assert.deepEqual(result.sessions, sessions);
+  assert.equal(result.info, undefined);
+  const billed = await parse({ previousInfo, cursorConnected: true });
+  assert.deepEqual(billed.buckets, []);
+  assert.deepEqual(billed.sessions, sessions);
+  assert.equal(billed.info, undefined);
 });
 
 test('Grok 2.x merges older and newer homes once, including prompts and turns without IDs', async t => {
@@ -618,6 +624,7 @@ test('Grok 2.x warns on totals without turns and never books inherited session t
   assert.deepEqual(buckets, []);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /1 个会话有已完成轮次但未读到用量.*missing，4 轮/);
+  assert.deepEqual((await parse({ cursorConnected: true })).warnings, warnings);
 });
 
 test('Grok 2.x isolates bad JSON in the default home and withholds the source for a broken extra home', async t => {
@@ -676,18 +683,46 @@ test('Grok 2.x distinguishes an inaccessible session from an absent child ledger
     }
   });
 
-test('Grok 2.x never includes a broken prompt line in warnings and preserves strict root state', async t => {
+test('Grok skips malformed prompt lines in either home and keeps valid prompts and 1.x usage', async t => {
   const { home, extra, session, prompts } = unifiedFixture(t);
   session('a', [turn('a', '10:00:10')]);
   const group = prompts('a', []);
-  writeFileSync(join(group, 'prompt_history.jsonl'), '{"prompt":"private-prompt"\n');
+  const legacy = join(group, 'old');
+  mkdirSync(legacy);
+  writeFileSync(join(legacy, 'summary.json'), JSON.stringify({ updated_at: at('09:00:00') }));
+  writeFileSync(join(legacy, 'usage.json'), JSON.stringify({ turns: [{ inputTokens: 12 }] }));
+  writeFileSync(join(group, 'prompt_history.jsonl'), [
+    '{"prompt":"private-prompt"',
+    JSON.stringify({ session_id: 'a', timestamp: at('10:00:04') }),
+    '{"prompt":',
+  ].join('\n'));
+  const local = await parse();
+  assert.equal(local.warnings, undefined);
+  assert.deepEqual(local.buckets.map(b => b.inputTokens), [12, 100]);
+  assert.ok(local.sessions.some(s => s.activeSeconds === 6 && s.userMessageCount === 1));
+  assert.doesNotMatch(JSON.stringify(local), /private-prompt/);
+  process.env.GROK_HOME = extra;
+  assert.deepEqual(await parse({ extraRoots: [home] }), local);
+});
+
+test('Grok reports an unreadable prompt file and withholds a failed extra home', async t => {
+  const { home, extra, session, prompts } = unifiedFixture(t);
+  session('a', [turn('a', '10:00:10')]);
+  const file = join(prompts('a', []), 'prompt_history.jsonl');
+  rmSync(file);
+  mkdirSync(file);
   const partial = await parse();
   assert.equal(partial.sessions[0].activeSeconds, 10);
-  assert.match(partial.warnings[0], /prompt_history.jsonl/);
-  assert.doesNotMatch(JSON.stringify(partial), /private-prompt/);
+  assert.deepEqual(partial.warnings, [`grok: cannot read ${file}`]);
   process.env.GROK_HOME = extra;
-  const failed = await parse({ extraRoots: [home] });
+  const failed = await parse({ extraRoots: [home], cursorConnected: true });
   assert.equal(failed.skipped, true);
   assert.deepEqual(failed.buckets, []);
-  assert.doesNotMatch(JSON.stringify(failed), /private-prompt/);
+  assert.deepEqual(failed.sessions, []);
+  assert.match(failed.warnings[0], /额外根目录读取失败.*prompt_history.jsonl/);
+  if (process.platform !== 'win32') {
+    rmSync(file, { recursive: true });
+    symlinkSync('missing', file);
+    assert.equal((await parse({ extraRoots: [home] })).skipped, true);
+  }
 });

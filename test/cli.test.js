@@ -482,7 +482,7 @@ test('status explains Cursor billing only for local Grok 2.x sessions on the cur
   };
   const config = { apiKey: 'vbu_test', apiUrl: 'http://127.0.0.1:1', extraRoots: { grok: [backup] } };
   writeFileSync(join(root, 'config.json'), JSON.stringify(config));
-  const note = /Grok 2\.x 的用量由 Cursor 账单计入/;
+  const note = /Grok 2\.x 的 Token 由 Cursor 账单计入/;
   const state = join(root, 'state.json');
   const parserMeta = { cursor: { account: 'fixture' } };
   writeFileSync(state, JSON.stringify({ parserMeta }));
@@ -492,7 +492,9 @@ test('status explains Cursor billing only for local Grok 2.x sessions on the cur
   assert.doesNotMatch(status(), note);
   mkdirSync(join(agents, 'new'));
   writeFileSync(join(agents, 'new', 'usage.json'), JSON.stringify({ turns: [{ inputTokens: 5 }] }));
-  assert.match(status(), /Grok  .*\n +Grok 2\.x 的用量由 Cursor 账单计入/);
+  const pending = status();
+  assert.match(pending, /Grok  .*尚未上传过数据\n +本机检测到数据/);
+  assert.match(pending, note);
   const signIn = sub => {
     const key = `header.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.sig`;
     writeFileSync(join(env.GROK_HOME, 'auth.json'), JSON.stringify({ 'cursor::session': { key } }));
@@ -502,10 +504,12 @@ test('status explains Cursor billing only for local Grok 2.x sessions on the cur
   assert.doesNotMatch(local, note);
   assert.doesNotMatch(local, /private-grok|header\./);
   signIn('auth0|fixture');
+  const sessions = { 'grok|fixture': 'hash' };
+  writeFileSync(state, JSON.stringify({ parserMeta, sessions }));
   const covered = status();
-  assert.match(covered, note);
+  assert.match(covered, /Grok  .*已上传 0 buckets \/ 1 sessions\n +Grok 2\.x 的 Token 由 Cursor 账单计入/);
   parserMeta.grok = { cursorThroughMs: Date.now() };
-  writeFileSync(state, JSON.stringify({ parserMeta }));
+  writeFileSync(state, JSON.stringify({ parserMeta, sessions }));
   assert.equal(status(), covered);
   const route = join(env.GROK_HOME, 'xai-subscription-route.json');
   writeFileSync(route, '');
