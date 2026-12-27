@@ -25,7 +25,8 @@ import { findCodexDataDirs } from './tools.js';
 import { success, failure, warn, arrow, link, dim, liveStatus } from './output.js';
 import { beginSyncRecord, syncFailureFromError, windowSummary } from './sync-history.js';
 import {
-  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts, windowKey,
+  commitWindow, deferWindowSources, guardSource, isRetainedHistory, planWindows, readWindowSettings, receipts,
+  windowKey, windowsToGrow,
 } from './window-guard.js';
 import { buildBatches } from './window-guard-batches.js';
 import { splitBucketKey } from './cut-start.js';
@@ -506,6 +507,8 @@ async function runSyncPasses({
   // Only keep pairs of upload keys, once per window. A live-only collector
   // could have included the archived call in the original model's total.
   const archiveMoves = new Map();
+  // Half hour -> the names its Codex group calls go up under (commitWindow()).
+  const codexGroupNames = new Map();
   const ledger = createMagpieContext({
     startAt: config.magpieStartAt,
     tierCuts: guard?.tierCuts,
@@ -518,6 +521,13 @@ async function runSyncPasses({
       if (from === to) return;
       if (!archiveMoves.has(from)) archiveMoves.set(from, new Set());
       archiveMoves.get(from).add(to);
+    },
+    growFirst(entries, renamed) {
+      const grow = windowsToGrow('codex', aggregateToBuckets(entries.map(entry => ({
+        ...entry, hostname: host, project: uploadProject ? bucketProject(entry.project) : 'unknown',
+      }))), state, host);
+      for (const time of renamed) codexGroupNames.set(time, grow.has(time) ? 'uploaded' : 'ledger');
+      return grow;
     },
     onPossible() {
       const startAt = chooseMagpieStartAt(state, { daemonInstalled: daemonInstalled(), surface });
@@ -1281,7 +1291,8 @@ async function runSyncPasses({
             const decision = confirmed?.get(unit.key) ?? { status: 'held', code: 'invalid_receipt' };
             const retained = isRetainedHistory(decision);
             noteWindow(unit, retained ? { status: 'retainedHistory' } : decision);
-            if (commitWindow(state, unit, decision)) batchStateChanged = true;
+            const names = unit.source === 'codex' ? codexGroupNames.get(unit.time) : undefined;
+            if (commitWindow(state, unit, decision, names)) batchStateChanged = true;
             if (decision.status === 'accepted' || retained) markCommitted('w:' + unit.key);
           }
         }

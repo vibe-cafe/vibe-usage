@@ -20,6 +20,7 @@ import {
 import {
   addModelTimeSpan,
   aggregateToBuckets,
+  isMagpieGroup,
   modelTimeFields,
   replySpan,
   restoreModelTime,
@@ -37,6 +38,8 @@ import {
   CODEX_PARSER_ALGORITHM_VERSION,
   codexCacheEnabled,
   fileSignature,
+  hasGroupOnlyCalls,
+  hasNativeGroup,
   loadCodexFileCache,
   loadCodexFileTail,
   loadCodexManifest,
@@ -858,7 +861,7 @@ function manifestRecord(cache, signature, src, boundaryParent, filePath, withDig
  * contain a complete native-only v9 result, as in olderEntryFor().
  */
 function manifestRecordUsable(record, signature, cacheOptions, ultrafastStartMs, { group = false } = {}) {
-  if (!record || !signatureMatches(record.signature, signature)) return false;
+  if (!record || !signatureMatches(record.signature, signature) || hasNativeGroup(record.result)) return false;
   if (record.src === CODEX_PARSER_ALGORITHM_VERSION) {
     return !!record.result || (!group && !!record.header && !!record.index);
   }
@@ -1310,10 +1313,14 @@ async function parseSessionFile(filePath, snapshotSize, fm, boundary, {
         cachedInputTokens: cachedInput,
         reasoningOutputTokens: reasoningOutput,
       };
-      if (fm.modelProvider === 'magpie') {
+      const viaMagpie = fm.modelProvider === 'magpie';
+      if (viaMagpie || isMagpieGroup(rawModel)) {
+        // With a ChatGPT sign-in Magpie only redirects Codex's base URL, and
+        // the session keeps `openai` (or a switcher's id) as its provider. Only
+        // the group name tells such a call from a native one (#315).
         // Keep raw attribution in both summary and append caches. The cut and
         // ledger are evaluated only after all cached/raw results are assembled.
-        magpieEntries.push({ ...entry, magpie: { responseId: payload.response_id,
+        magpieEntries.push({ ...entry, magpie: { ...(viaMagpie ? {} : { groupOnly: true }), responseId: payload.response_id,
           rawModel, toolTier: isUltrafast || model !== rawModel ? effectiveTier : null,
           counts: [usage.input_tokens || 0, usage.output_tokens || 0, cachedInput] } });
       } else if (isUltrafast && model !== 'unknown') ultrafastEntries.push(entry);
@@ -1510,7 +1517,7 @@ function unresolvedReplay(project, result) {
     activityStarts: (session?.activity || []).map(([start]) => start) };
 }
 
-async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
+async function mergeFileResults(results, magpie, ultrafastStartMs = null, cindyBuckets = []) {
   const entries = [];
   const magpieEntries = [];
   const sessions = [];
@@ -1526,7 +1533,13 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     reasoningOutputTokens: bucket.reasoningOutputTokens,
   });
   for (const result of results) {
-    for (const entry of result.magpieEntries || []) magpieEntries.push(entry);
+    for (const entry of result.magpieEntries || []) {
+      // A group call in a session that does not name Magpie keeps the name it
+      // has as a native call, for as long as nothing tells which model answered.
+      const { groupOnly, toolTier } = entry.magpie;
+      magpieEntries.push(groupOnly && toolTier === CODEX_ULTRAFAST_TIER ? { ...entry,
+        model: codexUltrafastModel(entry.model, roundToHalfHour(entry.timestamp).toISOString(), ultrafastStartMs) } : entry);
+    }
     for (const bucket of result.buckets || []) entries.push(toEntry(bucket, bucket.model));
     // Before the cut the name is unchanged, so these tokens sum into the plain
     // model's bucket exactly as they did when the parser never told them apart.
@@ -1535,7 +1548,9 @@ async function mergeFileResults(results, magpie, ultrafastStartMs = null) {
     }
     for (const session of result.sessions || []) sessions.push(session);
   }
-  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs) : magpieEntries;
+  // Cindy's rows join later (parse()), in the same half hours of the upload.
+  const others = [...entries, ...cindyBuckets.map(bucket => ({ ...bucket, timestamp: new Date(bucket.bucketStart) }))];
+  const attributed = magpie ? await magpie.attribute(magpieEntries, 'codex', ultrafastStartMs, others) : magpieEntries;
   for (const entry of attributed) entries.push(entry);
   return { buckets: aggregateToBuckets(entries), sessions };
 }
@@ -1627,13 +1642,19 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   if (!codexCacheEnabled()) return;
   const next = new Map([...manifests.keys()].map(codexHome => [codexHome, new Map()]));
   const currentSignatures = new Map(files.filter(file => !file.members).map(file => [file.filePath, file.signature]));
+  const dropped = new Set();
   for (const file of files) {
     const records = next.get(file.codexHome);
     if (!records) continue;
     const previous = manifests.get(file.codexHome).get(file.filePath);
     const recordableSource = file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION
       || (file.cacheSource != null && olderEntryRecordable(file.cacheSource));
-    const usable = !!file.cache && recordableSource && (file.cache.result
+    // Older collectors read this manifest too, and not what is kept from them
+    // (hasGroupOnlyCalls()). A record of theirs for such a rollout stays theirs.
+    // One that does not count its group calls, from a run that got no further or
+    // from before a fork lost its parent, would stop our lookup on every run.
+    const ownOnly = hasGroupOnlyCalls(file.cache?.result);
+    const usable = !!file.cache && recordableSource && !ownOnly && (file.cache.result
       || (!file.members && file.cacheSource === CODEX_PARSER_ALGORITHM_VERSION && file.cache.header && file.cache.index));
     // A group's state has more than one key (stateSignatures(): its current
     // one and those of the earlier format).
@@ -1663,6 +1684,9 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
       }
       records.set(file.filePath, manifestRecord(cache, signature, file.cacheSource, boundaryParent ?? undefined,
         file.filePath, parentIds.has(cache.header?.sessionId), entrySignature));
+    } else if (previous && ownOnly && !hasNativeGroup(previous.result)) {
+      manifests.get(file.codexHome).delete(file.filePath);
+      dropped.add(file.codexHome);
     } else if (previous) {
       records.set(file.filePath, previous);
     }
@@ -1670,7 +1694,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   for (const [codexHome, records] of next) {
     const previous = manifests.get(codexHome);
     if (!complete) for (const [path, record] of previous) if (!records.has(path)) records.set(path, record);
-    let changed = records.size !== previous.size;
+    let changed = dropped.has(codexHome) || records.size !== previous.size;
     if (!changed) {
       for (const [path, record] of records) {
         if (!sameManifestRecord(record, previous.get(path))) { changed = true; break; }
@@ -1680,7 +1704,7 @@ function writeCodexManifests(manifests, files, complete, parentIds = new Set()) 
   }
 }
 
-async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded } = {}, discovery) {
+async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexUltrafastStartAt, codexGuarded, cindyBuckets } = {}, discovery) {
   // null: this machine has no Ultrafast cut, every window keeps the merged format.
   const ultrafastStartMs = codexUltrafastStartMs(codexUltrafastStartAt);
   let extraCodexHomePath = null;
@@ -2426,7 +2450,7 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   for (const id of duplicateIds) if (groups.has(id)) files.push(groups.get(id));
   // In the order one pass over every file produces them.
   const results = files.filter(file => resultByFile.has(file)).map(file => resultByFile.get(file));
-  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs), cache: cacheStats };
+  const merged = { ...await mergeFileResults(results, magpie, ultrafastStartMs, cindyBuckets), cache: cacheStats };
   if (unresolvedReplays.size) merged.unresolvedReplays = [...unresolvedReplays.values()];
   try {
     writeCodexManifests(manifests, files, pendingPaths.size === 0, referencedParentIds);
@@ -2463,6 +2487,6 @@ function sameRequestUsage(left, right) {
 }
 
 export async function parse(options = {}) {
-  const nativeResult = await parseNativeCodex(options);
-  return mergeCindyHarnessUsage(nativeResult, readCindyHarnessUsage('codex'));
+  const cindy = readCindyHarnessUsage('codex');
+  return mergeCindyHarnessUsage(await parseNativeCodex({ ...options, cindyBuckets: cindy.buckets }), cindy);
 }

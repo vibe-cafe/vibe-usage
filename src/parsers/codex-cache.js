@@ -11,6 +11,7 @@ import {
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isMagpieGroup } from './aggregate.js';
 
 // Parser caches are disposable derived data. Keep their schema/version fully
 // separate from ~/.vibe-usage/state.json, whose hashes are the authoritative
@@ -216,6 +217,30 @@ function magpieThroughMs({ header, result }) {
   return latest;
 }
 
+// Through 0.15.23 only the session's provider told a Magpie call from a native
+// one. A session that does not name Magpie (codex.js, #315) had its `group/...`
+// calls summed as native usage, without the response ids that name the model.
+// Both rules below follow from keeping algorithm version 10 for that change, so
+// that only the rollouts with such calls are read again:
+//
+//   - A summary or tail with a group in its native buckets is one of theirs.
+//     It is not taken; the header and index next to it are.
+//   - A summary or tail with such calls kept apart is not put where those
+//     versions look. One that is still running would continue it with native
+//     buckets, and upload one half hour under two sets of names, which the
+//     server refuses: usage stays off it for good. These rollouts have files of
+//     their own (`.magpie.json`) and no record in the shared manifest.
+export function hasNativeGroup(result) {
+  const inGroup = bucket => isMagpieGroup(bucket.model);
+  return !!result && ((result.buckets || []).some(inGroup) || (result.ultrafastBuckets || []).some(inGroup));
+}
+
+export function hasGroupOnlyCalls(result) {
+  return !!result?.magpieEntries?.some(entry => entry.magpie?.groupOnly);
+}
+
+const ownFile = path => path.replace(/\.json$/, '.magpie.json');
+
 /**
  * This version's own summary for a rollout. With a signature (or several, see
  * signatureMatches()), only the entry for exactly that file state; without
@@ -225,9 +250,16 @@ function magpieThroughMs({ header, result }) {
  */
 export function loadCodexFileCache(codexHome, filePath, signature) {
   if (!codexCacheEnabled()) return null;
-  const own = readSummary(entryPath(codexHome, filePath), filePath,
-    version => version === CODEX_PARSER_ALGORITHM_VERSION);
-  return own && (!signature || signatureMatches(own.signature, signature)) ? own : null;
+  const read = path => {
+    const entry = readSummary(path, filePath, version => version === CODEX_PARSER_ALGORITHM_VERSION);
+    return entry && (!signature || signatureMatches(entry.signature, signature)) ? entry : null;
+  };
+  const path = entryPath(codexHome, filePath);
+  // Where a rollout has both, its own is the later one (saveCodexFileCache()).
+  const own = read(ownFile(path));
+  if (own) return own;
+  const shared = read(path);
+  return hasNativeGroup(shared?.result) ? { ...shared, result: null } : shared;
 }
 
 /**
@@ -258,7 +290,8 @@ export function loadOlderCodexFileCache(codexHome, filePath, signature, { magpie
     const parts = partsAccepted(entry.algorithmVersion);
     found ??= { signature: entry.signature, entry: null, header: null, index: null, copyOf: null };
     if (!found.entry && summaryAccepted(entry.algorithmVersion)
-      && Array.isArray(entry.result?.magpieEntries) && entry.result.magpieEntries.length === 0) {
+      && Array.isArray(entry.result?.magpieEntries) && entry.result.magpieEntries.length === 0
+      && !hasNativeGroup(entry.result)) {
       found.entry = entry;
     }
     if (parts) {
@@ -282,7 +315,9 @@ export function saveCodexFileCache(codexHome, filePath, signature, data) {
   if (!codexCacheEnabled()) return;
   const dir = codexCacheDir(codexHome);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = entryPath(codexHome, filePath);
+  const shared = entryPath(codexHome, filePath);
+  const own = hasGroupOnlyCalls(data.result);
+  const path = own ? ownFile(shared) : shared;
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = {
     schemaVersion: CODEX_CACHE_SCHEMA_VERSION,
@@ -294,6 +329,8 @@ export function saveCodexFileCache(codexHome, filePath, signature, data) {
   try {
     writeFileSync(tempPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
     renameSync(tempPath, path);
+    // A fork whose parent is back no longer counts the parent's group calls.
+    if (!own && data.result) rmSync(ownFile(shared), { force: true });
   } finally {
     // A killed writer can leave a unique temp file; a normal failed writer
     // should not. rmSync is safe here because the target is this call's exact,
@@ -304,23 +341,21 @@ export function saveCodexFileCache(codexHome, filePath, signature, data) {
 
 export function loadCodexFileTail(codexHome, filePath) {
   if (!codexCacheEnabled()) return null;
-  const path = tailPath(codexHome, filePath);
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'));
-    if (parsed.schemaVersion !== CODEX_CACHE_SCHEMA_VERSION) return null;
-    if (parsed.algorithmVersion !== CODEX_PARSER_ALGORITHM_VERSION) return null;
-    if (parsed.filePath !== filePath || !parsed.signature || !parsed.tail) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+  const read = path => {
+    const parsed = readSummary(path, filePath, version => version === CODEX_PARSER_ALGORITHM_VERSION);
+    return parsed?.signature && parsed.tail && !hasNativeGroup(parsed.tail) ? parsed : null;
+  };
+  const shared = tailPath(codexHome, filePath);
+  // Our own first: a shared one next to it is from before the first such call.
+  return read(ownFile(shared)) ?? read(shared);
 }
 
 export function saveCodexFileTail(codexHome, filePath, signature, tail) {
   if (!codexCacheEnabled() || !tail) return;
   const dir = codexCacheDir(codexHome);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = tailPath(codexHome, filePath);
+  const shared = tailPath(codexHome, filePath);
+  const path = hasGroupOnlyCalls(tail) ? ownFile(shared) : shared;
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = {
     schemaVersion: CODEX_CACHE_SCHEMA_VERSION,
@@ -430,6 +465,8 @@ export function olderEntryRecordable(version) {
 /** Removes this version's entry only; an older collector's files are not ours to delete. */
 export function removeCodexFileCache(codexHome, filePath) {
   if (!codexCacheEnabled()) return;
-  rmSync(entryPath(codexHome, filePath), { force: true });
-  rmSync(tailPath(codexHome, filePath), { force: true });
+  for (const path of [entryPath(codexHome, filePath), tailPath(codexHome, filePath)]) {
+    rmSync(path, { force: true });
+    rmSync(ownFile(path), { force: true });
+  }
 }
