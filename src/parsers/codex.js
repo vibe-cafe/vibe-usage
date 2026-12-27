@@ -929,12 +929,12 @@ const BACKLOG_SHARE = 2 / 3;
 
 // Sessions with a plain rollout modified this recently are read first, the
 // last day's before the last three days' (see the passes in
-// parseCodexHomes()), so today's usage is uploaded by the first sync even when
-// the whole history has to be read again. One window of three days was not
-// enough: 43 GB written in it left nothing of the budget for the day itself
-// (2026-12-27). A compressed rollout does not count: Codex writes it when it
-// compresses an old conversation, so its mtime is that day, not the
-// conversation's.
+// parseCodexHomes()), so today's usage, as far as one budget goes, is uploaded
+// by the first sync even when the whole history has to be read again. One
+// window of three days was not enough: 43 GB written in it left nothing of the
+// budget for the day itself (2026-12-27). A compressed rollout does not count:
+// Codex writes it when it compresses an old conversation, so its mtime is that
+// day, not the conversation's.
 const RECENT_WINDOWS_MS = [1, 3].map(days => days * 24 * 60 * 60 * 1000);
 // Codex Desktop's MIN_ROLLOUT_AGE. A .zst written today can only contain
 // calls from a rollout that was already idle for a week.
@@ -1949,16 +1949,15 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // so history cannot hold them up. Passes 3 and 4 do the same for the last
   // three days (RECENT_WINDOWS_MS). Pass 5 reads the rest, newest sessions
   // first (a parent with its newest fork or sub-agent). A window needs passes of
-  // its own, not just a place in the order: within a pass every rollout is
-  // indexed before the first usage is read. Without all this, a cache that had
-  // to be rebuilt -- on the
-  // maintainer's Mac after the reboot of 2026-11-25, or any cold start: 26,299
-  // rollouts in three homes, headers read in 15 s -- spent the rest of every
-  // run indexing history in directory order, and the first run ended with none
-  // of them done and nothing to upload. Nothing a pass computes
-  // depends on the order: results are assembled in the order one pass over
-  // every file would produce them, so a history read over many runs ends with
-  // exactly the output of one uninterrupted run.
+  // its own, not just a place in the order: a pass builds every replay index it
+  // needs before its usage phase. Without all this, a cache that had to be
+  // rebuilt -- on the maintainer's Mac after the reboot of 2026-11-25, or any
+  // cold start: 26,299 rollouts in three homes, headers read in 15 s -- spent
+  // the rest of every run indexing history in directory order, and the first
+  // run ended with none of them done and nothing to upload. Nothing a pass
+  // computes depends on the order: results are assembled in the order one pass
+  // over every file would produce them, so a history read over many runs ends
+  // with exactly the output of one uninterrupted run.
   const sessionKey = file => file.header?.sessionId || `\u0000${file.filePath}`;
   const involvesCompressed = file => file.compressed || !!file.members?.some(member => member.compressed);
   const now = Date.now();
@@ -1966,9 +1965,10 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
   // `limited`: compressed reads only within BACKLOG_SHARE. Not in passes 2 and
   // 4: what they read is for the conversations in use. `usage`: whose own usage
   // a pass may read. Passes 2 and 4 build a parent's replay index (and merge
-  // its copies) for its forks, but leave the parent's own usage to a later one:
-  // read between two forks of it, a large compressed parent could use up the
-  // budget the second fork was waiting for (cross-review round 3).
+  // its copies, which gives its usage without another read) for its forks, but
+  // leave the usage of a parent with one file to a later one: read between two
+  // forks of it, a large compressed parent could use up the budget the second
+  // fork was waiting for (cross-review round 3).
   const passes = [
     ...recent.flatMap((keys, i) => [
       { mayRead: item => keys.has(sessionKey(item)) && !involvesCompressed(item), limited: false },
@@ -2086,7 +2086,8 @@ async function parseCodexHomes({ codexExtraHome, extraRoots = [], magpie, codexU
 
   for (const { mayRead, usage = mayRead, limited } of passes) {
     const first = mayRead === passes[0].mayRead;
-    // A pass that left nothing for later is the last: a warm sync makes one.
+    // A pass that left nothing for later is the last: a warm sync makes one,
+    // unless the audit picked an old conversation.
     if (pendingPhase !== null || pendingPaths.size > 0 || pendingIds.size > 0) {
       pendingPaths = new Set();
       pendingIds = new Set();
