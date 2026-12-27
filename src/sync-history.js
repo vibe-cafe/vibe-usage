@@ -216,6 +216,7 @@ export function beginSyncRecord({ surface: defaultSurface = 'cli', now = () => D
   };
 
   return {
+    startedMs,
     uploaded: entry.uploaded,
 
     /**

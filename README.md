@@ -92,7 +92,7 @@ Quota results are never uploaded or added to incremental sync state. Credential-
 | CodeArts Agent (CodeArts Doer for Coding) | The embedded agent kernel's WAL SQLite store at `~/.codeartsdoer/codearts-data/opencode.db` (fixture/relocation override: `VIBE_USAGE_CODEARTS_AGENT_DIRS`, whose entries may be the database, `codearts-data`, or its `.codeartsdoer` parent). Reads only allow-listed identity/timing/model/project/token fields from `message` joined to `session`; prompt text, tool payloads, errors, costs, credentials and account/quota data are never selected. Input, output, cache reads and reasoning are separate counters; an untyped cache write is priced as the cheaper 5m cache-creation bucket rather than folded into input, since the store gives no per-TTL breakdown to price it more precisely. Child-agent calls keep contributing token usage, while their injected user messages fold into the top-level logical session instead of inflating human prompt/session counts. Copied stores deduplicate by session + message id, and lock/read failures use a disposable WAL snapshot or preserve prior incremental state. |
 | Codex CLI | `$CODEX_HOME/sessions/` and `$CODEX_HOME/archived_sessions/` (default `~/.codex`), plus an optional temporary `--extra-codex-home`, legacy `codexExtraHome`, or explicitly added Codex/Multica roots; conversations Codex Desktop compressed after 7 days (`.jsonl.zst`) are read too, which needs Node 22.15 or later (the desktop apps bundle it); a versioned local index avoids re-reading unchanged rollouts and reads only safe append tails for ordinary sessions, same-session continuation files are combined without counting exact live/archive/cross-root copies twice, and fork/sub-agent replay remains excluded |
 | Cola | `~/.cola/sessions/<scope>/*.jsonl` (or `$COLA_DATA_DIR/sessions/`), verified with Cola 1.4.4. Reads assistant token usage and session timing through the shared Pi reader; cache writes join input, cache reads remain separate, and reasoning is split from output. Copied transcripts with new session headers are deduplicated using the original record metadata and attributed to the earliest available session copy. Project names come from `cwd`, never channel/scope names. |
-| Grok | Grok 2.x usage comes from local sessions or the [Cursor bill](#grok-and-cursor-billing), depending on the accounts. Grok 1.x and earlier always use local sessions. |
+| Grok | Grok 2.x usage comes from local sessions or the [Cursor bill](#grok-and-cursor-billing), depending on the billing route and accounts. Grok 1.x and earlier always use local sessions. |
 | GitHub Copilot CLI | `~/.copilot/session-state/*/events.jsonl` |
 | CraftAgent | `~/.craft-agent/workspaces/*/sessions/*/.pi-sessions/*.jsonl`; honors `$CRAFT_AGENT_DIR` / `$CRAFTAGENT_DIR`; cache writes are included in input usage |
 | Cursor | the Vibe Usage sign-in (`login cursor`), else Cursor's existing token in `state.vscdb`. Sync reads the dashboard CSV for legacy subscriptions and Billing V2 for unified subscriptions discovered through an unusable CSV. The web events API is the fallback. Cloud buckets use the shared `cursor-cloud` hostname. `status` shows the account and latest event. |
@@ -126,21 +126,24 @@ Quota results are never uploaded or added to incremental sync state. Credential-
 
 ### Grok and Cursor billing
 
-[xAI includes unified Grok Build usage on the Cursor bill](https://docs.grok.com/x-subscription/usage-limits).
-That bill covers one account. If you use a different account for Grok, its usage is missing from that bill.
+[xAI includes unified Grok Build usage on the Cursor bill](https://docs.grok.com/x-subscription/usage-limits). Vibe reads one Cursor account. The default Grok Home (`$GROK_HOME`, usually `~/.grok`) determines how Vibe counts Grok 2.x across all added homes.
 
-- **No Cursor connection on this machine.** Vibe reads local Grok 2.x sessions.
-- **Different accounts.** When Vibe can identify both accounts and they differ, it also reads Grok 2.x locally.
-- **Same or unknown accounts with Cursor connected.** Vibe skips local 2.x tokens and sessions to avoid double counting, even if Cursor sync fails temporarily. Cursor can fill the gap later. `status` shows the billing note beside Grok only when this rule applies and a local 2.x ledger exists.
+- **Use your SuperGrok** sends inference through xAI's chat proxy. If `xai-subscription-route.json` exists in the default home, Vibe reads local usage. It checks only the file's presence and skips account comparison.
+- **No Cursor connection or two different known accounts** also means Vibe reads local usage.
+- **Cursor connected with matching or unknown accounts** means Vibe skips local 2.x tokens and sessions, even during a temporary Cursor outage. When a local 2.x ledger exists, `status` shows the Cursor billing note beside Grok.
 
-A Cursor connection can be a Vibe Usage sign-in (even expired), an editor token (even encrypted), or a previously synced Cursor account for the current upload target.
-Only with that connection and a 2.x session directory does Vibe check `$GROK_HOME/auth.json` (default `~/.grok/auth.json`).
-It compares the Grok user ID with the first ID it can identify from the app or CLI sign-in, the editor token, then the saved Cursor account.
-This check runs locally without requests and never logs, saves or uploads the tokens or IDs. The default Grok account applies to every added home.
+A Vibe Usage sign-in (even expired), an editor token (even encrypted), or a Cursor account previously synced to this upload target counts as a connection. Only with a connection and a 2.x session directory does Vibe compare the Grok user ID in `auth.json` with the Cursor account. The desktop app's supplied sign-in takes priority. Without it, Vibe uses the app's last synced account for seven days, then checks the CLI sign-in, editor token and saved account in order. The comparison runs locally without requests and never logs, saves or uploads tokens or IDs.
 
-**Local files.** Vibe counts each turn once across forks and copies of `agent-host/sessions/<id>/usage.json`, uses the first workspace in `meta.json`, and reads prompt times from `sessions/<encoded-cwd>/prompt_history.jsonl`. Prompt text is never saved or uploaded. Grok 1.x and earlier use `sessions/<encoded-cwd>/<id>/updates.jsonl` or the adjacent `usage.json`. Only this older layout uses the parser cache.
+**Switching billing routes.** When a sync relies on Cursor, Vibe saves the sync start time locally as soon as Grok finishes uploading, or immediately if Grok has nothing to send. Cursor retries failed uploads independently. On returning to local reads, Vibe counts only 2.x turns that ended after that time and prompts sent after it. Local syncs keep that time unchanged. Without a saved time, Vibe reads all local history. A reset or a change of upload target clears the saved time.
 
-**Known limits.** Local turns do not identify the paying account. Switching either Grok or Cursor accounts can double-count or miss usage from before the switch. Connecting Cursor later or only on another machine can duplicate usage already counted locally. When Vibe relies on the Cursor bill, it misses calls billed separately through a personal API key or custom model.
+**Local files.** Vibe counts each turn once across forks and copies of `agent-host/sessions/<id>/usage.json` and uses the first workspace in `meta.json`. It reads prompt times from `sessions/<encoded-cwd>/prompt_history.jsonl` starting at the 2.x session's creation time, so resuming a 1.x session keeps its earlier prompts counted once. Prompt text is never saved or uploaded. Grok 1.x and earlier always use `sessions/<encoded-cwd>/<id>/updates.jsonl` or the adjacent `usage.json`. Only this older layout uses the parser cache.
+
+**Known limits**
+
+- Local turns lack a billing account. Switching accounts can duplicate or miss usage between the last sync that relied on Cursor and the switch back. If a Cursor upload fails and you switch accounts before the retry, some usage may be missed.
+- Connecting Cursor after local reads, or only on another machine, counts overlapping usage twice.
+- Relying on the Cursor bill misses calls billed separately through a personal API key or a custom model.
+- Signing out locally after syncing Cursor leaves the saved account in effect. Signing back in lets Cursor fill the gap.
 
 ### Kiro upgrades and IDE credits
 

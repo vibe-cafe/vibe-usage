@@ -24,6 +24,7 @@ function seed() {
   saveState({
     buckets: { 'codex|m|p|persisted-host|t': 'hash' },
     sessions: { 'codex|s1': 'hash2' },
+    parserMeta: { grok: { cursorThroughMs: Date.now() } },
   });
 }
 

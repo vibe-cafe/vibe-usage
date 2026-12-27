@@ -471,7 +471,7 @@ const turn = (turnId, time, fields = {}) => ({
 test('Grok 2.x uses each end time and only matching prompt timestamps, including headless prompts', async t => {
   const { session, prompts } = unifiedFixture(t);
   session('a', [turn('first', '10:15:52'), turn('second', '10:48:09', { turnNumber: 2 })],
-    { paths: ['/work/first/', '/work/ignored'] });
+    { created: '10:15:41.944', paths: ['/work/first/', '/work/ignored'] });
   prompts('a', ['10:15:41.944661', '10:48:00']);
   const result = await parse();
   assert.deepEqual(result.buckets.map(b => [b.project, b.model, b.bucketStart, b.inputTokens]), [
@@ -530,6 +530,40 @@ test('Grok 2.x resumes a 1.x session with disjoint usage and one timeline', asyn
   assert.equal(sessions[0].messageCount, 4);
   assert.equal(sessions[0].durationSeconds, 250);
   assert.equal(sessions[0].activeSeconds, 15);
+});
+
+test('Grok 2.x ignores 1.x prompts in the shared history of a resumed session', async t => {
+  const { session, prompts } = unifiedFixture(t);
+  const legacy = join(prompts('same', ['10:01:00', '10:05:00']), 'same');
+  mkdirSync(legacy);
+  writeFileSync(join(legacy, 'summary.json'), JSON.stringify({ current_model_id: 'legacy' }));
+  writeFileSync(join(legacy, 'updates.jsonl'), [
+    { timestamp: at('10:01:00'), params: { update: { sessionUpdate: 'user_message_chunk' } } },
+    { timestamp: at('10:01:05'), params: { update: { sessionUpdate: 'turn_completed', usage: { inputTokens: 12 } } } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  writeFileSync(join(legacy, 'events.jsonl'), JSON.stringify({ type: 'turn_started', ts: at('10:01:00') }));
+  session('same', [turn('new', '10:05:10')], { created: '10:05:00' });
+  const { buckets, sessions } = await parse();
+  assert.deepEqual(buckets.map(b => b.inputTokens), [12, 100]);
+  assert.deepEqual(sessions.map(s => [s.userMessageCount, s.messageCount, s.activeSeconds]), [[2, 4, 15]]);
+
+  const local = await parse({ previousInfo: { cursorThroughMs: Date.parse(at('10:05:10')) } });
+  assert.deepEqual(local.buckets.map(b => b.inputTokens), [12]);
+  assert.deepEqual(local.sessions.map(s => [s.userMessageCount, s.messageCount, s.activeSeconds]), [[1, 2, 5]]);
+});
+
+test('Grok 2.x applies the last Cursor sync to prompts, fallback starts and turn ends independently', async t => {
+  const { session, prompts } = unifiedFixture(t);
+  session('same', [turn('covered', '10:01:00'), turn('new', '10:01:10')]);
+  prompts('same', ['10:00:05', '10:01:00', '10:01:01']);
+  session('crossing', [turn('crossing', '10:01:02')], { created: '10:01:00' });
+  session('old', [turn('old', '10:00:40')]);
+  const result = await parse({ previousInfo: { cursorThroughMs: Date.parse(at('10:01:00')) } });
+  assert.deepEqual(result.buckets.map(b => b.inputTokens), [200]);
+  assert.deepEqual(result.sessions.map(s => [s.firstMessageAt, s.messageCount, s.userMessageCount]), [
+    [at('10:01:01.000'), 2, 1],
+    [at('10:01:02.000'), 1, 0],
+  ]);
 });
 
 test('Grok 2.x merges older and newer homes once, including prompts and turns without IDs', async t => {

@@ -502,6 +502,15 @@ test('status explains Cursor billing only for local Grok 2.x sessions on the cur
   assert.doesNotMatch(local, note);
   assert.doesNotMatch(local, /private-grok|header\./);
   signIn('auth0|fixture');
+  const covered = status();
+  assert.match(covered, note);
+  parserMeta.grok = { cursorThroughMs: Date.now() };
+  writeFileSync(state, JSON.stringify({ parserMeta }));
+  assert.equal(status(), covered);
+  const route = join(env.GROK_HOME, 'xai-subscription-route.json');
+  writeFileSync(route, '');
+  assert.doesNotMatch(status(), note);
+  rmSync(route);
   assert.match(status(), note);
   const identity = { apiUrl: config.apiUrl, keyFingerprint: 'another-target' };
   writeFileSync(state, JSON.stringify({ parserMeta, identity }));

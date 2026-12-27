@@ -113,23 +113,28 @@ function tokenUserId(token) {
 }
 
 // Cursor can backfill a gap even after a failed read or expired sign-in.
-// Count Grok 2.x locally only when disconnected or the accounts differ.
 export function cursorCoversGrok(previousInfo, extraRoots, options) {
   if (!hasGrokAgentSessions(extraRoots, options)) return false;
-  const account = previousInfo?.account;
+  // SuperGrok uses xAI's chat proxy. The default home decides for all copies.
+  const home = dirname(getGrokSessionsDir());
+  if (existsSync(join(home, 'xai-subscription-route.json'))) return false;
+
   const login = resolveCursorLogin();
+  const app = login?.kind !== 'provided' && recentAppRecord(previousInfo);
+  const account = app?.account ?? previousInfo?.account;
   let editorToken;
   if (!account && !login) {
     editorToken = localCursorToken();
     if (!editorToken) return false;
   }
 
-  // The default home decides for all copies, including added homes.
-  const auth = readJsonSafe(join(dirname(getGrokSessionsDir()), 'auth.json'));
+  const auth = readJsonSafe(join(home, 'auth.json'));
   const grokId = tokenUserId(auth?.['cursor::session']?.key);
   if (!grokId) return true;
-  const cursorId = login?.credential?.userId ?? tokenUserId(editorToken ?? localCursorToken());
-  if (cursorId) return cursorId === grokId;
+  if (!app) {
+    const cursorId = login?.credential?.userId ?? tokenUserId(editorToken ?? localCursorToken());
+    if (cursorId) return cursorId === grokId;
+  }
 
   // Only state stores a masked label. Ignore the sign-in provider on both sides.
   const saved = typeof account === 'string' && account.split('|').pop().trim();

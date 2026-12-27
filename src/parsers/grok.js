@@ -482,12 +482,14 @@ async function readPromptTimes(path, sessions) {
     const session = sessions.get(row?.session_id);
     if (!session) return;
     const time = toDate(row.timestamp);
-    if (time) session.prompts.add(time.getTime());
+    // A resumed 1.x session shares this file with its 2.x continuation.
+    if (!time || (Number.isFinite(session.createdAtMs) && time < session.createdAtMs)) return;
+    session.prompts.add(time.getTime());
   });
   return !input.failed;
 }
 
-function emitAgentSessions(sessions, entries, events, unreadSessions) {
+function emitAgentSessions(sessions, entries, events, unreadSessions, cursorThroughMs) {
   // A fork keeps its parent's turn IDs. Let the oldest session claim them
   // before splitting models, independent of home and directory order.
   const ordered = [...sessions.values()].sort((a, b) =>
@@ -498,12 +500,13 @@ function emitAgentSessions(sessions, entries, events, unreadSessions) {
     const identity = { source: SOURCE, sessionId, project };
     if (!prompts.size && turns.length && Number.isFinite(createdAtMs)) prompts.add(createdAtMs);
     for (const ms of prompts) {
+      if (ms <= cursorThroughMs) continue;
       events.push({ ...identity, timestamp: new Date(ms), role: 'user' });
     }
     const usage = [];
     for (const turn of turns) {
       const timestamp = toDate(turn?.endedAt);
-      if (!timestamp) continue;
+      if (!timestamp || timestamp <= cursorThroughMs) continue;
       const id = typeof turn.turnId === 'string' ? turn.turnId : '';
       const key = id || JSON.stringify([sessionId, turn.turnNumber, turn.endedAt]);
       if (seen.has(key)) continue;
@@ -528,9 +531,9 @@ function extraRootReadFailed(dir) {
 
 /**
  * Parse all Grok sessions under the configured sessions root(s).
- * @returns {Promise<{ buckets: object[], sessions: object[] }>}
+ * @returns {Promise<{ buckets: object[], sessions: object[], info?: { cursorThroughMs: number } }>}
  */
-export async function parse({ extraRoots = [], cursorConnected = false } = {}) {
+export async function parse({ extraRoots = [], cursorConnected = false, syncStartedMs = Date.now(), previousInfo } = {}) {
   const legacyRoots = [];
   const agentRoots = [];
   for (const root of grokSessionRoots(extraRoots)) {
@@ -553,7 +556,6 @@ export async function parse({ extraRoots = [], cursorConnected = false } = {}) {
       warnings: [`grok: 额外根目录不可用，已跳过本次 Grok 同步: ${dirname(sessionsDir)}`],
     };
   }
-  if (!legacyRoots.length && !agentRoots.length) return { buckets: [], sessions: [] };
 
   const warnings = [];
   const agentSessions = new Map();
@@ -639,7 +641,7 @@ export async function parse({ extraRoots = [], cursorConnected = false } = {}) {
     pruneFileEntries(SOURCE, GROK_CACHE_ALGO, scannedDirs, candidates.map(s => s.sessionPath));
   }
 
-  emitAgentSessions(agentSessions, entries, sessionEvents, unreadSessions);
+  emitAgentSessions(agentSessions, entries, sessionEvents, unreadSessions, previousInfo?.cursorThroughMs ?? -Infinity);
   if (unreadSessions.length) {
     warnings.push(
       `grok: ${unreadSessions.length} 个会话有已完成轮次但未读到用量（例如 ${unreadSessions[0].sessionId}，${unreadSessions[0].turnCount} 轮），` +
@@ -649,6 +651,8 @@ export async function parse({ extraRoots = [], cursorConnected = false } = {}) {
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents),
+    // Omit info on local reads so sync keeps the last Cursor boundary.
+    ...(cursorConnected && { info: { cursorThroughMs: syncStartedMs } }),
     ...(warnings.length && { warnings }),
   };
 }

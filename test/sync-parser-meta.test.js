@@ -143,6 +143,11 @@ for (const scenario of [
   { name: 'previous Cursor account', previousKey: 'vbu_grok_test' },
   { name: 'expired CLI sign-in', expired: true },
   { name: 'app sign-in and the same turn on the Cursor bill', app: true, grok: TOKEN, token: jwt('other') },
+  { name: 'SuperGrok in the default home and a 2.x backup', superGrok: true, backup: true, token: TOKEN, grok: TOKEN, readAgent: true },
+  { name: 'recent app account overriding the editor', appAccount: 'auth0|pars…user', token: jwt('other'), grok: TOKEN },
+  { name: 'recent app account overriding the CLI', appAccount: 'other', cli: true, grok: TOKEN, readAgent: true },
+  { name: 'new app sign-in overriding its previous account', appAccount: 'other', app: true, grok: TOKEN },
+  { name: 'expired app record', appAccount: 'auth0|pars…user', stale: true, token: jwt('other'), grok: TOKEN, readAgent: true },
   { name: 'encrypted editor token and a 2.x backup', token: 'cursor-safe-storage:v1:fixture', backup: true },
   { name: 'plain editor token and no Grok auth file', token: TOKEN },
   { name: 'broken Grok auth JSON', token: TOKEN, brokenAuth: true },
@@ -161,7 +166,7 @@ for (const scenario of [
   { name: 'previous account on another upload target', previousKey: 'vbu_other', readAgent: true },
   { name: 'no 2.x directory', legacyOnly: true, token: TOKEN },
 ]) {
-  const { name, readAgent, previousKey, app, token, backup, legacyOnly } = scenario;
+  const { name, readAgent, previousKey, app, token, backup, legacyOnly, superGrok, appAccount } = scenario;
   test(`Grok sync with ${name} keeps 1.x and ${readAgent ? 'reads' : 'omits'} local 2.x`, async t => {
     const root = mkdtempSync(join(tmpdir(), 'vibe-usage-grok-cursor-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -177,6 +182,8 @@ for (const scenario of [
     const extra = join(root, 'backup');
     const extraRoots = backup ? { grok: [extra] } : {};
     const auth = join(home, 'auth.json');
+    const route = join(home, 'xai-subscription-route.json');
+    if (superGrok) writeFileSync(route, 'unreadable as JSON');
     if (scenario.grok) {
       writeFileSync(auth, JSON.stringify({ 'cursor::session': { key: scenario.grok, refresh_token: jwt('private-refresh') } }));
     }
@@ -193,10 +200,14 @@ for (const scenario of [
     await withBackend(async backend => {
       const config = { apiKey: 'vbu_grok_test', apiUrl: backend.url, hostname: 'fixture', extraRoots };
       writeFileSync(join(root, 'config.json'), JSON.stringify(config));
-      if (previousKey) {
+      if (previousKey || appAccount) {
+        const cursor = { account: scenario.account ?? 'fixture' };
+        if (appAccount) cursor.app = {
+          account: appAccount, syncedAt: new Date(Date.now() - (scenario.stale ? 7 * 24 * HOUR : HOUR)).toISOString(),
+        };
         writeFileSync(join(root, 'state.json'), JSON.stringify({
-          identity: stateIdentity({ apiUrl: backend.url, apiKey: previousKey }),
-          parserMeta: { cursor: { account: scenario.account ?? 'fixture' } },
+          identity: stateIdentity({ apiUrl: backend.url, apiKey: previousKey ?? config.apiKey }),
+          parserMeta: { cursor },
         }));
       }
       if (scenario.expired) {
@@ -238,6 +249,7 @@ for (const scenario of [
         const read = fs.readFileSync;
         fs.readFileSync = (path, ...args) => {
           if (path === ${JSON.stringify(auth)}) console.log('grok-auth-read');
+          if (path === ${JSON.stringify(route)}) console.log('route-read');
           return read(path, ...args);
         };
         syncBuiltinESMExports();
@@ -255,11 +267,15 @@ for (const scenario of [
       assert.deepEqual(sessions.map(s => s.durationSeconds).sort(), readAgent ? [5, 9] : [5]);
       assert.doesNotMatch(stderr, /grok:|Grok 2\.x/i);
       const connected = previousKey === config.apiKey || app || scenario.expired || scenario.cli || token;
-      assert.equal(stdout.includes('grok-auth-read'), Boolean(!legacyOnly && connected));
+      assert.doesNotMatch(stdout, /route-read/);
+      assert.equal(stdout.includes('grok-auth-read'), Boolean(!legacyOnly && !superGrok && connected));
+      const meta = JSON.parse(readFileSync(join(root, 'state.json'), 'utf8')).parserMeta;
+      assert.equal(Boolean(meta?.grok?.cursorThroughMs), !legacyOnly && !readAgent);
       const output = stdout + stderr + JSON.stringify(uploads) + readFileSync(join(root, 'state.json'), 'utf8')
         + readFileSync(join(root, 'sync-history.json'), 'utf8');
       assert.doesNotMatch(output, /header\.|private-refresh|private-broken|pars-other-user|parser-meta-user|user_x/);
-      if (legacyOnly || app || scenario.cli || (!scenario.grok && (previousKey === config.apiKey || scenario.expired))) {
+      if (legacyOnly || superGrok || app || (appAccount && !scenario.stale) || scenario.cli
+        || (!scenario.grok && (previousKey === config.apiKey || scenario.expired))) {
         assert.doesNotMatch(stdout, /editor-db-probe/);
       } else {
         assert.match(stdout, /editor-db-probe/);
@@ -475,6 +491,22 @@ test('info with nothing to send is recorded at once; a source dropped as unknown
   });
 });
 
+test('a server drop of Grok keeps the previous Grok boundary', async () => {
+  await withBackend(async backend => {
+    backend.reply = () => ({
+      status: 200, json: { ingested: 0, sessions: 0, dropped: { buckets: 1, unknownSources: ['grok'] } },
+    });
+    const { code, state } = await runFakeSources(backend, {
+      parsersCode: `
+        parsers.grok = async () => ({ buckets: ${fakeBuckets('grok', 1)}, info: { cursorThroughMs: 200 } });
+      `,
+      initialState: { parserMeta: { grok: { cursorThroughMs: 100 } } },
+    });
+    assert.equal(code, 0);
+    assert.equal(state.parserMeta.grok.cursorThroughMs, 100);
+  });
+});
+
 test('info with nothing to send survives another source\'s failed upload', async () => {
   await withBackend(async (backend) => {
     backend.reply = () => ({ status: 400, json: { error: 'forced' } });
@@ -493,7 +525,7 @@ test('info with nothing to send survives another source\'s failed upload', async
 
 // Two events-fallback counterexamples from the #139 review, reproduced on the
 // #137 baseline: each must hold end to end, server table included.
-async function cursorClient(backend) {
+async function cursorClient(backend, sources = ['cursor']) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-usage-fallback-'));
   const configDir = join(root, 'config');
   const stateDir = join(root, 'state');
@@ -504,14 +536,17 @@ async function cursorClient(backend) {
   const env = {
     ...process.env, HOME: root, VIBE_USAGE_DEV: '0', VIBE_USAGE_CONFIG_DIR: configDir, VIBE_USAGE_STATE_DIR: stateDir,
     CURSOR_STATE_DB_PATH: dbPath, CURSOR_WEB_BASE_URL: backend.url, VIBE_USAGE_SYSTEM_PROXY: '0',
+    GROK_HOME: join(root, 'grok'), VIBE_USAGE_GROK_SESSIONS: '', VIBE_USAGE_CACHE_DIR: join(root, 'cache'),
   };
   const command = `
     import { parsers } from './src/parsers/index.js';
-    for (const source of Object.keys(parsers)) if (source !== 'cursor') delete parsers[source];
+    for (const source of Object.keys(parsers)) if (!${JSON.stringify(sources)}.includes(source)) delete parsers[source];
     const { runSync } = await import('./src/sync.js');
     await runSync({ throws: true, quiet: true });
   `;
   return {
+    home: env.GROK_HOME, dbPath, configDir,
+    startedMs: () => Date.parse(JSON.parse(readFileSync(join(stateDir, 'sync-history.json'), 'utf8')).entries.at(-1).startedAt),
     sync: () => execFileAsync(process.execPath, ['--input-type=module', '-e', command], { cwd: process.cwd(), env }),
     state: () => JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -519,6 +554,75 @@ async function cursorClient(backend) {
 }
 
 const total = table => [...table.values()].reduce((sum, b) => sum + b.inputTokens, 0);
+
+test('Grok keeps the last Cursor start across sign-out and local syncs, until the upload target changes', async t => {
+  await withBackend(async backend => {
+    const client = await cursorClient(backend, ['grok', 'cursor']);
+    t.after(client.cleanup);
+    const dir = join(client.home, 'agent-host', 'sessions', 'same');
+    mkdirSync(dir, { recursive: true });
+    const old = Date.now() - HOUR;
+    const turns = [{ turnId: 'old', endedAt: old, inputTokens: 10 }];
+    const writeTurns = () => writeFileSync(join(dir, 'usage.json'), JSON.stringify({ turns }));
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ createdAtMs: old - 1000 }));
+    writeTurns();
+    const through = () => client.state().parserMeta.grok.cursorThroughMs;
+    const uploads = [];
+    backend.reply = payload => { uploads.push(payload); };
+    backend.csvRows = [{ at: old, model: 'unified', input: 10 }];
+    await client.sync();
+    assert.equal(through(), client.startedMs());
+    assert.equal(total(backend.table), 10);
+
+    // No login and no 1.x files: both parsers return zero items.
+    rmSync(client.dbPath);
+    turns.push({ turnId: 'signed-out', endedAt: old + 1000, inputTokens: 5 });
+    writeTurns();
+    await client.sync();
+    const cutoff = client.startedMs();
+    assert.equal(through(), cutoff);
+    assert.equal(backend.ingestCount, 1);
+    assert.equal(client.state().parserMeta.cursor.account, 'auth0|pars…user');
+
+    turns.push({ turnId: 'during-sync', endedAt: cutoff + 1, inputTokens: 20 });
+    writeTurns();
+    const route = join(client.home, 'xai-subscription-route.json');
+    writeFileSync(route, '');
+    await client.sync();
+    // Switching to another Grok account still reads the same local interval.
+    rmSync(route);
+    const auth = join(client.home, 'auth.json');
+    writeFileSync(auth, JSON.stringify({ 'cursor::session': { key: jwt('another-user') } }));
+    await client.sync();
+    assert.equal(through(), cutoff);
+    assert.equal(total(backend.table), 30);
+    assert.equal(backend.ingestCount, 2);
+    assert.equal(Object.keys(client.state().sessions).length, 1);
+
+    // Grok has nothing to upload. Cursor retries its failed bill independently.
+    rmSync(auth);
+    await writeTokenDb(client.dbPath);
+    backend.csvRows[0].input = 15;
+    backend.interrupt = () => 'fail';
+    await assert.rejects(client.sync(), /forced failure/);
+    assert.equal(through(), client.startedMs());
+    assert.deepEqual(client.state().sessions, {});
+    assert.ok(Object.keys(client.state().buckets).every(key => key.startsWith('cursor|')));
+    backend.interrupt = null;
+    await client.sync();
+    assert.equal(through(), client.startedMs());
+    assert.equal(total(backend.table), 35);
+    assert.doesNotMatch(JSON.stringify(uploads), /cursorThroughMs/);
+
+    rmSync(client.dbPath);
+    const config = join(client.configDir, 'config.json');
+    writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config)), apiKey: 'vbu_another' }));
+    backend.table.clear();
+    await client.sync();
+    assert.equal(client.state().parserMeta?.grok, undefined);
+    assert.equal(total(backend.table), 35);
+  });
+});
 
 test('a Cursor half hour retains its first uploaded source through a partial Billing V2 upload and an outage', async t => {
   await withBackend(async backend => {

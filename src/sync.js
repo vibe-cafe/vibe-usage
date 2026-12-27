@@ -665,6 +665,7 @@ async function runSyncPasses({
         extraRoots,
         previousInfo: state.parserMeta?.[source],
         ...(source === 'grok' ? {
+          syncStartedMs: record.startedMs,
           cursorConnected: cursorCoversGrok(state.parserMeta?.cursor, extraRoots),
         } : {}),
         // Existing target-scoped hashes distinguish shared credits from
