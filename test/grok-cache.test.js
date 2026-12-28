@@ -142,41 +142,6 @@ test('Grok only rereads the changed or new session and prunes deleted sessions a
   assert.equal(cache().size, 0);
 });
 
-test('Grok 2.x rereads replaced ledgers without invalidating or entering the 1.x index', needsCache, async t => {
-  const { home, session } = fixture(t);
-  const legacy = session('same', turn(10));
-  const history = join(dirname(legacy), 'prompt_history.jsonl');
-  writeFileSync(history, lines({ session_id: 'same', timestamp: start + 20, prompt: 'private-prompt' }));
-  await parse();
-  const before = cache();
-  assert.deepEqual((await observed()).reads, []);
-
-  const dir = join(home, 'agent-host', 'sessions', 'same');
-  mkdirSync(dir, { recursive: true });
-  const meta = join(dir, 'meta.json');
-  const ledger = join(dir, 'usage.json');
-  writeFileSync(meta, JSON.stringify({ sessionId: 'same', createdAtMs: start * 1000, title: 'private-title' }));
-  const turns = [{ turnId: 'one', endedAt: new Date((start + 25) * 1000), inputTokens: 21 }];
-  let sessions;
-  for (const count of [1, 2]) {
-    const replacement = join(dir, 'replacement');
-    writeFileSync(replacement, JSON.stringify({ sessionId: 'same', turns }));
-    fs.renameSync(replacement, ledger);
-    const { reads, result } = await observed();
-    assert.deepEqual(reads.sort(), [meta, ledger, history].sort());
-    assert.equal(result.buckets.reduce((sum, b) => sum + b.inputTokens, 0), 10 + 21 * count);
-    sessions = result.sessions;
-    assert.deepEqual(cache(), before);
-    assert.doesNotMatch(JSON.stringify(result), /private-/);
-    turns.push({ turnId: 'two', endedAt: new Date((start + 35) * 1000), inputTokens: 21 });
-  }
-  const connected = await observed({ cursorConnected: true });
-  assert.deepEqual(connected.reads.sort(), [meta, ledger, history].sort());
-  assert.deepEqual(connected.result.buckets.map(b => b.inputTokens), [10]);
-  assert.deepEqual(connected.result.sessions, sessions);
-  assert.deepEqual(cache(), before);
-});
-
 test('Grok detects missing inputs appearing or disappearing and replays the signals warning', needsCache, async t => {
   const { session } = fixture(t);
   const path = session('a', lines(update(start, 'turn_completed')));

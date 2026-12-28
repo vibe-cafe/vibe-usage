@@ -1,6 +1,6 @@
 import { accessSync, closeSync, constants, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { openCodeStore } from './opencode-roots.js';
 import { codexSessionDirs } from './codex-roots.js';
 import { inspectHermesHome } from './hermes-roots.js';
@@ -83,10 +83,6 @@ export function discoverCodexHomes(value, maxDepth = 3) {
 
 export function grokSessionsDir(value) {
   return join(normalizeExtraRoot(value), 'sessions');
-}
-
-export function grokAgentSessionsDir(sessionsDir) {
-  return join(dirname(sessionsDir), 'agent-host', 'sessions');
 }
 
 export function antigravityConversationDirs(value) {
@@ -481,10 +477,9 @@ export function validateExtraRoot(source, value) {
       reason: '请选择包含 .gemini/antigravity*/conversations/ 的 Home，或选择 T3 的 --gemini-dir（配置哈希目录）、--app-data-dir 或其中存有 .db 的 conversations 目录',
     };
   }
-  const sessions = grokSessionsDir(path);
   return {
-    ok: isReadableDirectory(sessions) || isReadableDirectory(grokAgentSessionsDir(sessions)),
+    ok: isReadableDirectory(grokSessionsDir(path)),
     path,
-    reason: '需要包含 sessions/ 或 agent-host/sessions/',
+    reason: '需要包含 sessions/',
   };
 }
