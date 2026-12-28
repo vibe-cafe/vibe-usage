@@ -9,7 +9,6 @@ import {
 import { ingest, fetchSettings, registerCodexUltrafastStart } from './api.js';
 import { clientHostname, createSyncClient, forBatch } from './client-meta.js';
 import { parsers } from './parsers/index.js';
-import { cursorCoversGrok } from './parsers/cursor.js';
 import { KIRO_CREDITS_NOTICE } from './parsers/kiro.js';
 import { ACTIVITY_CELLS, aggregateToBuckets, bucketModel, bucketProject, roundToHalfHour } from './parsers/aggregate.js';
 import { normalizeParserResult } from './parsers/contract.js';
@@ -662,15 +661,9 @@ async function runSyncPasses({
       const magpie = ledger.forParser({
         trackLedgerWindows: rebuildMagpie && (!confirmedSettings || !ledger.ledgerExists) && MAGPIE_SOURCES.has(source),
       });
-      const extraRoots = extraRootList(config.extraRoots?.[source]);
       const result = await parse({
-        extraRoots,
+        extraRoots: extraRootList(config.extraRoots?.[source]),
         previousInfo: state.parserMeta?.[source],
-        ...(source === 'grok' ? {
-          syncStartedMs: record.startedMs,
-          cursorConnected: cursorCoversGrok(state.parserMeta?.cursor, extraRoots),
-          cursorAccountSaved: Boolean(state.parserMeta?.cursor?.account),
-        } : {}),
         // Existing target-scoped hashes distinguish shared credits from
         // CLI tokens even on the first sync after an upgrade.
         ...(source === 'kiro' ? {
