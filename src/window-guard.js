@@ -61,13 +61,16 @@ export function digestWindow(rows) {
   return sha(sorted.map(item => item.row));
 }
 
+// The service takes no Codex row without a model (some old logs), and refuses a
+// half hour that has one. It goes without it, or the rest would never go up.
+const isPlaceholder = b => b.source === 'codex' && String(b.model).trim().toLowerCase() === 'unknown';
+
 function wireRow(b) {
   if (!validText(b.model)) return null;
   const model = b.model.replace(/#billing=(?:api|subscription)$/i, '');
   const values = [b.inputTokens, b.outputTokens, b.cachedInputTokens, b.reasoningOutputTokens,
     b.cacheCreation5mTokens, b.cacheCreation1hTokens].map(n => n ?? 0);
   if (!validText(b.project) || b.project.length > 200 || !validText(model) || model.length > 100
-    || (b.source === 'codex' && model.trim().toLowerCase() === 'unknown')
     || !values.every(count) || !values.some(Boolean)) return null;
   return [b.project, model, ...values];
 }
@@ -141,6 +144,7 @@ function partitionWindows(buckets, sources, state) {
   }
   for (const b of buckets) {
     if (!sources.has(b.source)) { ordinary.push(b); continue; }
+    if (isPlaceholder(b)) continue;
     const unit = get(b);
     unit.rows.push(b);
     const key = bucketKey(b);
@@ -152,12 +156,12 @@ function partitionWindows(buckets, sources, state) {
 }
 
 function matchesRetainedTarget(unit, hostname, state) {
-  if (unit.source !== 'antigravity' || !unit.rows.length || !state.windowRetries) return false;
+  if (!unit.rows.length || !state.windowRetries) return false;
   unit.retryKey = sha([hostname, unit.source, unit.time]);
   const hint = state.windowRetries[unit.retryKey];
   if (hint?.mode !== 'retained') return false;
   unit.target = windowTarget(unit, hostname, state);
-  return unit.target && hint.targetSha256 === unit.target.targetSha256;
+  return unit.target && [hint.targetSha256, hint.other].includes(unit.target.targetSha256);
 }
 
 // Defer the entire source, but report only new or changed local rows.
@@ -187,7 +191,10 @@ export function planWindows(buckets, state, guard, { host, magpie, okSources, in
   for (const key of priorKeys) {
     if (!plan.sources.has(key.slice(0, key.indexOf('|')))) continue;
     const b = splitBucketKey(key);
-    if (b.hostname === host) get(b).old.push(key);
+    if (b.hostname !== host) continue;
+    // Kept, so that an older service next to this one does not send it again.
+    if (isPlaceholder(b)) plan.preserve.add(key);
+    else get(b).old.push(key);
   }
   for (const [items, code] of [[magpie.pending, 'ledger_pending'], [replayWindows, 'incomplete_read'],
     [magpie.tooLong, 'model_too_long']]) {
@@ -285,26 +292,56 @@ export function receipts(request, reply) {
   return grouped;
 }
 
-// ag-call-v1 covers all history. A model borrowed by an older collector
-// cannot be reassigned on the server. Remember the local target so only a
-// change to that half hour triggers another comparison.
-export function isRetainedHistory(source, { status, code }) {
-  return source === 'antigravity' && status === 'held'
-    && (code === 'retained_rows' || code === 'row_regression');
+// The server renames a Magpie group only while the half hour's token sums stay
+// the same (#311). One that was still in use at the upgrade also has new usage,
+// so its rename is refused as a whole, native calls included, on every sync.
+// Take that answer as the sign, and send such a half hour under the names it
+// was uploaded with first; the next sync renames it. `rows` have those names.
+// It has to be the ledger's names that were refused (commitWindow()). When it
+// was these, by us or by an older collector next to us, the half hour has been
+// renamed, and only the ledger's names can add to it.
+export function windowsToGrow(source, rows, state, host) {
+  const times = new Set();
+  if (!state.windowRetries) return times;
+  const { units } = partitionWindows(rows, new Set([source]), state);
+  for (const { time, changed } of units.values()) {
+    const retry = state.windowRetries[sha([clientHostname(host), source, time])];
+    if (changed && retry?.mode === 'retained' && retry.names === 'ledger') times.add(time);
+  }
+  return times;
 }
 
-export function commitWindow(state, unit, decision) {
+// The server cannot rename what an older collector uploaded: a model that
+// Antigravity borrowed, or a Magpie group whose ledger had rotated (#311).
+// Remember the local target so only a change to that half hour triggers
+// another comparison.
+export function isRetainedHistory({ status, code }) {
+  return status === 'held' && (code === 'retained_rows' || code === 'row_regression');
+}
+
+// `names`: which names a half hour went up under when it has a choice, those
+// it was `uploaded` with or the `ledger`'s (windowsToGrow()).
+export function commitWindow(state, unit, decision, names) {
   if (decision.status === 'accepted') {
     for (const k of unit.old) delete state.buckets[k];
     for (const [k, h] of unit.hashes) state.buckets[k] = h;
     if (state.windowRetries) delete state.windowRetries[unit.retryKey];
     return true;
   }
-  if (isRetainedHistory(unit.source, decision)) {
+  if (isRetainedHistory(decision)) {
     // A 0.15.18 daemon still diffs against these hashes. Replacing them
     // would make it resend the original rows and abort its batch on 409.
     const retries = state.windowRetries ??= {};
-    retries[unit.retryKey] = { targetSha256: unit.windows[0].targetSha256, mode: 'retained' };
+    const prior = retries[unit.retryKey];
+    const next = { targetSha256: unit.windows[0].targetSha256, mode: 'retained' };
+    if (names) {
+      // The last target refused under the other names is not sent again either.
+      // Without `names` it is an older collector's, which only has the uploaded.
+      const other = prior?.mode === 'retained'
+        && ((prior.names ?? 'uploaded') === names ? prior.other : prior.targetSha256);
+      Object.assign(next, { names }, other && { other });
+    }
+    retries[unit.retryKey] = next;
     return true;
   }
   if (['missing_base', 'snapshot_mismatch'].includes(decision.code)) {

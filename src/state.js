@@ -264,6 +264,21 @@ export function bucketKey(b) {
   return `${b.source}|${b.model}|${b.project}|${b.hostname}|${b.bucketStart}`;
 }
 
+// Until 2026-12 the server dropped a half-hour row above either cap, answering
+// 200 with `dropped.implausible`, and the CLI recorded it as uploaded. Now that
+// the server accepts such rows, an extra field gives them a new hash, so each is
+// sent once more and then recorded as usual (an older daemon still sharing
+// state.json records the old hash again, which repeats the upload until it is
+// restarted, never the count). Every other row must keep its hash
+// byte for byte: a change here re-uploads the history of every installed client.
+const FORMER_OUTPUT_CAP = 5_000_000; // output + reasoning
+const FORMER_CACHED_CAP = 2_000_000_000;
+
+function overFormerCaps(b) {
+  return (b.outputTokens || 0) + (b.reasoningOutputTokens || 0) > FORMER_OUTPUT_CAP
+    || (b.cachedInputTokens || 0) > FORMER_CACHED_CAP;
+}
+
 export function bucketHash(b) {
   return hash([
     b.inputTokens || 0,
@@ -276,6 +291,7 @@ export function bucketHash(b) {
     // alone cannot see that move.
     b.cacheCreation5mTokens || 0,
     b.cacheCreation1hTokens || 0,
+    ...(overFormerCaps(b) ? ['caps-2026-12'] : []),
   ]);
 }
 

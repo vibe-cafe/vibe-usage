@@ -119,7 +119,7 @@ maintainer (Hogan), 一键诊断 plan, step 2.
 | `lastSync.error` | warning code \| null | The parser threw instead of returning; usually `parser_error`, `sqlite_unavailable` or `auth_rejected`. |
 | `lastSync.serverDropped` | number | Buckets the server soft-dropped because it does not know this source yet. |
 | `lastSync.windowGuard` | object, optional | Counts of UTC half hours per tool. `accepted`, `held` and `rejected` are nonnegative integers. `reasons` maps fixed hold and rejection codes to counts. A successful window counts once whether written or already current. No coordinates, hashes, names or server text. |
-| `lastSync.windowGuard.retainedHistory` | number, optional | Antigravity half hours for which the server kept the original model attribution. A positive integer when present. Informational only, separate from `accepted`, `held`, `rejected` and `reasons`. |
+| `lastSync.windowGuard.retainedHistory` | number, optional | Half hours for which the server kept the original model attribution, for Antigravity and, since 2026-12-23 (#311), the five Magpie sources (`claude-code`, `codex`, `pi-coding-agent`, `omp`, `opencode`). A positive integer when present. Informational only, separate from `accepted`, `held`, `rejected` and `reasons`. |
 
 ## Vocabularies
 
@@ -237,9 +237,11 @@ The optional `windowGuard.reasons` counts include server holds
 and local or request failures (`invalid_settings`, `ledger_pending`, `ledger_unavailable`,
 `indexing`, `incomplete_read`, `model_too_long`, `invalid_receipt`, `window_guard_required`,
 `unsupported_window_guard_version`, `invalid_window_guard`, `window_too_large`, `upload_failed`).
-Both `applied` and `already_current` increment `accepted`. For Antigravity alone,
-held receipts with `retained_rows` or `row_regression` increment only
-`retainedHistory`. They add no `upload_withheld` warning or sync failure.
+Both `applied` and `already_current` increment `accepted`. Held receipts with
+`retained_rows` or `row_regression` increment only `retainedHistory`. They add
+no `upload_withheld` warning or sync failure. Before 2026-12-23 (CLI 0.15.22
+and earlier) this held for Antigravity alone. The Magpie sources reported these
+codes under `held` and `reasons` and failed the sync.
 Only a fresh receipt counts. Unchanged retained targets add nothing to
 the next sync's counts. Uploaded bucket counts still use the original keys.
 When only cached privacy settings are available, `invalid_settings` counts

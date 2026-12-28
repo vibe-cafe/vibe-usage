@@ -92,7 +92,7 @@ Quota results are never uploaded or added to incremental sync state. Credential-
 | CodeArts Agent (CodeArts Doer for Coding) | The embedded agent kernel's WAL SQLite store at `~/.codeartsdoer/codearts-data/opencode.db` (fixture/relocation override: `VIBE_USAGE_CODEARTS_AGENT_DIRS`, whose entries may be the database, `codearts-data`, or its `.codeartsdoer` parent). Reads only allow-listed identity/timing/model/project/token fields from `message` joined to `session`; prompt text, tool payloads, errors, costs, credentials and account/quota data are never selected. Input, output, cache reads and reasoning are separate counters; an untyped cache write is priced as the cheaper 5m cache-creation bucket rather than folded into input, since the store gives no per-TTL breakdown to price it more precisely. Child-agent calls keep contributing token usage, while their injected user messages fold into the top-level logical session instead of inflating human prompt/session counts. Copied stores deduplicate by session + message id, and lock/read failures use a disposable WAL snapshot or preserve prior incremental state. |
 | Codex CLI | `$CODEX_HOME/sessions/` and `$CODEX_HOME/archived_sessions/` (default `~/.codex`), plus an optional temporary `--extra-codex-home`, legacy `codexExtraHome`, or explicitly added Codex/Multica roots; conversations Codex Desktop compressed after 7 days (`.jsonl.zst`) are read too, which needs Node 22.15 or later (the desktop apps bundle it); a versioned local index avoids re-reading unchanged rollouts and reads only safe append tails for ordinary sessions, same-session continuation files are combined without counting exact live/archive/cross-root copies twice, and fork/sub-agent replay remains excluded |
 | Cola | `~/.cola/sessions/<scope>/*.jsonl` (or `$COLA_DATA_DIR/sessions/`), verified with Cola 1.4.4. Reads assistant token usage and session timing through the shared Pi reader; cache writes join input, cache reads remain separate, and reasoning is split from output. Copied transcripts with new session headers are deduplicated using the original record metadata and attributed to the earliest available session copy. Project names come from `cwd`, never channel/scope names. |
-| Grok | `$GROK_HOME/sessions/<encoded-cwd>/<session-id>/` (default `~/.grok`) plus explicitly added Grok Homes. Reads `turn_completed.usage` from `updates.jsonl` (per-model `modelUsage`, cache reads, reasoning), falling back to the session’s `usage.json` ledger. Uses the project from `summary.json` when available and keeps the more complete copy across homes. With built-in `node:sqlite`, unchanged sessions reuse the local parser index. Set `VIBE_USAGE_PARSER_CACHE=0` to disable the shared index. |
+| Grok | Sessions and active time always come from local files. Grok 2.x tokens come from local files or the [Cursor bill](#grok-and-cursor-billing), depending on the billing route and accounts. Earlier versions always use local files. |
 | GitHub Copilot CLI | `~/.copilot/session-state/*/events.jsonl` |
 | CraftAgent | `~/.craft-agent/workspaces/*/sessions/*/.pi-sessions/*.jsonl`; honors `$CRAFT_AGENT_DIR` / `$CRAFTAGENT_DIR`; cache writes are included in input usage |
 | Cursor | the Vibe Usage sign-in (`login cursor`), else Cursor's existing token in `state.vscdb`. Sync reads the dashboard CSV for legacy subscriptions and Billing V2 for unified subscriptions discovered through an unusable CSV. The web events API is the fallback. Cloud buckets use the shared `cursor-cloud` hostname. `status` shows the account and latest event. |
@@ -125,11 +125,35 @@ Quota results are never uploaded or added to incremental sync state. Credential-
 | Qoder CN | China edition (qoder.com.cn, separate account). Same two shapes under `~/Library/Application Support/QoderCN/SharedClientCache/cache/db/local.db` (`QODER_CN_HOME` / `VIBE_USAGE_QODER_CN_DB`) and `~/.qoder-cn/projects/` (`QODERCN_CONFIG_DIR` / `VIBE_USAGE_QODER_CN_PROJECTS`); reported as source `qoder-cn` |
 | Devin | `$XDG_DATA_HOME/devin/cli/sessions.db` (default `~/.local/share/devin/cli/sessions.db`; on Windows `%APPDATA%\Devin\cli\sessions.db`; fixture override `VIBE_USAGE_DEVIN_DB`). Devin CLI and Devin Desktop share this one WAL store. Orca's managed Devin databases (`managed-data-accounts/devin/<id>/.../sessions.db` equivalent, `CHISEL_SESSION_DB` pointers) are merged automatically; `VIBE_USAGE_DEVIN_DB` accepts multiple path-delimited stores and `config add-root devin <path>` accepts a database or a data directory. Reads only allow-listed fields from `message_nodes.chat_message` via `json_extract` — per-request `metadata.metrics` token counters on assistant messages, `generation_model`, `is_user_input`, timestamps — joined to `sessions.working_directory`/`model`; message content and the session credit/ACU billing fields are never selected. Cache writes fold into input, cache reads stay separate. The node forest stores some logical messages at several nodes, so rows are deduplicated by session + message id. Synthetic user records (cache keepalives) are not counted as human prompts |
 
+### Grok and Cursor billing
+
+[xAI includes unified Grok Build usage on the Cursor bill](https://docs.grok.com/x-subscription/usage-limits). Vibe reads one Cursor account. The default Grok Home (`$GROK_HOME`, usually `~/.grok`) determines how Vibe counts Grok 2.x tokens across all added homes. Vibe always uses local prompt and reply times for session counts, prompt counts and active time.
+
+- **Use your SuperGrok** sends inference through xAI's chat proxy. If `xai-subscription-route.json` exists in the default home, Vibe counts tokens locally. It checks only the file's presence and skips account comparison.
+- **No Cursor connection or two different known accounts** also means Vibe counts tokens locally.
+- **Cursor connected with matching or unknown accounts** means Vibe leaves 2.x tokens to Cursor, even during a temporary Cursor outage. When a local 2.x ledger exists, `status` shows the Cursor billing note beside Grok.
+
+A Vibe Usage sign-in (even expired), an editor token (even encrypted), or a Cursor account previously synced to this upload target counts as a connection. Only with a connection and a 2.x session directory does Vibe compare the Grok user ID in `auth.json` with the Cursor account. The desktop app's supplied sign-in takes priority. Without it, Vibe uses the app's last synced account for seven days, then checks the CLI sign-in, editor token and saved account in order. The comparison runs locally without requests and never logs, saves or uploads tokens or IDs.
+
+**Switching billing routes.** When relying on Cursor, Vibe saves the sync start time only if an earlier sync saved a Cursor account for this upload target. If billing switches back to local files, Vibe counts tokens only for 2.x turns that ended after that time. Without a saved time, all local turns count. Neither rule limits session history or active time.
+
+**Local files.** Vibe counts each turn once across forks and copies of `agent-host/sessions/<id>/usage.json` and uses the first workspace in `meta.json`. It reads prompt times from `sessions/<encoded-cwd>/prompt_history.jsonl` starting at the 2.x session's creation time, so resuming a 1.x session keeps its earlier prompts counted once. Vibe silently skips malformed lines. If it cannot open or read a prompt history in an added home, it skips Grok for that sync. Prompt text is never saved or uploaded. Grok 1.x and earlier always use `sessions/<encoded-cwd>/<id>/updates.jsonl` or the adjacent `usage.json`. Only this older layout uses the parser cache.
+
+**Known limits**
+
+- Local turns lack a billing account. Switching accounts can duplicate or miss usage between the last sync that relied on Cursor and the switch back. If a Cursor upload fails and you switch accounts before the retry, some usage may be missed.
+- `reset` or changing the Vibe Usage API key clears the saved time. Recounting all 2.x history under the current rules can duplicate or miss tokens if you changed accounts or billing routes. After either one, or on a new install, the time is first saved by the second sync that relies on Cursor. Switching accounts or billing routes before then counts earlier tokens twice.
+- If Grok switches away from **Use your SuperGrok** but leaves `xai-subscription-route.json` behind, Vibe counts Grok tokens billed by Cursor twice.
+- Connecting Cursor after local reads, or only on another machine, counts overlapping usage twice.
+- Relying on the Cursor bill misses calls billed separately through a personal API key or a custom model.
+- Signing out locally after syncing Cursor leaves the saved account in effect. The same applies when the Cursor sign-in has expired or its token is encrypted. Signing back in lets Cursor fill the gap.
+
 ### Kiro upgrades and IDE credits
 
 - **CLI estimates.** Matched snapshots calibrate input using the recorded window first, then a known window for the call date. Unknown windows, conflicting model labels and calls without a concrete model (including `auto`) fall back to text. The first model label does not reset text history. Output and cache reads are estimates; cache reads between snapshots use visible text and can be low.
-- **CLI history.** Native v3 calls use transcript timestamps and project folder names. V2 keeps its original bucket keys. If both native stores have the very same session ID, only an exact, unambiguous overlap of prompt IDs allows a v3 continuation. This is **not** the usual [Kiro v2 resume](https://kiro.dev/docs/cli/v3/migration-guide/): the entire `<workspace>/cli_<uuid>_<suffix>/` copy is skipped, even if the original is gone. A differently named `sess_*` copy that reuses a v2 prompt ID is also skipped in full while the v2 history is present. Start a new native v3 session to track new turns.
-- **Legacy stores.** SQLite and `~/.kiro_sessions/*.json` supply estimates only without v2 usage. Matching legacy IDs suppress v3 copies. Older project keys can include the full working directory if project uploads are on. If a required legacy store fails to read, Kiro uploads pause for that sync and retain prior state rather than trying a different source. `KIRO_CLI_SESSIONS_DIR` accepts a sessions root or a flat v2 directory.
+- **CLI history.** Native v3 calls use transcript timestamps. V2 keeps its original bucket keys. If both native stores have the very same session ID, only an exact, unambiguous overlap of prompt IDs allows a v3 continuation. This is **not** the usual [Kiro v2 resume](https://kiro.dev/docs/cli/v3/migration-guide/): the entire `<workspace>/cli_<uuid>_<suffix>/` copy is skipped, even if the original is gone. A differently named `sess_*` copy that reuses a v2 prompt ID is also skipped in full while the v2 history is present. Start a new native v3 session to track new turns.
+- **Project names.** The CLI uploads project names only if you enable this setting. It sends just the folder name for native v3 sessions and the full working directory path for v2 sessions (`~/.kiro/sessions/cli/*.jsonl`) and older SQLite and JSON records.
+- **Legacy stores.** SQLite and `~/.kiro_sessions/*.json` supply estimates only without v2 usage. Matching legacy IDs suppress v3 copies. If a required legacy store fails to read, Kiro uploads pause for that sync and retain prior state rather than trying a different source. `KIRO_CLI_SESSIONS_DIR` accepts a sessions root or a flat v2 directory.
 - **One measure per upload target.** IDE `q-client.log` records shared IDE + CLI credits, not IDE-only tokens. Existing `kiro-credits` users keep whole-credit deltas even after v3 use; a log gap pauses uploads instead of switching units. Existing token users keep token estimates. With no prior Kiro upload state, v2 or SQLite/archive usage takes precedence. Otherwise, a valid IDE reading wins over v3 estimates until the newest v3 call is more than seven days newer than the latest IDE reading. Sync warns once while holding v3 usage for the first whole credit and remembers the last reading time through brief log rotation. The first sync that counts credits says so once; `status` and the text of `doctor` keep saying it. If the CLI chooses v3 estimates after that window, later IDE credits are not added to that target. Keep local sync state and restart the background service after upgrading: an old service may clear credit keys, and after state loss the client cannot infer which measure the server already has. Legacy IDE token telemetry remains opt-in with `VIBE_USAGE_KIRO_LEGACY_TOKENS=1`.
 
 ### Kiki setup and compatibility-collector migration
@@ -328,13 +352,25 @@ In practice this affects the half hour in which you upgrade while using
 Antigravity. An explicit `reset` clears cloud data and re-uploads everything
 still in the local logs with the new attribution.
 
+The same applies to the five tools that can use Magpie. Through 0.15.18, the
+CLI did not read rotated Magpie ledgers and uploaded those calls under their
+routing group, such as `group/lab`, which has no price. The cloud switches a
+half hour to the actual model when its token counts match exactly. Otherwise it
+keeps the group name, and later syncs finish normally.
+
+Through 0.15.23 this also happened to Codex signed in with ChatGPT (see
+[Magpie model attribution](#magpie-model-attribution)). If the half hour in
+which you upgrade also has new usage, the first sync leaves that half hour as
+it is, the second adds the usage under the old name and the third switches the
+name. Usage that keeps coming in between takes more syncs. If you only sync
+manually, run `sync` three times once that half hour is over.
+
 For outstanding holds, `status` and `doctor` show **暂未更新的时间段** and the
 reason. An unfinished index or a recent call waiting for the ledger resumes
-on later syncs. Other holds, including the same model conflicts for Magpie
-tools, report a failed or partially completed sync and retry. Upgrade all
-collectors and restart installed background services. An older collector
-cannot write protected rows. A server without the capability uses the prior
-attribution and local checks. No reset is needed to upgrade.
+on later syncs. Other holds report a failed or partially completed sync and
+retry. Upgrade all collectors and restart installed background services. An
+older collector cannot write protected rows. A server without the capability
+uses the prior attribution and local checks. No reset is needed to upgrade.
 
 ## Magpie model attribution
 
@@ -345,6 +381,13 @@ Magpie's local `$XDG_CONFIG_HOME/magpie/usage.jsonl` (default:
 unambiguous match. Correct concrete names, including reasoning suffixes such
 as `:high`, stay unchanged. Missing or conflicting matches keep the original
 name. Magpie is not a separate usage source.
+
+Codex does not always record that a call went through Magpie: not when it is
+signed in with ChatGPT, and not in some conversations started on another
+provider before. Vibe Usage then recognizes a call by its routing group name
+(`group/...`), and leaves every other call of the session as it is. Calls that
+Magpie does not record with the same response and token counts, such as some web
+searches, keep the group name and have no price.
 
 When Magpie rotates the ledger at 32 MiB, Vibe Usage also reads the
 `usage-archive/` directory beside `usage.jsonl`. It reads numbered files such
@@ -424,7 +467,9 @@ uploaded `magpie/` row disappears, or a new one would replace a missing original
 row, the whole tool/project/device/half-hour window is held at its last uploaded
 value while current rows remain. Entirely vanished windows follow normal
 local-state pruning. With or without server verification, recent
-unmatched Magpie requests wait up to ten minutes. A read failure in the
+unmatched Magpie requests wait up to ten minutes. Codex calls recognized only by
+their group name do not wait while the server cannot verify them: they go up
+under that name. A read failure in the
 current ledger or an archive holds post-cut windows until a later sync.
 If a read failure or an unfinished line prevents checking a Claude Code
 session for bridging, its tokens and timing also wait, even before the cut.
@@ -433,7 +478,8 @@ Restore the ledger, upgrade all collectors, and check its location. In
 particular, a service may not inherit your `XDG_CONFIG_HOME`; this can cause
 held windows until the service can see the same ledger. Uninstalling Magpie
 with ledger deletion also holds already-restored windows; new windows retain
-their original names.
+their original names. With server verification, the cloud keeps its value in
+both cases, and `status` counts these half hours as **云端沿用原值的时间段**.
 
 For less reliance on the ledger, set Magpie's `replyModel` to `member`. Claude
 Code records the actual provider/model directly, and Pi records it in
@@ -492,7 +538,7 @@ npx @vibe-cafe/vibe-usage config add-root claude-code /mnt/c/Users/you/.claude
 # OpenCode accepts a data root containing opencode.db or storage/message/.
 npx @vibe-cafe/vibe-usage config add-root opencode /path/to/other/opencode
 
-# Grok expects a Grok Home containing sessions/.
+# A Grok Home can contain sessions/, agent-host/sessions/ (2.x), or both.
 npx @vibe-cafe/vibe-usage config add-root grok /path/to/grok-home
 
 # Hermes expects a Hermes home containing state.db or profiles/*/state.db.
