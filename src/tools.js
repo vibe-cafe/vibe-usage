@@ -28,6 +28,7 @@ import { orcaDevinDbPaths } from './orca-roots.js';
 import { findKiloDbs, resolveKiloDataRoot } from './kilo-roots.js';
 import { findOmpDataDirs, findPiDataDirs } from './pi-roots.js';
 import { findQoderDataDirs, getQoderProjectsDir } from './qoder-roots.js';
+import { findQwenpawLedgers, getQwenpawLedgerPath } from './qwenpaw-roots.js';
 import { findWorkbuddyDataDirs } from './workbuddy-roots.js';
 import {
   getKiroBasePath,
@@ -573,6 +574,12 @@ export const TOOLS = [
     name: 'Qwen Code',
     id: 'qwen-code',
     dataDir: join(homedir(), '.qwen', 'tmp'),
+  },
+  {
+    name: 'QwenPaw',
+    id: 'qwenpaw',
+    dataDir: getQwenpawLedgerPath(),
+    detectDataDirs: () => findQwenpawLedgers(),
   },
   {
     name: 'Kiki',

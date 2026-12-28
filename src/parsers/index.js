@@ -13,6 +13,7 @@ import { parse as parseOpencode } from './opencode.js';
 import { parse as parseOpenclaw } from './openclaw.js';
 import { parse as parseOmp } from './omp.js';
 import { parse as parseQwenCode } from './qwen-code.js';
+import { parse as parseQwenpaw } from './qwenpaw.js';
 import { parse as parseKimiCode } from './kimi-code.js';
 import { parse as parseKiki } from './kiki.js';
 import { parse as parseKilo } from './kilo.js';
@@ -52,6 +53,7 @@ export const parsers = {
   'qoder': parseQoder,
   'qoder-cn': parseQoderCn,
   'qwen-code': parseQwenCode,
+  'qwenpaw': parseQwenpaw,
   'kiki': parseKiki,
   'kilo': parseKilo,
   'kimi-code': parseKimiCode,

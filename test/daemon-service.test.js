@@ -336,6 +336,18 @@ test('all service templates preserve KIKI_HOME independently of Kimi Code', () =
 });
 
 
+test('all service templates preserve the QwenPaw ledger location', () => {
+  const env = { QWENPAW_WORKING_DIR: '/data/paw', COPAW_WORKING_DIR: '/data/copaw', QWENPAW_TOKEN_USAGE_FILE: 'usage.json' };
+  const unit = generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const plist = generateLaunchdPlist('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
+  const cmd = generateWindowsTaskCmd('C:\\node\\node.exe', 'C:\\vibe\\bin.js', undefined, env);
+  for (const [name, value] of Object.entries(env)) {
+    assert.ok(unit.includes(`${name}=${value}`));
+    assert.ok(plist.includes(`<key>${name}</key>`) && plist.includes(`<string>${value}</string>`));
+    assert.ok(cmd.includes(`set "${name}=${value}"`));
+  }
+});
+
 test('all service templates preserve Kilo database and XDG location overrides', () => {
   const env = { KILO_DB: '/data/kilo & usage.db', XDG_DATA_HOME: '/data/xdg' };
   const unit = generateSystemdUnit('/usr/bin/node', '/opt/vibe/bin.js', undefined, env);
