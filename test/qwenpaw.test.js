@@ -167,6 +167,32 @@ test('QwenPaw rows written before 2.2.0 keep their model id and count as plain i
   });
 });
 
+// Rows a QwenPaw 2.3.1.post1 user posted on #298; their totals match that user's usage page.
+test('QwenPaw rows from a real ledger', async () => {
+  await withLedger({
+    '2026-03-18': {
+      'deepseek:deepseek-chat': {
+        provider_id: 'deepseek', model_name: 'deepseek-chat', prompt_tokens: 29095755, completion_tokens: 203173, call_count: 458,
+      },
+    },
+    '2026-12-27': {
+      [key('default', 'minimax-cn', 'MiniMax-M3.1-Flash')]:
+        { ...row('minimax-cn', 'MiniMax-M3.1-Flash', 1304575, 169185, { read: 29036, eligible: 1333611 }), cache_observed_calls: 199, call_count: 199 },
+      [key('default', 'mimo-tokenplan', 'mimo-v2.6-flash')]:
+        { ...row('mimo-tokenplan', 'mimo-v2.6-flash', 789364, 14639, { read: 687424, eligible: 789364 }), cache_observed_calls: 9, call_count: 9 },
+    },
+  }, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(byModel(buckets), {
+      'deepseek-chat': [29095755, 0, 0, 203173],
+      // MiniMax speaks the Anthropic protocol, MiMo does not.
+      'MiniMax-M3.1-Flash': [1304575, 29036, 0, 169185],
+      'mimo-v2.6-flash': [101940, 687424, 0, 14639],
+    });
+    assert.equal(buckets.find(b => b.model === 'deepseek-chat').bucketStart, midnight(2026, 3, 18));
+  });
+});
+
 test('QwenPaw uploads only the last name of a model id that is a path or URL', async () => {
   const locations = [
     '/home/alice/models/Qwen3.5', '/home/alice/models/Qwen3.5/', '~/alice/Qwen3.5', './alice/Qwen3.5', '../alice/Qwen3.5',
