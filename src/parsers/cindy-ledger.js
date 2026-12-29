@@ -3,7 +3,7 @@ import { aggregateToBuckets } from './aggregate.js';
 import { toCount } from './fs-utils.js';
 import {
   isSqliteUnavailableError,
-  queryDbJsonSnapshot,
+  queryDbJsonSnapshotOnLock,
   sqliteUnavailableError,
 } from './sqlite.js';
 
@@ -75,7 +75,7 @@ export function readCindyHarnessUsage(agentKind) {
   const rows = [];
   for (const dbPath of dbPaths) {
     try {
-      const dbRows = queryDbJsonSnapshot(dbPath, CINDY_USAGE_SQL, {
+      const dbRows = queryDbJsonSnapshotOnLock(dbPath, CINDY_USAGE_SQL, {
         tempPrefix: 'vibe-usage-cindy-',
       });
       for (const row of dbRows) rows.push(row);

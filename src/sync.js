@@ -16,6 +16,7 @@ import { extraRootList } from './extra-roots.js';
 import { bucketStartRange, planKikiMigration } from './kiki-migration.js';
 import { MAGPIE_SOURCES, chooseMagpieStartAt, planMagpieMigration } from './magpie-migration.js';
 import { createMagpieContext } from './parsers/magpie.js';
+import { removeStaleSnapshots } from './parsers/sqlite.js';
 import { isDaemonInstalled, isDaemonLaunchBroken } from './daemon-service.js';
 import {
   CODEX_ULTRAFAST_ALL_HISTORY, CODEX_ULTRAFAST_HOLD_FAILURE, CODEX_ULTRAFAST_HOLD_WARNING,
@@ -325,6 +326,7 @@ export async function runSync(options = {}) {
     migrateStateIdentityApiUrl();
     persistApiUrlMigration();
   } catch { /* The in-memory URL is already the new one for this run. */ }
+  removeStaleSnapshots();
   const record = beginSyncRecord({ surface: options.surface ?? 'cli' });
   try {
     const ingested = await runSyncPasses(options, config, record);

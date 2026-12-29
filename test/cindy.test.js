@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -15,6 +15,7 @@ import {
 } from '../src/parsers/cindy-ledger.js';
 import { parsers } from '../src/parsers/index.js';
 import { parse as parsePi } from '../src/parsers/pi-coding-agent.js';
+import { countCopies } from '../test-support/count-copies.js';
 
 async function loadDatabaseSync(t) {
   try {
@@ -140,7 +141,9 @@ test('Cindy ledger augments Codex and Pi without duplicating Claude transcripts'
     assert.ok(detectInstalledTools().some((tool) => tool.id === 'cindy'));
     assert.equal('cindy' in parsers, false);
 
+    const copies = countCopies(t);
     const codex = readCindyHarnessUsage('codex');
+    assert.deepEqual(readdirSync(globalDir).sort(), ['cindy-global-owner.db', 'cindy-global-owner.db.bak']);
     assert.deepEqual(codex.sessions, []);
     assert.deepEqual(codex.buckets, [{
       source: 'codex',
@@ -157,6 +160,8 @@ test('Cindy ledger augments Codex and Pi without duplicating Claude transcripts'
     }]);
 
     const pi = readCindyHarnessUsage('pi');
+    // Every sync reads each ledger twice (Codex, Pi): never through a copy (#325).
+    assert.equal(copies.stop().count, 0);
     assert.deepEqual(pi.buckets, [{
       source: 'pi-coding-agent',
       model: 'anthropic/claude-sonnet-4-6',

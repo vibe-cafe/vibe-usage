@@ -286,9 +286,9 @@ export function resolveUsageTimestamp(rec, stepTimestampsByIdx) {
 function queryCascadeDb(conversationsDir, cascadeId, sql) {
   const dbPath = join(conversationsDir, `${cascadeId}.db`);
   try {
-    // The App can hold the live DB open; queryDbJsonSnapshotOnLock copies the
-    // WAL set to a temp dir and retries on "database is locked" so one active
-    // cascade does not make the whole Antigravity parser go empty.
+    // The App can hold the live DB open; while it stays locked,
+    // queryDbJsonSnapshotOnLock reads a temp copy of the WAL set, so one
+    // active cascade does not make the whole Antigravity parser go empty.
     return queryDbJsonSnapshotOnLock(dbPath, sql, { tempPrefix: 'vibe-usage-antigravity-' });
   } catch (err) {
     if (isSqliteUnavailableError(err)) throw sqliteUnavailableError('Antigravity');
@@ -527,6 +527,8 @@ export function readDbCascadeBundle(conversationsDir, cascadeId, options = {}) {
     res = withNodeSqliteSnapshotOnLock(
       dbPath,
       (db) => {
+        // This runs again when the App wrote the store meanwhile.
+        if (options.missingTables) options.missingTables.length = 0;
         let stepRows;
         try {
           const rows = db.prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx').all();
