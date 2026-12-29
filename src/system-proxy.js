@@ -117,17 +117,39 @@ function byHost(answer, readable, pac) {
  * not run or did not finish throws instead (it could not tell where the
  * settings are); the apps' 2026-11-25 check keeps reading it as per user.
  */
-function windowsInternetSettings(run, { strict = false } = {}) {
-  const query = key => run('reg', ['query', key], {
+function windowsInternetSettings(run, options) {
+  return windowsQuery(run, windowsSettingsKey(run, options));
+}
+
+function windowsQuery(run, key) {
+  return run('reg', ['query', key], {
     encoding: 'utf8', timeout: 2000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
   });
+}
+
+function windowsSettingsKey(run, { strict = false } = {}) {
   let machineWide = false;
   try {
-    machineWide = /\bProxySettingsPerUser\s+REG_DWORD\s+0x0+\b/i.test(query(WINDOWS_POLICY_KEY));
+    machineWide = /\bProxySettingsPerUser\s+REG_DWORD\s+0x0+\b/i.test(windowsQuery(run, WINDOWS_POLICY_KEY));
   } catch (error) {
     if (strict && !(error?.status === 1 && !error.signal)) throw error;
   }
-  return query(`${machineWide ? 'HKLM' : 'HKCU'}\\${WINDOWS_SETTINGS_KEY}`);
+  return `${machineWide ? 'HKLM' : 'HKCU'}\\${WINDOWS_SETTINGS_KEY}`;
+}
+
+/**
+ * Whether "Automatically detect settings" is surely off: bit 0x08 of the ninth
+ * byte of `DefaultConnectionSettings`. It is on by default, so a value that is
+ * missing or cannot be read does not count as off.
+ */
+export function windowsAutoDetectOff(run = execFileSync) {
+  try {
+    const text = windowsQuery(run, `${windowsSettingsKey(run)}\\Connections`);
+    const bytes = /\bDefaultConnectionSettings\s+REG_BINARY\s+([0-9a-f]{18,})/i.exec(text)?.[1];
+    return bytes !== undefined && (parseInt(bytes.slice(16, 18), 16) & 0x08) === 0;
+  } catch {
+    return false;
+  }
 }
 
 /** The test hook's recorded `show State:/Network/Global/Proxies`; none: the store cannot be read. */

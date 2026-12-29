@@ -726,3 +726,54 @@ test('daemon install replaces a broken registration and still refuses a working 
     }
   });
 });
+
+test('daemon status, auto-update and uninstall for a service that updates itself', { skip: !servicePlatform }, () => {
+  withServiceHome(({ root, unitFile, run }) => {
+    const config = join(root, 'config');
+    const lines = () => run('daemon', 'status').stdout.split('\n').map(line => line.trim());
+    const npx = join(dirname(process.execPath), 'npx');
+    writeUnit(unitFile, process.execPath, bin, { mode: 'npx', npxPath: npx, nodeDir: dirname(npx) });
+
+    const fresh = lines();
+    assert.ok(fresh.includes('运行方式: npx @vibe-cafe/vibe-usage@latest（登录时使用最新版）'), fresh.join('\n'));
+    assert.ok(fresh.includes('自动更新: 开启（npx @vibe-cafe/vibe-usage daemon auto-update off 关闭）'), fresh.join('\n'));
+    assert.ok(fresh.includes('上次检查: 还没有（后台服务运行满一天后开始，每天一次）'), fresh.join('\n'));
+    assert.equal(fresh.some(line => line.startsWith('当前版本')), false);
+
+    mkdirSync(join(root, 'state'), { recursive: true });
+    const at = minutes => new Date(Date.UTC(2026, 11, 29, 3, minutes)).toISOString();
+    writeFileSync(join(root, 'state', 'sync-history.json'), JSON.stringify({ schemaVersion: 1, entries: [
+      { startedAt: at(0), endedAt: at(1), surface: 'daemon', cliVersion: '0.90.0', result: 'success' },
+      { startedAt: at(2), endedAt: at(3), surface: 'cli', cliVersion: '0.95.0', result: 'success' },
+    ] }));
+    mkdirSync(join(config, 'daemon-cli', '0.91.0'), { recursive: true });
+    const checked = (fields, expected) => {
+      writeFileSync(join(config, 'daemon-cli', 'check.json'), JSON.stringify({ attemptAt: at(4), ...fields }));
+      const shown = lines().find(line => line.startsWith('上次检查'));
+      assert.match(shown, /^上次检查: 2026-12-(28|29|30) \d\d:\d4，/);
+      assert.equal(shown.split('，').slice(1).join('，'), expected);
+    };
+    checked({ result: 'installed', version: '0.91.0' }, '已备好 0.91.0，下次同步起使用');
+    checked({ result: 'current', version: '0.90.0' }, '已是最新版');
+    checked({ result: 'route' }, '跟不上当前的代理设置，没有联网');
+    checked({ result: 'something later' }, '没有完成');
+    assert.ok(lines().includes('当前版本: 0.90.0'), 'the version of the last background sync');
+
+    assert.match(run('daemon', 'auto-update', 'off').stdout, /后台服务自动更新已关闭，登录时仍会使用最新版/);
+    assert.ok(lines().includes('自动更新: 关闭（npx @vibe-cafe/vibe-usage daemon auto-update on 开启）'));
+    for (const args of [[], ['no']]) {
+      const wrong = run('daemon', 'auto-update', ...args);
+      assert.equal(wrong.status, 1);
+      assert.match(wrong.stderr, /auto-update <on\|off>/);
+    }
+
+    assert.equal(run('daemon', 'uninstall').status, 0);
+    assert.equal(existsSync(join(config, 'daemon-cli')), false);
+    assert.equal(readFileSync(join(config, 'daemon-auto-update'), 'utf8'), 'off\n', 'the switch outlives the service');
+
+    // A pinned service never updates itself, so none of this is about it.
+    writeUnit(unitFile, process.execPath, bin);
+    assert.equal(lines().some(line => /自动更新|上次检查/.test(line)), false);
+    assert.match(run('daemon', 'auto-update', 'on').stdout, /当前后台服务固定在一个版本上，不会自动更新/);
+  });
+});
