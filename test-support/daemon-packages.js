@@ -31,13 +31,23 @@ export const parsers = {
 };
 `;
 
-/** This package as `version` at `root`; `edit(file => text)` changes sources by path. */
-export function writePackage(root, version, { behavior = null, engines, edit = {} } = {}) {
+const CHECKS_LINE = /^const CHECKS_ENABLED = (?:true|false);/m;
+
+/**
+ * This package as `version` at `root`. `checks`: whether it makes the daily
+ * checks, whatever the source says now, so that the release which calls them
+ * off passes these tests too. `edit` changes sources, `{ path: text => text }`.
+ */
+export function writePackage(root, version, { behavior = null, engines, checks = true, edit = {} } = {}) {
   mkdirSync(root, { recursive: true });
   for (const part of ['bin', 'src']) cpSync(join(ROOT, part), join(root, part), { recursive: true });
   const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   writeFileSync(join(root, 'package.json'), JSON.stringify({ ...manifest, version, ...(engines ? { engines: { node: engines } } : {}) }));
   writeFileSync(join(root, 'src', 'parsers', 'index.js'), stubParsers(behavior));
+  const update = join(root, 'src', 'daemon-update.js');
+  const text = readFileSync(update, 'utf8');
+  if (!CHECKS_LINE.test(text)) throw new Error('CHECKS_ENABLED is not where writePackage() looks for it');
+  writeFileSync(update, text.replace(CHECKS_LINE, `const CHECKS_ENABLED = ${checks};`));
   for (const [file, change] of Object.entries(edit)) {
     const before = readFileSync(join(root, file), 'utf8');
     const after = change(before);

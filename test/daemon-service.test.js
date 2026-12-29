@@ -351,7 +351,11 @@ test('Windows finds the processes of the service, but neither the command that a
 
 test('Windows starts the task only once the cmd of its last run is gone, and checks that it stays', () => {
   const lines = windowsStartLines("C:\\Users\\O'Neil [x]\\.vibe-usage\\daemon-task.cmd");
-  const at = text => lines.findIndex(line => line.includes(text));
+  const at = text => {
+    const index = lines.findIndex(line => line.includes(text));
+    assert.ok(index >= 0, `${text} is missing`);
+    return index;
+  };
   // Quotes doubled for PowerShell, brackets escaped for -like.
   assert.ok(lines[1].includes("$_.Name -ieq 'cmd.exe' -and $_.CommandLine -like '*C:\\Users\\O''Neil [[]x[]]\\.vibe-usage\\daemon-task.cmd*'"), lines[1]);
   assert.match(lines[1], /^while .*\$deadline\) \{ Start-Sleep -Milliseconds 200 \}$/);

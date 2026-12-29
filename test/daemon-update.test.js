@@ -2,14 +2,13 @@
 // when something is wrong, and that its requests follow the user's proxy or
 // are not sent. The real command against stand-ins on loopback, in temporary
 // homes; the machine's own npm and proxy settings are never read.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { COLLECTOR_VERSION } from '../src/client-meta.js';
 import { preparedVersions } from '../src/daemon-cli.js';
 import { download, unpack } from '../src/daemon-update.js';
@@ -21,8 +20,12 @@ import {
   deadPort, proxyStandIns, regQuery, RESOLVE_SECURE_HOST, scutilTop, SECURE_HOST, systemProxyHook, TEST_CA_FILE,
 } from '../test-support/proxy-stand-ins.js';
 
-const BIN = fileURLToPath(new URL('../bin/vibe-usage.js', import.meta.url));
 const DAY = 24 * 60 * 60_000;
+
+// This release with the checks on, also in the one that calls them off.
+const COPY = mkdtempSync(join(tmpdir(), 'vibe-usage-update-'));
+after(() => rmSync(COPY, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+const BIN = join(writePackage(COPY, COLLECTOR_VERSION), 'bin', 'vibe-usage.js');
 
 /** `daemon check-update` as the service runs it. */
 function checkUpdate(env, ...args) {

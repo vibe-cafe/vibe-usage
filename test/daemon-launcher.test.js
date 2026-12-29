@@ -256,7 +256,7 @@ test('a new release is fetched after a day, syncs from the next round on, and ca
   assert.deepEqual(s.registry.paths(), [], 'once a day');
 
   // The release that stops the checks: the same service moves to it, then asks no more.
-  s.release('0.92.0', { edit: { 'src/daemon-update.js': text => text.replace('CHECKS_ENABLED = true', 'CHECKS_ENABLED = false') } });
+  s.release('0.92.0', { checks: false });
   const yesterday = () => writeFileSync(join(s.dir, 'check.json'), JSON.stringify({ attemptAt: new Date(Date.now() - DAY).toISOString() }));
   s.clock.now += DAY;
   yesterday();
