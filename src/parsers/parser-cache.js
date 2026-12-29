@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url);
 // falls back cleanly to raw parsing with identical output.
 const SCHEMA_VERSION = 2;
 
-// Every snapshot manifest and every file entry key is stamped with the CLI
+// The key of every snapshot and every file entry is stamped with the CLI
 // version. A cache written by another release is never reused, so a parser
 // fix reaches unchanged files (and a `reset` re-uploads what this release
 // computes) without anyone remembering to bump a per-parser constant.
@@ -26,12 +26,13 @@ function stampVersion(value) {
   return `${cacheVersion()}|${value}`;
 }
 
-// The stamp is in the entry key, not only in the value, so releases running
-// side by side (a background service keeps its version until it restarts, a
-// desktop app takes the newest) each keep their own entries. Under one shared
-// key each sync replaced the other release's, and both read every unchanged
-// store again each time (#325). What a release no longer in use left behind
-// goes after a week; one still running then reads its files once more.
+// The stamp is in the key, not only in the value, so releases running side by
+// side (a background service keeps its version until it restarts, a desktop
+// app takes the newest) each keep their own rows. Under one shared key each
+// sync replaced the other release's, and both read every unchanged store again
+// each time (#325; file entries through 0.15.25, snapshots through 0.15.26).
+// What a release no longer in use left behind goes after a week; one still
+// running then reads its files once more.
 const OTHER_RELEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 let nodeSqlite; // undefined = not tried, null = unavailable
@@ -248,7 +249,7 @@ export function loadSourceSnapshot(source, algoVersion, manifest) {
   if (!manifest) return null;
   const raw = withCacheDb((db) => {
     return db.prepare('SELECT payload FROM source_snapshots WHERE source = ? AND algo_version = ? AND manifest = ?')
-      .get(source, algoVersion, stampVersion(manifest))?.payload;
+      .get(stampVersion(source), algoVersion, manifest)?.payload;
   });
   if (typeof raw !== 'string') return null;
   try {
@@ -258,7 +259,10 @@ export function loadSourceSnapshot(source, algoVersion, manifest) {
   }
 }
 
-/** L1: Persist a whole-source pre-aggregated snapshot. */
+/**
+ * L1: Persist a whole-source pre-aggregated snapshot, and remove those another
+ * release wrote over a week ago, whatever their source.
+ */
 export function saveSourceSnapshot(source, algoVersion, manifest, payload) {
   if (!manifest) return false;
   let serialized;
@@ -272,7 +276,10 @@ export function saveSourceSnapshot(source, algoVersion, manifest, payload) {
     db.prepare(
       `INSERT OR REPLACE INTO source_snapshots (source, algo_version, manifest, payload, updated_at)
        VALUES (?, ?, ?, ?, ?)`,
-    ).run(source, algoVersion, stampVersion(manifest), serialized, Date.now());
+    ).run(stampVersion(source), algoVersion, manifest, serialized, Date.now());
+    const prefix = stampVersion('');
+    db.prepare('DELETE FROM source_snapshots WHERE substr(source, 1, ?) <> ? AND updated_at < ?')
+      .run(prefix.length, prefix, Date.now() - OTHER_RELEASE_TTL_MS);
     return true;
   }));
 }
