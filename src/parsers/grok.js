@@ -332,7 +332,7 @@ function cachedSession(row, signature) {
   }
 }
 
-function stageSession(updates, key, signature, parsed) {
+function stageSession(updates, cacheAlgo, key, signature, parsed) {
   // JSON would turn a non-finite counter into null, changing the sum when
   // combined with another session. Never persist an unexpected model object.
   if (!Number.isFinite(parsed.unreadTurns) || parsed.entries.some(entry =>
@@ -348,7 +348,7 @@ function stageSession(updates, key, signature, parsed) {
   // A cold history can outlast a desktop sync. Keep completed work for
   // the next run without holding a transaction while reading source files.
   if (updates.length >= CACHE_BATCH_SIZE) {
-    commitFileEntries(SOURCE, GROK_CACHE_ALGO, updates);
+    commitFileEntries(SOURCE, cacheAlgo, updates);
     updates.length = 0;
   }
 }
@@ -473,11 +473,15 @@ export async function parse({ extraRoots = [] } = {}) {
 
   const selected = roots.length > 1 ? selectCopies(candidates) : candidates;
   const cacheOn = parserCacheAvailable();
-  // Local dates depend on TZ. Node majors also differ in how readline
-  // splits JSON strings containing Unicode line separators.
-  const context = cacheOn ? [localTimeZoneToken(), process.versions.node.split('.')[0]].join('|') : null;
+  // Node majors differ in how readline splits JSON strings containing Unicode
+  // line separators, so none may use another's result. Each has its own rows:
+  // the desktop app bundles its Node, a background service uses the user's, and
+  // with the major in the signature they replaced each other's on every sync.
+  const cacheAlgo = GROK_CACHE_ALGO * 1000 + Number(process.versions.node.split('.')[0]);
+  // Local dates depend on TZ.
+  const context = cacheOn ? localTimeZoneToken() : null;
   const cached = cacheOn
-    ? loadFileEntries(SOURCE, GROK_CACHE_ALGO, selected.map(s => s.sessionPath))
+    ? loadFileEntries(SOURCE, cacheAlgo, selected.map(s => s.sessionPath))
     : null;
   const updates = [];
   const entries = [];
@@ -505,7 +509,7 @@ export async function parse({ extraRoots = [] } = {}) {
       if (signature && !session.failed && !group.failed
         && inputToken(group.cwdFile) === group.cwdToken
         && sessionSignature(session, context) === signature) {
-        stageSession(updates, sessionPath, signature, parsed);
+        stageSession(updates, cacheAlgo, sessionPath, signature, parsed);
       }
     }
 
@@ -522,9 +526,9 @@ export async function parse({ extraRoots = [] } = {}) {
   }
 
   if (cacheOn) {
-    commitFileEntries(SOURCE, GROK_CACHE_ALGO, updates);
+    commitFileEntries(SOURCE, cacheAlgo, updates);
     // An unselected copy is still live and may win on the next run.
-    pruneFileEntries(SOURCE, GROK_CACHE_ALGO, scannedDirs, candidates.map(s => s.sessionPath));
+    pruneFileEntries(SOURCE, cacheAlgo, scannedDirs, candidates.map(s => s.sessionPath));
   }
 
   return {

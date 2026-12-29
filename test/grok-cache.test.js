@@ -11,7 +11,10 @@ const require = createRequire(import.meta.url);
 let DatabaseSync;
 try { ({ DatabaseSync } = require('node:sqlite')); } catch { /* Node 20 */ }
 const needsCache = { skip: !DatabaseSync && 'node:sqlite unavailable' };
-const cache = () => loadFileEntries('grok', 1);
+// One set of rows per Node major, see parse().
+const algo = major => 1000 + Number(major);
+const nodeMajor = process.versions.node.split('.')[0];
+const cache = (major = nodeMajor) => loadFileEntries('grok', algo(major));
 const lines = (...records) => records.map(record => JSON.stringify(record)).join('\n') + '\n';
 const start = 1790000000;
 const update = (timestamp, sessionUpdate, usage) =>
@@ -190,7 +193,7 @@ test('Grok treats damaged entries as misses and recomputes every session after a
   session('b', turn(20));
   const cold = await observed();
   for (const payload of ['{', '{"events":[null]}']) {
-    assert.ok(commitFileEntries('grok', 1, [{ key: a, sig: cache().get(a).sig, payload }]));
+    assert.ok(commitFileEntries('grok', algo(nodeMajor), [{ key: a, sig: cache().get(a).sig, payload }]));
     const repaired = await observed();
     assert.deepEqual(repaired.reads, [join(a, 'summary.json'), join(a, 'updates.jsonl')]);
     identical(repaired.result, cold.result);
@@ -198,6 +201,49 @@ test('Grok treats damaged entries as misses and recomputes every session after a
   process.env.VIBE_USAGE_PARSER_CACHE_VERSION = 'another-release';
   assert.deepEqual(await observed(), cold);
   assert.deepEqual((await observed()).reads, []);
+});
+
+// A desktop app on its bundled Node 24 and a background service on Node 22.
+const realNode = Object.getOwnPropertyDescriptor(process.versions, 'node');
+function asNode(t, major) {
+  t.after(() => Object.defineProperty(process.versions, 'node', realNode));
+  Object.defineProperty(process.versions, 'node', { ...realNode, value: `${major}.1.0` });
+}
+
+test('Grok: two Node majors taking turns read an unchanged session once each', needsCache, async t => {
+  const { session } = fixture(t);
+  // More than one batch, so entries committed while reading count too.
+  for (let i = 0; i < 513; i += 1) session(`s${i}`, turn(10));
+  asNode(t, 22);
+  const cold = await observed();
+  asNode(t, 24);
+  const other = await observed();
+  assert.equal(cold.reads.length, 1026);
+  assert.deepEqual(other.reads, cold.reads, 'the rows of another major are never used');
+  identical(other.result, cold.result);
+  for (const major of [22, 24, 22, 24]) {
+    asNode(t, major);
+    const { reads, result } = await observed();
+    assert.equal(reads.length, 0, `Node ${major}`);
+    identical(result, cold.result);
+  }
+});
+
+test('Grok prunes a deleted session only from the rows of the Node major that runs', needsCache, async t => {
+  const { session } = fixture(t);
+  const a = session('a', turn(10));
+  const gone = session('gone', turn(20));
+  for (const major of [22, 24]) {
+    asNode(t, major);
+    await parse();
+  }
+  rmSync(gone, { recursive: true });
+  await parse();
+  const rows = [22, 24].map(major => [...cache(major).keys()].sort());
+  asNode(t, 22);
+  assert.deepEqual((await observed()).reads, []);
+  assert.deepEqual(rows, [[a, gone].sort(), [a]]);
+  assert.deepEqual([...cache(22).keys()], [a]);
 });
 
 test('Grok retries a growing file and a transient read failure even if the next stat is unchanged', needsCache, async t => {

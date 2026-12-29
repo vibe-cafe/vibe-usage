@@ -192,6 +192,86 @@ test('pruning leaves another release\'s file entries alone for a week', { skip: 
   assert.deepEqual(stored(), [`1.0.1|${root}/a.db`], 'its own entries do not age');
 });
 
+// Through 0.15.26 the source had one row, with the version in the manifest: a
+// background service and a desktop app of two releases replaced each other's
+// snapshot on every sync.
+test('two releases taking turns each keep their snapshot and read an unchanged store once', { skip: !hasNodeSqlite }, async (t) => {
+  const dir = withTempCache(t);
+  const store = join(dir, 'opencode');
+  mkdirSync(store);
+  const sqlite = require('node:sqlite');
+  const { DatabaseSync } = sqlite;
+  const db = new DatabaseSync(join(store, 'opencode.db'));
+  db.exec('CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)');
+  db.prepare('INSERT INTO message VALUES (?, ?, ?)').run('m1', 'ses_1', JSON.stringify({ role: 'assistant',
+    time: { created: 1790000000000 }, modelID: 'test-model', path: { root: '/w/app' },
+    tokens: { input: 7, output: 3, reasoning: 0, cache: { read: 0, write: 0 } } }));
+  db.close();
+  process.env.VIBE_USAGE_OPENCODE_DIRS = store;
+  const { parse } = await import('../src/parsers/opencode.js');
+
+  let opened = 0;
+  t.after(() => { sqlite.DatabaseSync = DatabaseSync; });
+  sqlite.DatabaseSync = class extends DatabaseSync {
+    constructor(...args) {
+      if (String(args[0]).includes('opencode.db')) opened += 1;
+      super(...args);
+    }
+  };
+  const sync = async (version) => {
+    process.env.VIBE_USAGE_PARSER_CACHE_VERSION = version;
+    opened = 0;
+    return { result: await parse(), opened };
+  };
+  const { result, opened: first } = await sync('1.0.0');
+  assert.equal(result.buckets[0].inputTokens, 7);
+  assert.equal(first, 1);
+  assert.deepEqual(await sync('1.0.1'), { result, opened: 1 }, 'a new release reads the store once');
+  for (const version of ['1.0.0', '1.0.1', '1.0.0', '1.0.1']) {
+    assert.deepEqual(await sync(version), { result, opened: 0 }, `${version}, taking turns`);
+  }
+
+  // A row 0.15.26 or earlier wrote for the same store: not used, not touched.
+  const cache = new DatabaseSync(parserCachePath());
+  try {
+    cache.exec(`INSERT INTO source_snapshots
+      SELECT 'opencode', algo_version, '0.15.26|' || manifest, '{"buckets":[{"stale":true}],"sessions":[]}', updated_at
+      FROM source_snapshots WHERE source = '1.0.1|opencode'`);
+    const older = cache.prepare("SELECT * FROM source_snapshots WHERE source = 'opencode'");
+    const before = older.get();
+    assert.ok(before);
+    assert.deepEqual(await sync('1.0.1'), { result, opened: 0 });
+    assert.deepEqual(await sync('1.0.2'), { result, opened: 1 });
+    assert.deepEqual(older.get(), before);
+  } finally {
+    cache.close();
+  }
+});
+
+test('saving a snapshot removes those another release wrote over a week ago', { skip: !hasNodeSqlite }, (t) => {
+  withTempCache(t);
+  const { DatabaseSync } = require('node:sqlite');
+  process.env.VIBE_USAGE_PARSER_CACHE_VERSION = '1.0.1';
+  assert.equal(saveSourceSnapshot('dsh', 4, 'm', {}), true);
+  const db = new DatabaseSync(parserCachePath());
+  try {
+    const insert = db.prepare("INSERT INTO source_snapshots VALUES (?, ?, 'm', '{}', ?)");
+    const daysAgo = days => Date.now() - days * 24 * 60 * 60 * 1000;
+    // 'opencode': an unstamped row of 0.15.26 or earlier.
+    for (const [source, algo] of [['opencode', 2], ['1.0.0|opencode', 2], ['1.0.0|dsh', 3], ['1.0.10|qoder', 2]]) {
+      insert.run(source, algo, daysAgo(8));
+      insert.run(source, algo + 10, daysAgo(6));
+    }
+    insert.run('1.0.1|claude-code', 2, daysAgo(60)); // its own do not age
+    assert.equal(saveSourceSnapshot('dsh', 4, 'm2', {}), true);
+    const left = db.prepare('SELECT source, algo_version FROM source_snapshots').all();
+    assert.deepEqual(left.map(row => `${row.source} ${row.algo_version}`).sort(),
+      ['1.0.0|dsh 13', '1.0.0|opencode 12', '1.0.1|claude-code 2', '1.0.1|dsh 4', '1.0.10|qoder 12', 'opencode 12'].sort());
+  } finally {
+    db.close();
+  }
+});
+
 test('after an upgrade a parser recomputes instead of returning the older release\'s snapshot', { skip: !hasNodeSqlite }, async (t) => {
   const dir = withTempCache(t);
   const store = join(dir, 'opencode');
@@ -212,7 +292,7 @@ test('after an upgrade a parser recomputes instead of returning the older releas
   assert.equal(fresh.buckets[0].inputTokens, 7);
   // Stand-in for "release 1.0.0 computed something a later release fixes".
   const cache = new DatabaseSync(parserCachePath());
-  cache.prepare("UPDATE source_snapshots SET payload = ? WHERE source = 'opencode'")
+  cache.prepare("UPDATE source_snapshots SET payload = ? WHERE source = '1.0.0|opencode'")
     .run(JSON.stringify({ buckets: [{ stale: true }], sessions: [] }));
   cache.close();
   assert.deepStrictEqual((await parse()).buckets, [{ stale: true }], 'same release reuses its snapshot');

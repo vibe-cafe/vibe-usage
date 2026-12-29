@@ -1682,7 +1682,7 @@ test('an unfinished bridge check preserves pre-cut Claude state and shared activ
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(parserCachePath(), { readOnly: true });
     t.after(() => db.close());
-    snapshot = db.prepare("SELECT * FROM source_snapshots WHERE source = 'claude-code'");
+    snapshot = db.prepare("SELECT * FROM source_snapshots WHERE source LIKE '%|claude-code'");
   }
   const baseline = snapshot?.get();
   if (snapshot) assert.ok(baseline);
