@@ -34,9 +34,10 @@ async function service(t, own = '0.90.0', options = {}) {
   const env = { ...home.env, VIBE_USAGE_DAEMON_REGISTRY: registry.url };
   const clock = { now: Date.now() };
   const lines = [];
-  const inProcess = { runs: 0 };
+  // The last resorts, only counted: the check would read this process's own home and ask the real registry.
+  const inProcess = { runs: 0, checks: [] };
   const launcher = createLauncher({
-    syncInProcess: async () => { inProcess.runs += 1; }, ownVersion: own, ownRoot, dir: home.dir, switchFile: home.switchFile,
+    syncInProcess: async () => { inProcess.runs += 1; }, checkInProcess: async options => { inProcess.checks.push(options); }, ownVersion: own, ownRoot, dir: home.dir, switchFile: home.switchFile,
     env, now: () => clock.now, node: () => process.execPath, log: line => lines.push(line), ...options.launcher,
   });
   let tokens = 0;
@@ -432,9 +433,27 @@ test('its own files are gone: it syncs in-process unless a newer version has syn
   assert.equal(s.inProcess.runs, 1);
   writePrepared(s.dir, '0.91.0');
   assert.deepEqual(await s.round(), ['0.91.0']);
+  assert.deepEqual(s.inProcess.checks, []);
   rmSync(s.dir, { recursive: true });
   assert.match((await s.round()).message, /0\.91\.0 is gone/);
   assert.equal(s.inProcess.runs, 1);
+  assert.deepEqual(s.inProcess.checks, [{ now: true, dir: s.dir, node: process.execPath }]);
+});
+
+test('its own files are gone and nothing newer is there: it goes on in-process and checks itself, once a day', async t => {
+  const s = await service(t);
+  s.release('0.91.0');
+  rmSync(s.ownRoot, { recursive: true });
+  await s.round();
+  s.clock.now += DAY - 1;
+  await s.round();
+  assert.deepEqual([s.inProcess.runs, s.inProcess.checks.length], [2, 0]);
+  s.clock.now += 1;
+  await s.round();
+  assert.deepEqual([s.inProcess.runs, s.inProcess.checks], [3, [{ now: false, dir: s.dir, node: process.execPath }]]);
+  // What such a check fetched is used from the next round on.
+  writePrepared(s.dir, '0.91.0');
+  assert.deepEqual(await s.round(), ['0.91.0']);
 });
 
 test('nothing is left on disk: the service itself fetches the version it synced with, and goes on', async t => {

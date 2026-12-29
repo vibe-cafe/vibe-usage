@@ -440,6 +440,44 @@ test('Windows: automatic detection stops the check only when the system finds a 
   }), false);
   // A proxy the settings name is followed (or refused) by its route.
   assert.deepEqual(windows({ settings: regQuery({ server: '127.0.0.1:7890' }), answer: 'FOUND' }), [false, false]);
+  assert.deepEqual(windows({ settings: regQuery({ enable: false, pac: 'http://127.0.0.1/p.pac' }), answer: 'FOUND' }), [false, false]);
+  // One for http only sends https direct, unless the detection finds another.
+  assert.deepEqual(windows({ settings: regQuery({ server: 'http=127.0.0.1:7890' }), answer: 'FOUND' }), [true, true]);
+  assert.deepEqual(windows({ settings: regQuery({ server: 'http=127.0.0.1:7890' }) }), [false, true]);
+  assert.deepEqual(windows({ settings: regQuery({ server: '???' }) }), [true, false], 'unreadable');
+});
+
+test('Windows: the check itself sends nothing where automatic detection finds a proxy or the settings cannot be read', { skip: process.platform === 'win32' }, async t => {
+  const h = await setup(t);
+  h.registry.latest = { version: COLLECTOR_VERSION, bytes: Buffer.from('not needed') };
+  // Stand-ins for the two Windows programs, which a shell script can only be elsewhere.
+  h.writeFile('bin/reg', `#!/bin/sh
+case "$2" in
+  HKLM*) exit 1 ;;
+  *Connections) echo '    DefaultConnectionSettings    REG_BINARY    460000000500000009000000' ;;
+  *) if [ -f "$HOME/fail-once" ]; then rm "$HOME/fail-once"; exit 1; fi; cat "$HOME/settings" ;;
+esac
+`);
+  h.writeFile('bin/powershell.exe', '#!/bin/sh\ncat "$HOME/detected"\n');
+  for (const name of ['reg', 'powershell.exe']) chmodSync(join(h.root, 'bin', name), 0o755);
+  const env = { ...h.env, PATH: `${join(h.root, 'bin')}:/usr/bin:/bin`,
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent("Object.defineProperty(process, 'platform', { value: 'win32' })")}` };
+  delete env.VIBE_USAGE_SYSTEM_PROXY;
+  const none = regQuery({ enable: false });
+  for (const [what, settings, detected, failOnce, result, requests] of [
+    ['no proxy, none detected', none, 'ERROR 12180', false, 'current', 1],
+    ['no proxy, one detected', none, 'FOUND', false, 'route', 0],
+    ['a proxy for http only, another detected', regQuery({ server: 'http=127.0.0.1:9' }), 'FOUND', false, 'route', 0],
+    ['settings that can be read only the second time', none, 'ERROR 12180', true, 'route', 0],
+  ]) {
+    rmSync(h.dir, { recursive: true, force: true });
+    h.writeFile('settings', settings);
+    h.writeFile('detected', detected);
+    if (failOnce) h.writeFile('fail-once', '');
+    const { output } = await checkUpdate(env);
+    assert.equal(h.check().result, result, `${what}: ${output}`);
+    assert.equal(h.registry.paths().length, requests, what);
+  }
 });
 
 test('Windows: the system answers the detection', { skip: process.platform !== 'win32' }, () => {

@@ -520,6 +520,43 @@ function daemonProcessKillLines(invocation) {
     : [];
 }
 
+/**
+ * Waits until no cmd.exe runs the task's `daemon-task.cmd` any more, at most
+ * `seconds`, then ends what is left with everything it started. The service's
+ * node is killed on its own, and the cmd and npx around it take a moment to
+ * notice. Until then that cmd holds daemon.log, which a second one cannot open
+ * for its own `>>`: it skips the whole line and exits, and the service is gone
+ * with nothing written anywhere.
+ */
+export function windowsWaitForExitLines(cmdPath, seconds = 10) {
+  const running = `@(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'cmd.exe' -and $_.CommandLine -like ${psString(`*${psLikeFragment(cmdPath)}*`)} })`;
+  return [
+    `$deadline = (Get-Date).AddSeconds(${seconds})`,
+    `while (${running}.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }`,
+    `$left = ${running}`,
+    'if ($left.Count -gt 0) {',
+    '  $left | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F | Out-Null }',
+    '  Start-Sleep -Milliseconds 500',
+    '}',
+  ];
+}
+
+const NOT_RUNNING = 'NOT_RUNNING';
+
+/** Starts the task once its last run is really over, and fails unless it is still running two seconds later. */
+export function windowsStartLines(cmdPath) {
+  const taskName = psString(SERVICE_NAME);
+  return [
+    ...windowsWaitForExitLines(cmdPath),
+    `Start-ScheduledTask -TaskName ${taskName}`,
+    '$deadline = (Get-Date).AddSeconds(10)',
+    `do { Start-Sleep -Seconds 2; $running = (Get-ScheduledTask -TaskName ${taskName}).State -eq 'Running' } until ($running -or (Get-Date) -ge $deadline)`,
+    `if (-not $running) { throw '${NOT_RUNNING}' }`,
+  ];
+}
+
+const startProblem = output => (output.includes(NOT_RUNNING) ? '服务启动后马上退出了，请再运行一次 `npx @vibe-cafe/vibe-usage daemon restart`' : output);
+
 export function isDaemonPlatform() {
   return detectPlatform() !== null;
 }
@@ -804,10 +841,10 @@ function install() {
     // decoding on e.g. zh-CN systems is ANSI, which mangles non-ASCII paths
     const result = runPowerShell(psTry([
       `Register-ScheduledTask -TaskName ${psString(SERVICE_NAME)} -Xml (Get-Content -Raw -Encoding UTF8 ${psString(paths.file)}) -Force | Out-Null`,
-      `Start-ScheduledTask -TaskName ${psString(SERVICE_NAME)}`,
+      ...windowsStartLines(paths.cmd),
     ]));
     if (!result.ok) {
-      console.error(failure(`注册/启动计划任务失败: ${result.output}`));
+      console.error(failure(`注册/启动计划任务失败: ${startProblem(result.output)}`));
       return;
     }
     console.log(success('计划任务已注册并启动。'));
@@ -1093,9 +1130,10 @@ function restart() {
       '  $deadline = (Get-Date).AddSeconds(5)',
       `  while ((Get-ScheduledTask -TaskName ${taskName}).State -eq 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }`,
       '}',
-      `Start-ScheduledTask -TaskName ${taskName}`,
+      // Also right after a `daemon stop`, when the task no longer counts as running.
+      ...windowsStartLines(paths.cmd),
     ]));
-    console.log(result.ok ? success('服务已重启。') : failure(`重启失败: ${result.output}`));
+    console.log(result.ok ? success('服务已重启。') : failure(`重启失败: ${startProblem(result.output)}`));
   }
 }
 

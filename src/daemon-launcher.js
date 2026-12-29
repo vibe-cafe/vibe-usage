@@ -16,7 +16,7 @@ import {
   readSyncReport,
 } from './daemon-cli.js';
 import { isNpxCachePath, registeredLatestNpx } from './daemon-service.js';
-import { checkForUpdate as checkInProcess } from './daemon-update.js';
+import { checkForUpdate as checkForUpdateHere } from './daemon-update.js';
 import { beginSystemProxyRound, systemProxyRoundTrouble } from './system-route.js';
 
 const SYNC_LIMIT_MS = 6 * 60 * 60_000;
@@ -79,11 +79,12 @@ function runCli({ node, bin, args, env, limitMs, onStart = () => {} }) {
 }
 
 /**
- * `{ sync, trouble }` for `daemonLoop()`. `syncInProcess` is the sync this
- * process can do itself, the last resort when no version can be started.
+ * `{ sync, trouble }` for `daemonLoop()`. `syncInProcess` and `checkInProcess`
+ * are what this process can do itself, the last resort when no version can be
+ * started.
  */
 export function createLauncher({
-  syncInProcess, ownVersion = COLLECTOR_VERSION, ownRoot = PACKAGE_ROOT, dir = daemonCliDir(), switchFile, env,
+  syncInProcess, checkInProcess = checkForUpdateHere, ownVersion = COLLECTOR_VERSION, ownRoot = PACKAGE_ROOT, dir = daemonCliDir(), switchFile, env,
   now = Date.now, node = findNode, log = writeLog, syncLimitMs = SYNC_LIMIT_MS, checkLimitMs = CHECK_LIMIT_MS,
 }) {
   let startedAt = now();
@@ -123,11 +124,11 @@ export function createLauncher({
     const nodePath = node();
     if (!nodePath) return;
     if (!cli) {
-      // Nothing left on disk to start. Without the version it synced with this
-      // service would never sync again, so here, and only here, it asks itself.
-      if (!versionGone) return;
+      // Nothing left on disk to start, so here, and only here, this process
+      // asks itself: it would otherwise stay on the release it was started
+      // with, or, without the version it synced with, never sync again.
       beginSystemProxyRound();
-      await checkInProcess({ now: true, dir, node: nodePath });
+      await checkInProcess({ now: versionGone, dir, node: nodePath });
       return;
     }
     await runCli({ node: nodePath, bin: cli.bin, args: ['check-update', ...(versionGone ? ['--now'] : [])], env, limitMs: checkLimitMs });

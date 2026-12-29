@@ -82,8 +82,10 @@ function windowsDetectedProxy(run, env) {
 
 /**
  * Whether such a proxy is in force, or may be. Proxy variables come first, as
- * everywhere, and what the Windows settings name themselves is followed or
- * refused by `serverRouteBlock()`. The `VIBE_USAGE_SYSTEM_PROXY` test hook
+ * everywhere. A proxy the Windows settings name for https is followed or refused
+ * by `serverRouteBlock()`; without one https would go direct, so the detection
+ * counts. Settings that cannot be read stop here: the route is worked out from
+ * a second reading, which may succeed. The `VIBE_USAGE_SYSTEM_PROXY` test hook
  * answers for all of the machine's settings.
  */
 export function unfollowedProxy({
@@ -92,6 +94,10 @@ export function unfollowedProxy({
   const { https, http } = chosenProxies(env);
   if (https || http || env.VIBE_USAGE_SYSTEM_PROXY?.trim()) return false;
   if (platform === 'linux') return gnomeProxy(run, env) || kdeProxy(env, home);
-  if (platform === 'win32') return settings({ platform, env, run }).kind === 'none' && windowsDetectedProxy(run, env);
+  if (platform === 'win32') {
+    const { kind, proxies } = settings({ platform, env, run });
+    if (kind === 'unreadable') return true;
+    return (kind === 'none' || (kind === 'fixed' && !proxies.https)) && windowsDetectedProxy(run, env);
+  }
   return false;
 }

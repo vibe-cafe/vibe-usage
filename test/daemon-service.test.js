@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -23,6 +23,8 @@ import {
   resolveServiceLaunch,
   stableRuntimePath,
   windowsDaemonProcessExpression,
+  windowsStartLines,
+  windowsWaitForExitLines,
 } from '../src/daemon-service.js';
 
 test('systemd service preserves CLAUDE_CONFIG_DIR', () => {
@@ -345,6 +347,70 @@ test('Windows finds the processes of the service, but neither the command that a
   await new Promise(resolve => asking.child.on('close', resolve));
   const found = asking.output().split(/\s+/).filter(Boolean).map(Number);
   assert.deepEqual([resident, sync, npx, asking.child].map(({ pid }) => found.includes(pid)), [true, true, false, false], asking.output());
+});
+
+test('Windows starts the task only once the cmd of its last run is gone, and checks that it stays', () => {
+  const lines = windowsStartLines("C:\\Users\\O'Neil [x]\\.vibe-usage\\daemon-task.cmd");
+  const at = text => lines.findIndex(line => line.includes(text));
+  // Quotes doubled for PowerShell, brackets escaped for -like.
+  assert.ok(lines[1].includes("$_.Name -ieq 'cmd.exe' -and $_.CommandLine -like '*C:\\Users\\O''Neil [[]x[]]\\.vibe-usage\\daemon-task.cmd*'"), lines[1]);
+  assert.match(lines[1], /^while .*\$deadline\) \{ Start-Sleep -Milliseconds 200 \}$/);
+  assert.ok(at('taskkill.exe /PID $_.ProcessId /T /F') < at("Start-ScheduledTask -TaskName 'vibe-usage'"));
+  assert.ok(at('Start-ScheduledTask') < at('until ($running'));
+  assert.match(lines.at(-1), /throw/);
+});
+
+test('Windows: a second start finds daemon.log taken until the first cmd is gone', { skip: process.platform !== 'win32' }, async t => {
+  // The long form of the path, as a home directory has it.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'vibe-usage-restart-')));
+  const cmdPath = join(root, 'daemon-task.cmd');
+  const vbsPath = join(root, 'daemon-task.vbs');
+  const log = join(root, 'daemon.log');
+  const script = join(root, 'service.js');
+  // Ends by itself in the end, should the test fail before it is stopped.
+  writeFileSync(script, "console.log('started ' + process.pid); setTimeout(() => {}, 120000);");
+  writeFileSync(cmdPath, generateWindowsTaskCmd(process.execPath, script, undefined, {})
+    .replace(join(homedir(), '.vibe-usage', 'daemon.log'), log));
+  writeFileSync(vbsPath, generateWindowsTaskVbs(cmdPath));
+  // What the task does: a script host that runs the cmd in a hidden window and waits for it.
+  const start = () => {
+    const host = spawn('cscript.exe', ['//B', '//Nologo', vbsPath], { stdio: 'ignore', windowsHide: true });
+    return { exited: new Promise(resolve => host.once('close', resolve)) };
+  };
+  const pids = () => (existsSync(log) ? [...readFileSync(log, 'utf8').matchAll(/started (\d+)/g)].map(match => Number(match[1])) : []);
+  const started = async count => {
+    for (let i = 0; i < 150 && pids().length < count; i += 1) await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(pids().length, count);
+    return pids().at(-1);
+  };
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const waitForExit = seconds => {
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+      ["$ErrorActionPreference = 'Stop'", ...windowsWaitForExitLines(cmdPath, seconds), 'exit 0'].join('\n')], { encoding: 'utf8', timeout: 60_000 });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  t.after(() => {
+    waitForExit(0);
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  start();
+  const first = await started(1);
+  // The bug: the second cmd ends without having run its line.
+  await start().exited;
+  assert.deepEqual(pids(), [first]);
+
+  // Killed as `daemon restart` kills it: the wait lets the cmd around it finish.
+  process.kill(first);
+  waitForExit(10);
+  start();
+  const second = await started(2);
+
+  // One that does not end by itself is ended, with what it started.
+  waitForExit(1);
+  assert.equal(alive(second), false);
+  start();
+  await started(3);
 });
 
 test('installed mode is read back correctly from every generated unit form', () => {
@@ -791,7 +857,7 @@ test('daemon status, auto-update and uninstall for a service that updates itself
     };
     checked({ result: 'installed', version: '0.91.0' }, '已备好 0.91.0，下次同步起使用');
     checked({ result: 'current', version: '0.90.0' }, '已是最新版');
-    checked({ result: 'route' }, '跟不上当前的代理设置，没有联网');
+    checked({ result: 'route' }, '无法跟随代理设置，已停止检查');
     checked({ result: 'something later' }, '没有完成');
     assert.ok(lines().includes('上次同步的版本: 0.90.0'), 'the version of the last background sync');
 
