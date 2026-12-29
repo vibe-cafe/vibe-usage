@@ -148,9 +148,48 @@ test('a cache written by another CLI version is never reused', { skip: !hasNodeS
   assert.equal(loadSourceSnapshot('dsh', 1, manifest), null, 'snapshot of 1.0.0 ignored by 1.0.1');
   assert.equal(loadFileEntries('dsh', 1, ['/a']).size, 0, 'file entry of 1.0.0 ignored by 1.0.1');
   assert.equal(loadFileEntries('dsh', 1).size, 0);
-  // The new version's writes replace the old rows.
   assert.equal(commitFileEntries('dsh', 1, [{ key: '/a', sig: 's1', payload: { project: 'q' } }]), true);
   assert.equal(JSON.parse(loadFileEntries('dsh', 1, ['/a']).get('/a').payload).project, 'q');
+  // Each release keeps its own entry: one still running (a background service)
+  // finds it again instead of reading the file anew (#325).
+  process.env.VIBE_USAGE_PARSER_CACHE_VERSION = '1.0.0';
+  assert.equal(JSON.parse(loadFileEntries('dsh', 1, ['/a']).get('/a').payload).project, 'p');
+});
+
+test('pruning leaves another release\'s file entries alone for a week', { skip: !hasNodeSqlite }, (t) => {
+  withTempCache(t);
+  const { DatabaseSync } = require('node:sqlite');
+  const root = '/u/conversations';
+  const stored = () => {
+    const db = new DatabaseSync(parserCachePath());
+    try {
+      return db.prepare('SELECT entry_key FROM file_entries ORDER BY entry_key').all().map(row => row.entry_key);
+    } finally {
+      db.close();
+    }
+  };
+  const write = (version, key) => {
+    process.env.VIBE_USAGE_PARSER_CACHE_VERSION = version;
+    assert.equal(commitFileEntries('antigravity', 1, [{ key, sig: 's', payload: {} }]), true);
+  };
+  write('1.0.0', `${root}/a.db`);
+  write('1.0.1', `${root}/a.db`);
+  write('1.0.1', `${root}/gone.db`);
+  // Through 0.15.25 the key was the bare path, with the version in the value.
+  const db = new DatabaseSync(parserCachePath());
+  db.prepare("INSERT INTO file_entries VALUES ('antigravity', 1, ?, '0.15.25|s', '{}', ?)").run(`${root}/a.db`, Date.now());
+  db.close();
+
+  assert.equal(pruneFileEntries('antigravity', 1, [root], [`${root}/a.db`]), true);
+  assert.deepEqual(stored(), [`${root}/a.db`, `1.0.0|${root}/a.db`, `1.0.1|${root}/a.db`]);
+  // The rule those releases prune by does not cover the entries of this one.
+  assert.equal(rootMatcher([root, ''])(`1.0.1|${root}/a.db`), false);
+
+  const aged = new DatabaseSync(parserCachePath());
+  aged.prepare('UPDATE file_entries SET updated_at = ?').run(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  aged.close();
+  assert.equal(pruneFileEntries('antigravity', 1, [root], [`${root}/a.db`]), true);
+  assert.deepEqual(stored(), [`1.0.1|${root}/a.db`], 'its own entries do not age');
 });
 
 test('after an upgrade a parser recomputes instead of returning the older release\'s snapshot', { skip: !hasNodeSqlite }, async (t) => {

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -8,15 +8,11 @@ const require = createRequire(import.meta.url);
 
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
 
-/**
- * True when `dbPath` is a WAL-mode database with no `-wal` companion file.
- *
- * SQLite needs to initialize the shared-memory wal-index when a clean WAL-mode
- * database is opened read-only, which creates a zero-byte `-wal` and a `-shm`
- * beside it. Opening another application's database that way modifies its
- * directory and breaks the promise that reads leave the source untouched, so
- * those databases are read through a disposable snapshot instead.
- */
+// How long a read waits for another application's lock before it copies the
+// store. Commits and checkpoints release theirs within milliseconds.
+const LOCK_WAIT_MS = 2000;
+const LOCK_RETRY_MS = 100;
+
 function resolveDatabasePath(dbPath) {
   try {
     return realpathSync(dbPath);
@@ -25,6 +21,15 @@ function resolveDatabasePath(dbPath) {
   }
 }
 
+/**
+ * True when `dbPath` is a WAL-mode database with no `-wal` companion file.
+ *
+ * SQLite needs to initialize the shared-memory wal-index when a clean WAL-mode
+ * database is opened read-only, which creates a zero-byte `-wal` and a `-shm`
+ * beside it. Opening another application's database that way modifies its
+ * directory and breaks the promise that reads leave the source untouched, so
+ * those databases are read in place as immutable, see readCleanWal().
+ */
 function isWalWithoutWal(dbPath) {
   const realPath = resolveDatabasePath(dbPath);
   let fd;
@@ -39,6 +44,75 @@ function isWalWithoutWal(dbPath) {
     return false;
   } finally {
     if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** `file:` URI that makes SQLite read `path` without locks, -wal or -shm. */
+export function immutableUri(path, platform = process.platform) {
+  const slashed = platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  const encoded = slashed.split('/').map(encodeURIComponent).join('/');
+  // SQLite takes `/C:/dir` for a drive path and accepts no host in the URI, so
+  // a UNC share (`//server/share`) stays in the path, after an empty host.
+  return `file://${encoded.startsWith('/') ? '' : '/'}${encoded}?immutable=1`;
+}
+
+/** Changes whenever the main database file is written or replaced. */
+function mainFileStamp(path) {
+  try {
+    const { size, mtimeNs, ino } = statSync(path, { bigint: true });
+    return `${size}:${mtimeNs}:${ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read a clean WAL-mode store in place: `read` gets a URI to open read-only.
+ * Copying the store instead wrote every such store to disk again on every
+ * sync, up to 25 GB each half hour (#325).
+ *
+ * `immutable=1` is only sound while nobody writes. SQLite writes the main file
+ * only while a -wal exists, so what `read` returned or threw counts only if
+ * there is still no -wal and the main file is unchanged; otherwise it is
+ * discarded. Returns null when the store is not (or no longer) clean: the
+ * caller then opens it as usual, beside the -wal its application created. A
+ * store that is clean again but was written meanwhile is read once more, and
+ * reported as locked if that happens twice.
+ */
+function readCleanWal(dbPath, read) {
+  const path = resolveDatabasePath(dbPath);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = mainFileStamp(path);
+    if (!before || !isWalWithoutWal(path)) return null;
+    let value;
+    let error;
+    try {
+      value = read(immutableUri(path));
+    } catch (err) {
+      error = err;
+    }
+    if (!existsSync(`${path}-wal`) && mainFileStamp(path) === before) {
+      if (error) throw error;
+      return { value };
+    }
+  }
+  if (!isWalWithoutWal(path)) return null;
+  throw new Error('database is locked: it kept changing while it was read');
+}
+
+/** Repeat a read that met another application's lock, for a short while. */
+function retryWhileLocked(read) {
+  const deadline = performance.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      return read();
+    } catch (err) {
+      if (!isLockError(err) || performance.now() >= deadline) throw err;
+    }
+    // Not SQLite's busy timeout: it waits with the store already open, and
+    // when the lock was its application closing (which removes the -wal) that
+    // connection would create a new -wal and -shm. A new read looks again.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
   }
 }
 
@@ -72,9 +146,10 @@ function openWithNodeSqlite(dbPath, fn, readOnly) {
  * Run a SQL query against a SQLite database and return rows as plain objects
  * (column name → value), mirroring the shape of `sqlite3 -json` output.
  *
- * Prefers Node's built-in `node:sqlite` (available on Node >= 22.5, no external
- * binary needed — important on Windows where the `sqlite3` CLI is rarely on
- * PATH). Falls back to shelling out to the `sqlite3` CLI on older Node.
+ * Prefers Node's built-in `node:sqlite` (complete for our reads on Node >=
+ * 22.15 / 23.10, no external binary needed — important on Windows where the
+ * `sqlite3` CLI is rarely on PATH). Older Node shells out to the `sqlite3`
+ * CLI, 22.13 / 22.14 only for the URIs of readCleanWal().
  *
  * If neither is available, throws an Error whose message contains "ENOENT" so
  * callers can surface an "Install sqlite3" hint, matching the previous behavior.
@@ -84,25 +159,26 @@ function openWithNodeSqlite(dbPath, fn, readOnly) {
  * returning `{ supported: true, value }` when `node:sqlite` is available and
  * `{ supported: false }` when the runtime must fall back to the `sqlite3` CLI.
  * Allows callers to execute multiple queries (and read raw BLOBs) in one open.
+ * `fn` runs again when the store was written meanwhile, so it must not keep
+ * anything from an earlier run.
  */
 export function withNodeSqlite(dbPath, fn, { readOnly = true } = {}) {
-  if (readOnly && isWalWithoutWal(dbPath)) {
-    // A read-only open would leave an empty -wal/-shm beside the source;
-    // read a disposable writable snapshot instead.
-    if (!getNodeSqlite()?.DatabaseSync) return { supported: false, value: undefined };
-    return withDisposableSnapshot(dbPath, 'vibe-usage-sqlite-', (queryPath) =>
-      openWithNodeSqlite(queryPath, fn, false));
-  }
-  return openWithNodeSqlite(dbPath, fn, readOnly);
+  // Node before 22.15 / 23.10 does not open URIs: a clean WAL store is then
+  // `supported: false` and left to the sqlite3 CLI.
+  const clean = readOnly && getNodeSqlite()?.DatabaseSync
+    ? readCleanWal(dbPath, (uri) => openWithNodeSqlite(uri, fn, true))
+    : null;
+  return clean ? clean.value : openWithNodeSqlite(dbPath, fn, readOnly);
 }
 
 /**
- * Same as `withNodeSqlite`, retrying once against a disposable temp snapshot
- * (copying `-wal` and `-shm` companions) when the live app holds a write lock.
+ * Same as `withNodeSqlite`, waiting for the live app's lock and, when that
+ * lasts, reading a disposable temp snapshot (copying `-wal` and `-shm`
+ * companions).
  */
 export function withNodeSqliteSnapshotOnLock(dbPath, fn, { tempPrefix = 'vibe-usage-sqlite-' } = {}) {
   try {
-    return withNodeSqlite(dbPath, fn, { readOnly: true });
+    return retryWhileLocked(() => withNodeSqlite(dbPath, fn, { readOnly: true }));
   } catch (err) {
     if (!isLockError(err)) throw err;
     return withDisposableSnapshot(dbPath, tempPrefix, (queryPath) =>
@@ -115,20 +191,19 @@ export function queryDbJson(
   sql,
   { timeout = 30000, maxBuffer = 100 * 1024 * 1024, readOnly = true } = {},
 ) {
-  if (readOnly && isWalWithoutWal(dbPath)) {
-    // Opening a clean WAL-mode database read-only would leave an empty -wal
-    // and -shm beside it. Query and clean up a disposable snapshot instead.
-    return querySnapshot(dbPath, sql, { opts: { timeout, maxBuffer } });
-  }
-  const db = openNodeSqlite(dbPath, readOnly);
-  if (db) {
-    try {
-      return db.prepare(sql).all();
-    } finally {
-      db.close();
+  const query = (location) => {
+    const db = openNodeSqlite(location, readOnly);
+    if (db) {
+      try {
+        return db.prepare(sql).all();
+      } finally {
+        db.close();
+      }
     }
-  }
-  return queryViaCli(dbPath, sql, { timeout, maxBuffer, readOnly });
+    return queryViaCli(location, sql, { timeout, maxBuffer, readOnly });
+  };
+  const clean = readOnly ? readCleanWal(dbPath, query) : null;
+  return clean ? clean.value : query(dbPath);
 }
 
 let nodeSqlite; // undefined = not tried, null = unavailable
@@ -218,7 +293,7 @@ export function sqliteImplementation({
 
 /** Standard "sqlite3 unavailable" hint, reused by every SQLite-backed parser. */
 export function sqliteUnavailableError(label) {
-  return new Error(`sqlite3 CLI not found. Install sqlite3 (or use Node >= 22.5) to sync ${label} data.`);
+  return new Error(`sqlite3 CLI not found. Install sqlite3 (or use Node >= 22.15) to sync ${label} data.`);
 }
 
 /** True when the error is the "no sqlite3" hint (node:sqlite absent + CLI absent). */
@@ -240,23 +315,21 @@ function querySnapshot(dbPath, sql, { tempPrefix, opts } = {}) {
 }
 
 /**
- * Query a disposable writable snapshot. Some WAL-mode databases cannot be
- * opened read-only until SQLite has initialized their shared-memory metadata;
- * doing that only in the temp copy keeps the source application database
- * untouched and works without a sqlite3 binary on Node >= 22.5.
+ * Query a disposable writable snapshot. It writes the whole store to disk
+ * again, so no parser reads this way on every sync (#325).
  */
 export function queryDbJsonSnapshot(dbPath, sql, options = {}) {
   return querySnapshot(dbPath, sql, options);
 }
 
 /**
- * Run a query, and if the source app holds a write lock on the database, copy
+ * Run a query, and if the source app keeps a write lock on the database, copy
  * the DB (plus its -wal/-shm companions) to a temp dir and re-query the
  * snapshot. Shared by Cursor / Antigravity / Kiro.
  */
 export function queryDbJsonSnapshotOnLock(dbPath, sql, { tempPrefix = 'vibe-usage-sqlite', opts } = {}) {
   try {
-    return queryDbJson(dbPath, sql, opts);
+    return retryWhileLocked(() => queryDbJson(dbPath, sql, opts));
   } catch (err) {
     if (!isLockError(err)) throw err;
     return querySnapshot(dbPath, sql, { tempPrefix, opts });

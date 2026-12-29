@@ -181,8 +181,8 @@ export function decodeTokenValue(value) {
 }
 
 function readAccessToken(dbPath) {
-  // Cursor app holds a write lock; queryDbJsonSnapshotOnLock copies the WAL set
-  // to a temp dir and retries on "database is locked".
+  // Cursor's store can be several GB: queryDbJsonSnapshotOnLock reads it in
+  // place and copies it only while the app keeps it locked.
   // Older sqlite3 CLIs truncate BLOB JSON strings at the first NUL. Hex keeps
   // UTF-16 bytes intact on both the CLI fallback and node:sqlite.
   const sql = `SELECT hex(value) AS tokenHex FROM ItemTable WHERE key = '${ACCESS_TOKEN_KEY}' LIMIT 1`;
