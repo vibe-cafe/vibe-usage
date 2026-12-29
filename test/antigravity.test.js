@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import childProcess from 'node:child_process';
-import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import fs, { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import {
@@ -20,6 +20,7 @@ import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roo
 import { orcaConfigDir } from '../src/orca-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
 import { antigravityActivity } from '../src/quotas/providers/antigravity-state.js';
+import { countCopies } from '../test-support/count-copies.js';
 
 const parserCacheDir = mkdtempSync(join(tmpdir(), 'vibe-parser-cache-test-'));
 const previousParserCacheDir = process.env.VIBE_USAGE_CACHE_DIR;
@@ -1058,6 +1059,66 @@ test('Orca isolated agy sessions are discovered for usage and detection', async 
   assert.equal(still.skipped, undefined);
   assert.equal(still.buckets[0].inputTokens, 777);
   assert.ok(still.warnings?.some(w => /broken\.db/.test(w)));
+});
+
+// A reporter's machine copied 19 GB of unchanged conversations every half hour
+// (#325): each store was copied to be read, and a background service on 0.15.22
+// and the desktop app on 0.15.25 kept replacing each other's cache entries.
+test('unchanged conversations are read once per release, in place, also with two releases taking turns', async t => {
+  let sqlite;
+  try { sqlite = createRequire(import.meta.url)('node:sqlite'); }
+  catch { return t.skip('node:sqlite unavailable'); }
+  const { DatabaseSync } = sqlite;
+  const root = mkdtempSync(join(tmpdir(), 'vibe-agy-rounds-'));
+  const dir = join(root, 'conversations');
+  mkdirSync(dir);
+  const keys = ['VIBE_USAGE_ANTIGRAVITY_DIRS', 'VIBE_USAGE_CACHE_DIR', 'VIBE_USAGE_PARSER_CACHE_VERSION'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    sqlite.DatabaseSync = DatabaseSync;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = dir;
+  process.env.VIBE_USAGE_CACHE_DIR = join(root, 'cache');
+  for (let i = 0; i < 3; i += 1) {
+    const db = new DatabaseSync(join(dir, `c${i}.db`));
+    db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps(idx INTEGER, metadata BLOB); CREATE TABLE gen_metadata(idx INTEGER, data BLOB)');
+    db.prepare('INSERT INTO gen_metadata VALUES (1, ?)').run(buildBlob({
+      input: 100, totalOutput: 10, responseId: `R${i}`, seconds: 1783484000, displayName: 'fixture-model',
+    }));
+    db.close();
+  }
+  const files = readdirSync(dir).sort();
+  assert.deepEqual(files, ['c0.db', 'c1.db', 'c2.db'], 'closed WAL stores');
+
+  let opened = 0;
+  sqlite.DatabaseSync = class extends DatabaseSync {
+    constructor(...args) {
+      if (/c\d\.db/.test(String(args[0]))) opened += 1;
+      super(...args);
+    }
+  };
+  const copies = countCopies(t);
+  const sync = async (version) => {
+    process.env.VIBE_USAGE_PARSER_CACHE_VERSION = version;
+    opened = 0;
+    const result = await parse();
+    assert.equal(result.buckets[0].inputTokens, 300);
+    return { result, opened };
+  };
+  const first = await sync('1.0.0');
+  assert.equal(first.opened > 0, true);
+  assert.deepEqual(await sync('1.0.0'), { result: first.result, opened: 0 }, 'second round of one release');
+  assert.equal((await sync('1.0.1')).opened > 0, true, 'a new release reads everything once');
+  for (const version of ['1.0.0', '1.0.1', '1.0.0', '1.0.1']) {
+    assert.deepEqual(await sync(version), { result: first.result, opened: 0 }, `${version}, taking turns`);
+  }
+  assert.deepEqual(copies.stop(), { count: 0, bytes: 0 });
+  assert.deepEqual(readdirSync(dir).sort(), files);
 });
 
 test('a locked cascade keeps its usage after unlocking and reusing the cache', async t => {

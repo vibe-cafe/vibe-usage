@@ -13,8 +13,8 @@ const require = createRequire(import.meta.url);
 // falls back cleanly to raw parsing with identical output.
 const SCHEMA_VERSION = 2;
 
-// Every snapshot manifest and every file entry signature is stamped with the
-// CLI version. A cache written by another release is never reused, so a parser
+// Every snapshot manifest and every file entry key is stamped with the CLI
+// version. A cache written by another release is never reused, so a parser
 // fix reaches unchanged files (and a `reset` re-uploads what this release
 // computes) without anyone remembering to bump a per-parser constant.
 // VIBE_USAGE_PARSER_CACHE_VERSION is a test hook that stands in for a release.
@@ -25,6 +25,14 @@ function cacheVersion() {
 function stampVersion(value) {
   return `${cacheVersion()}|${value}`;
 }
+
+// The stamp is in the entry key, not only in the value, so releases running
+// side by side (a background service keeps its version until it restarts, a
+// desktop app takes the newest) each keep their own entries. Under one shared
+// key each sync replaced the other release's, and both read every unchanged
+// store again each time (#325). What a release no longer in use left behind
+// goes after a week; one still running then reads its files once more.
+const OTHER_RELEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 let nodeSqlite; // undefined = not tried, null = unavailable
 
@@ -278,12 +286,11 @@ export function loadFileEntries(source, algoVersion, keys = null) {
     const rows = keys === null
       ? db.prepare(select).all(source, algoVersion)
       : db.prepare(select + ' AND entry_key IN (SELECT value FROM json_each(?))')
-        .all(source, algoVersion, JSON.stringify(keys));
+        .all(source, algoVersion, JSON.stringify(keys.map(stampVersion)));
     const prefix = stampVersion('');
     for (const row of rows) {
-      // Entries written by another release are ignored and get overwritten.
-      if (typeof row.sig !== 'string' || !row.sig.startsWith(prefix)) continue;
-      map.set(row.entry_key, { sig: row.sig.slice(prefix.length), payload: row.payload });
+      if (!row.entry_key.startsWith(prefix)) continue; // another release's
+      map.set(row.entry_key.slice(prefix.length), { sig: row.sig, payload: row.payload });
     }
   });
   return map;
@@ -305,10 +312,10 @@ export function commitFileEntries(source, algoVersion, updates = [], deleteKeys 
     try {
       for (const { key, sig, payload } of updates) {
         const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
-        upsert.run(source, algoVersion, key, stampVersion(sig), serialized, now);
+        upsert.run(source, algoVersion, stampVersion(key), sig, serialized, now);
       }
       for (const key of deleteKeys) {
-        del.run(source, algoVersion, key);
+        del.run(source, algoVersion, stampVersion(key));
       }
       db.exec('COMMIT');
       return true;
@@ -350,19 +357,28 @@ export function rootMatcher(roots) {
   };
 }
 
-/** Remove entries below directories that were completely enumerated this run. */
+/**
+ * Remove this release's entries below directories that were completely
+ * enumerated this run, and those another release wrote over a week ago.
+ */
 export function pruneFileEntries(source, algoVersion, roots = [], liveKeys = []) {
   if (roots.length === 0) return true;
   return Boolean(withCacheDb((db) => {
-    const live = new Set(liveKeys);
+    const live = new Set(liveKeys.map(stampVersion));
     const underRoot = rootMatcher(roots);
+    const prefix = stampVersion('');
+    const cutoff = Date.now() - OTHER_RELEASE_TTL_MS;
+    // updated_at follows the payload in the row, so it is read only for the
+    // entries of other releases.
     const rows = db.prepare(
-      'SELECT entry_key FROM file_entries WHERE source = ? AND algo_version = ?',
-    ).all(source, algoVersion);
+      `SELECT entry_key, CASE WHEN substr(entry_key, 1, ?) = ? THEN NULL ELSE updated_at END AS other_at
+       FROM file_entries WHERE source = ? AND algo_version = ?`,
+    ).all(prefix.length, prefix, source, algoVersion);
     const stale = rows
-      .map(row => row.entry_key)
-      .filter(underRoot)
-      .filter(key => !live.has(key));
+      .filter(row => (row.other_at === null
+        ? underRoot(row.entry_key.slice(prefix.length)) && !live.has(row.entry_key)
+        : row.other_at < cutoff))
+      .map(row => row.entry_key);
     if (stale.length === 0) return true;
     db.exec('BEGIN IMMEDIATE');
     try {
