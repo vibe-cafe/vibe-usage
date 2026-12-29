@@ -12,11 +12,12 @@ import { existsSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { COLLECTOR_VERSION } from './client-meta.js';
 import {
-  autoUpdateOn, checkDue, compareVersions, daemonCliDir, isRelease, log as writeLog, newestCli, PACKAGE_ROOT, readCheck,
+  autoUpdateOn, CHECK_INTERVAL_MS, checkDue, compareVersions, daemonCliDir, isRelease, log as writeLog, newestCli, PACKAGE_ROOT, readCheck,
   readSyncReport,
 } from './daemon-cli.js';
 import { isNpxCachePath, registeredLatestNpx } from './daemon-service.js';
-import { systemProxyRoundTrouble } from './system-route.js';
+import { checkForUpdate as checkInProcess } from './daemon-update.js';
+import { beginSystemProxyRound, systemProxyRoundTrouble } from './system-route.js';
 
 const SYNC_LIMIT_MS = 6 * 60 * 60_000;
 const CHECK_LIMIT_MS = 5 * 60_000;
@@ -113,10 +114,22 @@ export function createLauncher({
     const time = now();
     if (startedAt > time) startedAt = time; // the clock was set back
     if (!autoUpdateOn(switchFile)) return;
-    if (!versionGone && !checkDue({ attemptAt: readCheck(dir).attemptAt, startedAt, now: time })) return;
+    // A round without a route to our server would find none to npm either, so
+    // the check waits -- a second day, not for good: the trouble may be the
+    // fault of the version in use, and then the fix has to get here.
+    const wait = trouble ? 2 * CHECK_INTERVAL_MS : CHECK_INTERVAL_MS;
+    if (!versionGone && !checkDue({ attemptAt: readCheck(dir).attemptAt, startedAt, now: time, wait })) return;
     const cli = newestCli({ dir, ownRoot });
     const nodePath = node();
-    if (!cli || !nodePath) return;
+    if (!nodePath) return;
+    if (!cli) {
+      // Nothing left on disk to start. Without the version it synced with this
+      // service would never sync again, so here, and only here, it asks itself.
+      if (!versionGone) return;
+      beginSystemProxyRound();
+      await checkInProcess({ now: true, dir, node: nodePath });
+      return;
+    }
     await runCli({ node: nodePath, bin: cli.bin, args: ['check-update', ...(versionGone ? ['--now'] : [])], env, limitMs: checkLimitMs });
   }
 
@@ -141,8 +154,7 @@ export function createLauncher({
         versionGone = true;
         failure = new Error(nodePath ? `${newest} is gone, not going back to an older version` : `no Node.js found to run ${newest}`);
       }
-      // A round without a route to our server would find none to npm either.
-      if (!trouble) await checkForUpdate(versionGone);
+      await checkForUpdate(versionGone);
       if (failure) throw failure;
     },
   };

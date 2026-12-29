@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
@@ -124,6 +124,8 @@ test('windows process matching follows the recorded Bun invocation', () => {
   const expression = windowsDaemonProcessExpression(invocation);
   assert.match(expression, /\$_\.ExecutablePath -ieq 'C:\\Tools\\bun\.exe'/);
   assert.match(expression, /\$_\.CommandLine -like '\*D:\\app 100%\\bin\.js\* daemon\*'/);
+  // `daemon stop` itself has such a command line on that runtime: without this it kills itself first.
+  assert.ok(expression.includes(`$_.ProcessId -ne ${process.pid} -and `), expression);
   assert.doesNotMatch(expression, /node\.exe/);
 });
 
@@ -309,6 +311,40 @@ test('windows task cmd in npx mode prepends node dir to PATH and matches the liv
   const expression = windowsDaemonProcessExpression(invocation);
   assert.match(expression, /\$_\.ExecutablePath -ieq 'C:\\Program Files\\nodejs\\node\.exe'/);
   assert.match(expression, /\$_\.CommandLine -like '\*vibe-usage\.js\* daemon\*'/);
+  assert.ok(expression.includes(`$_.ProcessId -ne ${process.pid} -and `), expression);
+});
+
+test('Windows finds the processes of the service, but neither the command that asks nor the npx around it', { skip: process.platform !== 'win32' }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-usage-processes-'));
+  const started = [];
+  t.after(() => {
+    for (const child of started) child.kill();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  const start = (script, args, text = 'setInterval(() => {}, 1000);') => {
+    const file = join(root, String(started.length), script);
+    mkdirSync(dirname(file));
+    writeFileSync(file, text);
+    const child = spawn(process.execPath, [file, ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
+    started.push(child);
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    return { child, output: () => output };
+  };
+  const { child: resident } = start('vibe-usage.js', ['daemon']);
+  const { child: sync } = start('vibe-usage.js', ['daemon', 'run-once']);
+  const { child: npx } = start('npx-cli.js', ['--yes', '@vibe-cafe/vibe-usage', 'daemon', 'restart']);
+  const asking = start('vibe-usage.js', ['daemon', 'restart'], `
+    const { execFileSync } = require('node:child_process');
+    import(${JSON.stringify(new URL('../src/daemon-service.js', import.meta.url).href)}).then(({ windowsDaemonProcessExpression }) => {
+      const expression = windowsDaemonProcessExpression({ runtimePath: process.execPath, binPath: 'vibe-usage.js' });
+      console.log(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        expression + ' | ForEach-Object { $_.ProcessId }'], { encoding: 'utf8', windowsHide: true, timeout: 60000 }));
+    });
+  `);
+  await new Promise(resolve => asking.child.on('close', resolve));
+  const found = asking.output().split(/\s+/).filter(Boolean).map(Number);
+  assert.deepEqual([resident, sync, npx, asking.child].map(({ pid }) => found.includes(pid)), [true, true, false, false], asking.output());
 });
 
 test('installed mode is read back correctly from every generated unit form', () => {
@@ -738,7 +774,7 @@ test('daemon status, auto-update and uninstall for a service that updates itself
     assert.ok(fresh.includes('运行方式: npx @vibe-cafe/vibe-usage@latest（登录时使用最新版）'), fresh.join('\n'));
     assert.ok(fresh.includes('自动更新: 开启（npx @vibe-cafe/vibe-usage daemon auto-update off 关闭）'), fresh.join('\n'));
     assert.ok(fresh.includes('上次检查: 还没有（后台服务运行满一天后开始，每天一次）'), fresh.join('\n'));
-    assert.equal(fresh.some(line => line.startsWith('当前版本')), false);
+    assert.equal(fresh.some(line => line.startsWith('上次同步的版本')), false);
 
     mkdirSync(join(root, 'state'), { recursive: true });
     const at = minutes => new Date(Date.UTC(2026, 11, 29, 3, minutes)).toISOString();
@@ -757,7 +793,7 @@ test('daemon status, auto-update and uninstall for a service that updates itself
     checked({ result: 'current', version: '0.90.0' }, '已是最新版');
     checked({ result: 'route' }, '跟不上当前的代理设置，没有联网');
     checked({ result: 'something later' }, '没有完成');
-    assert.ok(lines().includes('当前版本: 0.90.0'), 'the version of the last background sync');
+    assert.ok(lines().includes('上次同步的版本: 0.90.0'), 'the version of the last background sync');
 
     assert.match(run('daemon', 'auto-update', 'off').stdout, /后台服务自动更新已关闭，登录时仍会使用最新版/);
     assert.ok(lines().includes('自动更新: 关闭（npx @vibe-cafe/vibe-usage daemon auto-update on 开启）'));

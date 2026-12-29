@@ -14,6 +14,7 @@ import { COLLECTOR_VERSION } from '../src/client-meta.js';
 import { preparedVersions } from '../src/daemon-cli.js';
 import { download, unpack } from '../src/daemon-update.js';
 import { npmSettings } from '../src/npm-settings.js';
+import { windowsAutoDetectOff } from '../src/system-proxy.js';
 import { unfollowedProxy, windowsAutoDetect } from '../src/unfollowed-proxy.js';
 import { daemonHome, fakeRegistry, packPackage, sha512, tarball, writePackage, writePrepared } from '../test-support/daemon-packages.js';
 import {
@@ -264,6 +265,10 @@ test('the requests go through the environment proxy, the system proxy, or the on
     ['npm', {}, `https-proxy=http://${httpProxy}`, http],
     ['npm before the environment, as npm does it', { HTTPS_PROXY: 'http://127.0.0.1:9' }, `proxy = "socks5://${socksProxy}"`, socks],
     ['npm, from its other files', { npm_config_https_proxy: `http://${httpProxy}/` }, '', http],
+    ['npm, from the user\'s environment', { NPM_CONFIG_HTTPS_PROXY: `http://${httpProxy}` }, '', http],
+    ['npm, both schemes, before HTTPS_PROXY', { NPM_CONFIG_PROXY: `socks5://${socksProxy}`, HTTPS_PROXY: 'http://127.0.0.1:9' }, '', socks],
+    ['npm, off in ~/.npmrc and set in the environment', { NPM_CONFIG_PROXY: `http://${httpProxy}` }, 'proxy=null', http],
+    ['npm, a new address in ~/.npmrc since the service started', { npm_config_https_proxy: 'http://127.0.0.1:9' }, `proxy=http://${httpProxy}`, http],
     // npm's own proxy is a route even where the system's cannot be worked out.
     ['npm over an unreadable system proxy', { VIBE_USAGE_SYSTEM_PROXY: '1' }, `proxy=http://${httpProxy}`, http],
   ]) {
@@ -341,9 +346,18 @@ test('the registry and the proxy are read from ~/.npmrc as npm reads them', t =>
   ]) assert.equal(read(text).registry, registry, text);
 
   assert.equal(read('proxy=http://a:1\nhttps-proxy=http://b:2').proxy, 'http://b:2');
-  assert.equal(read('proxy=null\nhttps-proxy=null', { npm_config_proxy: 'http://a:1' }).proxy, null);
+  assert.equal(read('proxy=null\nhttps-proxy=false\n').proxy, null);
   assert.equal(read('https-proxy=null\nproxy=http://a:1').proxy, 'http://a:1');
-  assert.equal(read('', { npm_config_https_proxy: 'http://a:1' }).proxy, 'http://a:1');
+  for (const name of ['npm_config_https_proxy', 'NPM_CONFIG_HTTPS_PROXY', 'npm_config_HTTPS_PROXY', 'NPM_CONFIG_PROXY']) {
+    assert.equal(read('', { [name]: 'http://a:1' }).proxy, 'http://a:1', name);
+    assert.equal(read('proxy=http://b:2', { [name]: 'http://a:1' }).proxy, 'http://b:2', name);
+    // Off in the file, on in the environment: npm goes through the proxy, so nothing may go direct.
+    assert.equal(read('proxy=null\nhttps-proxy=null', { [name]: 'http://a:1' }).proxy, 'http://a:1', name);
+    assert.equal(read('', { [name]: '' }).proxy, null, name);
+    assert.equal(read('', { [name]: 'null' }).proxy, null, name);
+  }
+  assert.equal(read('', { NPM_CONFIG_PROXY: 'http://a:1', NPM_CONFIG_HTTPS_PROXY: 'http://b:2' }).proxy, 'http://b:2');
+  assert.throws(() => read('', { NPM_CONFIG_HTTPS_PROXY: 'socks4://a:1' }), /cannot be followed/);
   for (const text of ['proxy=http://${X}', 'https-proxy=socks4://a:1']) assert.throws(() => read(text), /cannot be followed/);
 });
 
@@ -419,6 +433,11 @@ test('Windows: automatic detection stops the check only when the system finds a 
   assert.deepEqual(windows({ answer: new Error('timed out') }), [true, true]);
   assert.deepEqual(windows({ flags: '01', answer: 'FOUND' }), [false, false], 'switched off');
   assert.deepEqual(windows({ flags: null }), [false, true]);
+  // Whether a machine-wide policy applies is unknown: not surely off.
+  assert.equal(windowsAutoDetectOff((command, [, key]) => {
+    if (key.startsWith('HKLM')) throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+    return connections('01');
+  }), false);
   // A proxy the settings name is followed (or refused) by its route.
   assert.deepEqual(windows({ settings: regQuery({ server: '127.0.0.1:7890' }), answer: 'FOUND' }), [false, false]);
 });

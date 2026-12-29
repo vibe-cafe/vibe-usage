@@ -140,11 +140,12 @@ function windowsSettingsKey(run, { strict = false } = {}) {
 /**
  * Whether "Automatically detect settings" is surely off: bit 0x08 of the ninth
  * byte of `DefaultConnectionSettings`. It is on by default, so a value that is
- * missing or cannot be read does not count as off.
+ * missing or cannot be read, or a policy query that failed (whose settings
+ * apply?), does not count as off.
  */
 export function windowsAutoDetectOff(run = execFileSync) {
   try {
-    const text = windowsQuery(run, `${windowsSettingsKey(run)}\\Connections`);
+    const text = windowsQuery(run, `${windowsSettingsKey(run, { strict: true })}\\Connections`);
     const bytes = /\bDefaultConnectionSettings\s+REG_BINARY\s+([0-9a-f]{18,})/i.exec(text)?.[1];
     return bytes !== undefined && (parseInt(bytes.slice(16, 18), 16) & 0x08) === 0;
   } catch {

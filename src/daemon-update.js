@@ -168,10 +168,10 @@ export function unpack(tarball, destination) {
   }
 }
 
-/** Whether `bin` starts on this Node, loads the sync and speaks this protocol. */
-function probe(bin, version) {
+/** Whether `bin` starts with `node`, loads the sync and speaks this protocol. */
+function probe(node, bin, version) {
   return new Promise(resolve => {
-    execFile(process.execPath, [bin, 'daemon', 'run-once', '--probe'],
+    execFile(node, [bin, 'daemon', 'run-once', '--probe'],
       { timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
         try {
           const answer = JSON.parse(stdout);
@@ -197,13 +197,13 @@ async function moveIntoPlace(from, to) {
 }
 
 /** Unpacks and tries `version` in a directory of its own, then moves it into place whole. */
-async function install(version, tarball, dir) {
+async function install(version, tarball, { dir, node }) {
   const staging = mkdtempSync(join(dir, '.staging-'));
   try {
     unpack(tarball, staging);
     const unpacked = packageAt(join(staging, 'package'));
     if (unpacked?.version !== version) throw new Error('the package is not the release it was offered as');
-    if (!await probe(unpacked.bin, version)) throw problem('probe', 'the new version did not pass its trial start');
+    if (!await probe(node, unpacked.bin, version)) throw problem('probe', 'the new version did not pass its trial start');
     writeFileSync(join(staging, COMPLETE_MARKER), '');
     // Only an unusable leftover can be there: this version is newer than every complete one.
     rmSync(join(dir, version), { recursive: true, force: true });
@@ -233,7 +233,7 @@ function reason(err) {
 }
 
 /** `{ result, version }` of one check. */
-async function updateOnce(dir) {
+async function updateOnce({ dir, node }) {
   let version;
   try {
     let npm;
@@ -251,7 +251,7 @@ async function updateOnce(dir) {
     if (!nodeSatisfies(release.node)) throw problem('node', `needs Node ${release.node}`);
     const tarball = await fetchTarball(release, registry, npm.proxy);
     try {
-      await install(version, tarball, dir);
+      await install(version, tarball, { dir, node });
     } catch (err) {
       throw err.result ? err : problem('install', reason(err));
     }
@@ -266,15 +266,16 @@ async function updateOnce(dir) {
 /**
  * One check, unless it is switched off or was tried less than a day ago. `now`
  * asks although it was: the version the service synced with is gone, and it
- * does not sync with an older one.
+ * does not sync with an older one. `node` is the Node a new version is tried
+ * with, for a service whose own is gone.
  */
-export async function checkForUpdate({ now = false, dir = daemonCliDir() } = {}) {
+export async function checkForUpdate({ now = false, dir = daemonCliDir(), node = process.execPath } = {}) {
   if (!CHECKS_ENABLED || !autoUpdateOn()) return;
   const attemptAt = Date.now();
   if (!now && !checkDue({ attemptAt: readCheck(dir).attemptAt, now: attemptAt })) return;
   // Before anything is sent, so that a check which dies on the way is not
   // repeated every half hour. One that cannot be recorded is not made.
   if (!writeCheck({ attemptAt }, dir)) return;
-  writeCheck({ attemptAt, ...await updateOnce(dir) }, dir);
+  writeCheck({ attemptAt, ...await updateOnce({ dir, node }) }, dir);
   prune(dir);
 }

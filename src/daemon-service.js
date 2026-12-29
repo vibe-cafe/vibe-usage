@@ -503,10 +503,14 @@ function psLikeFragment(value) {
   return value.replace(/[[\]*?]/g, '[$&]');
 }
 
+// Every process of the service: the one that stays and those it starts. Not
+// this one: a `daemon stop / restart / uninstall / status` runs on the same
+// node.exe with a command line of the same form, so it used to kill itself
+// before it was done, or to report itself as the running service.
 export function windowsDaemonProcessExpression(invocation) {
   if (!invocation) return null;
   const binPattern = `'*${psLikeFragment(invocation.binPath)}* daemon*'`;
-  return `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq ${psString(invocation.runtimePath)} -and $_.CommandLine -like ${binPattern} }`;
+  return `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne ${process.pid} -and $_.ExecutablePath -ieq ${psString(invocation.runtimePath)} -and $_.CommandLine -like ${binPattern} }`;
 }
 
 function daemonProcessKillLines(invocation) {
@@ -880,7 +884,7 @@ function autoUpdateLines() {
   const on = autoUpdateOn();
   const lines = [`自动更新: ${on ? '开启' : '关闭'}（${AUTO_UPDATE_COMMAND} ${on ? 'off 关闭' : 'on 开启'}）`];
   const lastSync = readSyncHistory().entries.find(entry => entry.surface === 'daemon');
-  if (lastSync?.cliVersion) lines.push(`当前版本: ${lastSync.cliVersion}`);
+  if (lastSync?.cliVersion) lines.push(`上次同步的版本: ${lastSync.cliVersion}`);
   const { attemptAt, result, version } = readCheck();
   const outcome = Object.hasOwn(CHECK_RESULTS, result ?? '') ? CHECK_RESULTS[result](version ?? '新版') : '没有完成';
   if (attemptAt) lines.push(`上次检查: ${new Date(attemptAt).toLocaleString('sv-SE').slice(0, 16)}，${outcome}`);

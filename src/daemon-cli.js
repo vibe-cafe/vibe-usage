@@ -162,11 +162,11 @@ export function writeCheck({ attemptAt, result, version }, dir = daemonCliDir())
 }
 
 /**
- * Whether a day has passed since the last attempt and since `startedAt` (npx
- * had just fetched the newest release then). An instant in the future comes
+ * Whether `wait` (a day) has passed since the last attempt and since `startedAt`
+ * (npx had just fetched the newest release then). An instant in the future comes
  * from a clock that was wrong and does not count.
  */
-export function checkDue({ attemptAt, startedAt, now }) {
+export function checkDue({ attemptAt, startedAt, now, wait = CHECK_INTERVAL_MS }) {
   const known = [attemptAt, startedAt].filter(time => Number.isFinite(time) && time <= now);
-  return now - Math.max(...known) >= CHECK_INTERVAL_MS;
+  return now - Math.max(...known) >= wait;
 }

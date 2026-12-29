@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDue, compareVersions, DAEMON_PROTOCOL, newestCli, nodeSatisfies, readSyncReport, syncReport } from '../src/daemon-cli.js';
 import { createLauncher, findNode, isAutoUpdatingService } from '../src/daemon-launcher.js';
 import { daemonLoop } from '../src/daemon.js';
 import {
   generateLaunchdPlist, generateSystemdUnit, generateWindowsTaskCmd, latestNpxFromText, parseWindowsTaskInvocation,
+  windowsDaemonProcessExpression,
 } from '../src/daemon-service.js';
 import { daemonHome, fakeRegistry, fakeServer, packPackage, writePackage, writePrepared } from '../test-support/daemon-packages.js';
 import { handEditedUnits } from './fixtures/service-units.js';
@@ -93,12 +94,19 @@ test('the hidden commands: --probe answers without config, files or network; the
 test('Windows `daemon stop`, also an older one, matches the processes the service starts', () => {
   const invocation = parseWindowsTaskInvocation(generateWindowsTaskCmd('C:\\nodejs\\node.exe', 'x', undefined, {},
     { mode: 'npx', npxPath: 'C:\\nodejs\\npx.cmd', nodeDir: 'C:\\nodejs' }));
+  const [, runtime, pattern] = /ExecutablePath -ieq '([^']+)' -and \$_\.CommandLine -like '([^']+)'/.exec(windowsDaemonProcessExpression(invocation));
   // They run `process.execPath`, which is the registered runtime.
-  assert.equal(invocation.runtimePath, 'C:\\nodejs\\node.exe');
-  const [before, after] = `*${invocation.binPath}* daemon*`.split('*').filter(Boolean);
+  assert.equal(runtime, 'C:\\nodejs\\node.exe');
+  assert.doesNotMatch(pattern, /[[\]?]/, 'only * to translate');
+  const like = new RegExp(`^${pattern.split('*').map(text => text.replace(/[.\\]/g, '\\$&')).join('.*')}$`, 'i');
+  for (const other of ['C:\\x\\bin\\vibe-usage.js sync',
+    // The npx around a `daemon restart`, which has to live until that is done.
+    '"C:\\nodejs\\node_modules\\npm\\bin\\npx-cli.js" --yes @vibe-cafe/vibe-usage daemon restart']) {
+    assert.doesNotMatch(`C:\\nodejs\\node.exe ${other}`, like);
+  }
   for (const args of ['run-once', 'run-once --probe', 'check-update', 'check-update --now']) {
     const line = `C:\\nodejs\\node.exe C:\\Users\\a\\.vibe-usage\\daemon-cli\\0.91.0\\package\\bin\\vibe-usage.js daemon ${args}`;
-    assert.ok(line.indexOf(before) > 0 && line.indexOf(after) > line.indexOf(before), line);
+    assert.match(line, like);
   }
 });
 
@@ -294,11 +302,17 @@ test('a version that dies during its sync is not replaced by an older one, and t
   assert.equal(s.inProcess.runs, 0);
 });
 
-test('a sync that hangs is stopped, and counts as failed', async t => {
+test('a sync that hangs is stopped and counts as failed, and the next release still comes', async t => {
   const s = await service(t, '0.90.0', { behavior: 'hang', launcher: { syncLimitMs: 8000 } });
   assert.equal((await s.round()).message, '0.90.0 did not finish and was stopped');
   const [{ pid }] = s.trace();
   await assertGone(pid);
+  s.release('0.91.0');
+  s.clock.now += DAY;
+  await s.round();
+  s.trace();
+  assert.deepEqual(await s.round(), ['0.91.0']);
+  assert.deepEqual(s.server.uploads.map(({ version }) => version), ['0.91.0']);
 });
 
 /** Waits for a process to end. */
@@ -343,7 +357,7 @@ test('a rejected key five times in a row ends the service, as it did in-process'
   ]);
 });
 
-test('trouble with the system proxy reaches the service: 1, 2, 5 minutes, no check meanwhile, the error logged once', async t => {
+test('trouble with the system proxy reaches the service: 1, 2, 5 minutes, the error logged once, the check a day later than otherwise', async t => {
   const s = await service(t);
   s.release('0.91.0');
   s.clock.now += DAY;
@@ -363,6 +377,14 @@ test('trouble with the system proxy reaches the service: 1, 2, 5 minutes, no che
   assert.deepEqual(lines, ['system proxy: retrying in 1m', 'system proxy: retrying in 2m', 'system proxy: retrying in 5m']);
   assert.deepEqual(s.registry.paths(), []);
   assert.equal(existsSync(s.dir), false, 'not counted as an attempt');
+
+  // The version in use may be what broke the proxy, so after a second day the check runs anyway.
+  s.clock.now += DAY - 1;
+  await s.launcher.sync().catch(() => {});
+  assert.deepEqual(s.registry.paths(), []);
+  s.clock.now += 1;
+  await s.launcher.sync().catch(() => {});
+  assert.deepEqual(s.registry.paths(), ['/@vibe-cafe/vibe-usage/latest', '/tarball/0.91.0.tgz']);
 });
 
 test('the lines of a failed or unconfigured sync are those of the in-process service', async t => {
@@ -413,6 +435,45 @@ test('its own files are gone: it syncs in-process unless a newer version has syn
   rmSync(s.dir, { recursive: true });
   assert.match((await s.round()).message, /0\.91\.0 is gone/);
   assert.equal(s.inProcess.runs, 1);
+});
+
+test('nothing is left on disk: the service itself fetches the version it synced with, and goes on', async t => {
+  const s = await service(t);
+  s.release('0.91.0');
+  // The service runs from the copy that disappears, so all of this has to be in its memory.
+  const resident = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { rmSync, writeFileSync } from 'node:fs';
+    const { createLauncher } = await import(${JSON.stringify(pathToFileURL(join(s.ownRoot, 'src', 'daemon-launcher.js')).href)});
+    let node = process.execPath;
+    const launcher = createLauncher({ node: () => node, log: () => {}, syncInProcess: () => { throw new Error('0.90.0 synced') } });
+    const round = async () => console.log('round: ' + await launcher.sync().then(() => 'ok', err => err.message));
+    process.send('started');
+    await new Promise(resolve => process.once('message', resolve));
+    await round();
+    rmSync(${JSON.stringify(s.ownRoot)}, { recursive: true });
+    writeFileSync(${JSON.stringify(s.switchFile)}, 'off');
+    await round();
+    rmSync(${JSON.stringify(s.switchFile)});
+    node = null;
+    await round();
+    node = process.execPath;
+    await round();
+    await round();
+    process.disconnect();
+  `], { env: s.env, stdio: ['ignore', 'pipe', 'inherit', 'ipc'] });
+  let output = '';
+  resident.stdout.on('data', chunk => { output += chunk; });
+  await new Promise(resolve => resident.once('message', resolve));
+  // Another `npx …@latest` replaces the service's own copy.
+  rmSync(s.ownRoot, { recursive: true });
+  writePackage(s.ownRoot, '0.91.0');
+  resident.send('go');
+  assert.equal(await new Promise(resolve => resident.on('close', resolve)), 0, output);
+  const gone = '0.91.0 is gone, not going back to an older version';
+  assert.deepEqual(output.split('\n').filter(line => line.startsWith('round: ')).map(line => line.slice(7)),
+    ['ok', gone, 'no Node.js found to run 0.91.0', gone, 'ok'], output);
+  assert.deepEqual(s.trace().map(({ version }) => version), ['0.91.0', '0.91.0']);
+  assert.deepEqual(s.registry.paths(), ['/@vibe-cafe/vibe-usage/latest', '/tarball/0.91.0.tgz'], 'not while switched off or without a Node');
 });
 
 test('no Node to start a version with: in-process as today, unless a newer version has synced', async t => {
