@@ -1,15 +1,18 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, readFileSync, unlinkSync, mkdirSync, existsSync, realpathSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, mkdirSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { join, win32 as winPath, posix as posixPath } from 'node:path';
 import { homedir, platform, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { autoUpdateOn, CHECK_RESULTS, daemonCliDir, readCheck, setAutoUpdate } from './daemon-cli.js';
 import { success, failure, warn, dim } from './output.js';
+import { readSyncHistory } from './sync-history.js';
 
 const SERVICE_NAME = 'vibe-usage';
 const LAUNCHD_LABEL = 'ai.vibecafe.vibe-usage';
 // Same specifier the Mac app resolves on every sync (vibe-usage-app
 // RuntimeDetector.swift): a service that runs this instead of a pinned bin
-// path survives npx cache cleanup and picks up new releases at each login.
+// path survives npx cache cleanup, starts with the newest release at each
+// login and moves to later ones by itself (daemon-launcher.js).
 export const PACKAGE_SPEC = '@vibe-cafe/vibe-usage@latest';
 
 function detectPlatform() {
@@ -500,10 +503,14 @@ function psLikeFragment(value) {
   return value.replace(/[[\]*?]/g, '[$&]');
 }
 
+// Every process of the service: the one that stays and those it starts. Not
+// this one: a `daemon stop / restart / uninstall / status` runs on the same
+// node.exe with a command line of the same form, so it used to kill itself
+// before it was done, or to report itself as the running service.
 export function windowsDaemonProcessExpression(invocation) {
   if (!invocation) return null;
   const binPattern = `'*${psLikeFragment(invocation.binPath)}* daemon*'`;
-  return `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq ${psString(invocation.runtimePath)} -and $_.CommandLine -like ${binPattern} }`;
+  return `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne ${process.pid} -and $_.ExecutablePath -ieq ${psString(invocation.runtimePath)} -and $_.CommandLine -like ${binPattern} }`;
 }
 
 function daemonProcessKillLines(invocation) {
@@ -512,6 +519,43 @@ function daemonProcessKillLines(invocation) {
     ? [`${expression} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]
     : [];
 }
+
+/**
+ * Waits until no cmd.exe runs the task's `daemon-task.cmd` any more, at most
+ * `seconds`, then ends what is left with everything it started. The service's
+ * node is killed on its own, and the cmd and npx around it take a moment to
+ * notice. Until then that cmd holds daemon.log, which a second one cannot open
+ * for its own `>>`: it skips the whole line and exits, and the service is gone
+ * with nothing written anywhere.
+ */
+export function windowsWaitForExitLines(cmdPath, seconds = 10) {
+  const running = `@(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'cmd.exe' -and $_.CommandLine -like ${psString(`*${psLikeFragment(cmdPath)}*`)} })`;
+  return [
+    `$deadline = (Get-Date).AddSeconds(${seconds})`,
+    `while (${running}.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }`,
+    `$left = ${running}`,
+    'if ($left.Count -gt 0) {',
+    '  $left | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F | Out-Null }',
+    '  Start-Sleep -Milliseconds 500',
+    '}',
+  ];
+}
+
+const NOT_RUNNING = 'NOT_RUNNING';
+
+/** Starts the task once its last run is really over, and fails unless it is still running two seconds later. */
+export function windowsStartLines(cmdPath) {
+  const taskName = psString(SERVICE_NAME);
+  return [
+    ...windowsWaitForExitLines(cmdPath),
+    `Start-ScheduledTask -TaskName ${taskName}`,
+    '$deadline = (Get-Date).AddSeconds(10)',
+    `do { Start-Sleep -Seconds 2; $running = (Get-ScheduledTask -TaskName ${taskName}).State -eq 'Running' } until ($running -or (Get-Date) -ge $deadline)`,
+    `if (-not $running) { throw '${NOT_RUNNING}' }`,
+  ];
+}
+
+const startProblem = output => (output.includes(NOT_RUNNING) ? '服务启动后马上退出了，请再运行一次 `npx @vibe-cafe/vibe-usage daemon restart`' : output);
 
 export function isDaemonPlatform() {
   return detectPlatform() !== null;
@@ -671,6 +715,34 @@ export function missingLaunchPaths(plat, paths, exists = existsSync) {
   return launch ? launch.filter(path => !exists(path)) : null;
 }
 
+/**
+ * The npx a unit runs `PACKAGE_SPEC` with, or null when the unit is anything
+ * but what `install()` writes in npx mode: pinned (to a path or to a version
+ * the user chose), edited by hand, or not readable.
+ */
+export function latestNpxFromText(plat, text) {
+  if (plat === 'taskscheduler') {
+    return text.includes(`--yes ${PACKAGE_SPEC} daemon >> `) ? parseWindowsTaskInvocation(text)?.npxPath ?? null : null;
+  }
+  const argv = plat === 'launchd' ? launchdArgv(text) : systemdArgv(text);
+  return generatedLaunchPaths(argv) && argv[2] === PACKAGE_SPEC ? argv[0] : null;
+}
+
+/** `latestNpxFromText()` of the service installed on this machine. */
+export function registeredLatestNpx() {
+  const plat = detectPlatform();
+  if (!plat) return null;
+  const paths = getServicePaths(plat);
+  // A drop-in directory may override the command, as for `missingLaunchPaths()`.
+  if (plat === 'systemd' && existsSync(`${paths.file}.d`)) return null;
+  try {
+    return latestNpxFromText(plat, readFileSync(plat === 'taskscheduler' ? paths.cmd : paths.file, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+const AUTO_UPDATE_COMMAND = 'npx @vibe-cafe/vibe-usage daemon auto-update';
 const REINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon install';
 const UNINSTALL_COMMAND = 'npx @vibe-cafe/vibe-usage daemon uninstall';
 
@@ -769,10 +841,10 @@ function install() {
     // decoding on e.g. zh-CN systems is ANSI, which mangles non-ASCII paths
     const result = runPowerShell(psTry([
       `Register-ScheduledTask -TaskName ${psString(SERVICE_NAME)} -Xml (Get-Content -Raw -Encoding UTF8 ${psString(paths.file)}) -Force | Out-Null`,
-      `Start-ScheduledTask -TaskName ${psString(SERVICE_NAME)}`,
+      ...windowsStartLines(paths.cmd),
     ]));
     if (!result.ok) {
-      console.error(failure(`注册/启动计划任务失败: ${result.output}`));
+      console.error(failure(`注册/启动计划任务失败: ${startProblem(result.output)}`));
       return;
     }
     console.log(success('计划任务已注册并启动。'));
@@ -781,7 +853,7 @@ function install() {
   console.log();
   console.log(success('已开启后台自动同步（每 30 分钟一次，登录自启）。'));
   if (launcher?.mode === 'npx') {
-    console.log(dim('  服务通过 npx 启动，每次登录自动使用最新版。'));
+    console.log(dim(`  登录时使用最新版${autoUpdateOn() ? '，之后每天自动更新' : '（自动更新已关闭）'}。`));
   }
   console.log(dim('  关闭: npx @vibe-cafe/vibe-usage daemon uninstall'));
 }
@@ -834,6 +906,42 @@ function uninstall() {
     }
     console.log(success('服务已卸载并删除。'));
   }
+
+  // The versions prepared for the service. The auto-update switch stays: a
+  // later install must not switch updates back on.
+  try {
+    rmSync(daemonCliDir(), { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // Best effort: harmless leftovers, about 1.5 MB per version.
+  }
+}
+
+/** What `status` says about the updates of an npx-mode service, one line each. */
+function autoUpdateLines() {
+  const on = autoUpdateOn();
+  const lines = [`自动更新: ${on ? '开启' : '关闭'}（${AUTO_UPDATE_COMMAND} ${on ? 'off 关闭' : 'on 开启'}）`];
+  const lastSync = readSyncHistory().entries.find(entry => entry.surface === 'daemon');
+  if (lastSync?.cliVersion) lines.push(`上次同步的版本: ${lastSync.cliVersion}`);
+  const { attemptAt, result, version } = readCheck();
+  const outcome = Object.hasOwn(CHECK_RESULTS, result ?? '') ? CHECK_RESULTS[result](version ?? '新版') : '没有完成';
+  if (attemptAt) lines.push(`上次检查: ${new Date(attemptAt).toLocaleString('sv-SE').slice(0, 16)}，${outcome}`);
+  else if (on) lines.push('上次检查: 还没有（后台服务运行满一天后开始，每天一次）');
+  return lines;
+}
+
+function autoUpdate(value) {
+  if (value !== 'on' && value !== 'off') {
+    console.error(failure('用法: vibe-usage daemon auto-update <on|off>'));
+    process.exit(1);
+  }
+  setAutoUpdate(value === 'on');
+  console.log(success(value === 'on'
+    ? '后台服务自动更新已开启。'
+    : '后台服务自动更新已关闭，登录时仍会使用最新版。'));
+  const plat = detectPlatform();
+  if (value === 'on' && plat && describeInstalledMode(plat, getServicePaths(plat)) === 'pinned') {
+    console.log(dim('  当前后台服务固定在一个版本上，不会自动更新。'));
+  }
 }
 
 function status() {
@@ -847,8 +955,10 @@ function status() {
 
   const printRegistration = () => {
     const mode = describeInstalledMode(plat, paths);
-    if (mode === 'npx') console.log(dim(`  运行方式: npx ${PACKAGE_SPEC}（每次登录自动更新）`));
-    else if (mode === 'pinned') console.log(dim('  运行方式: 固定路径（升级后需 daemon uninstall 再重跑一条命令）'));
+    if (mode === 'npx') {
+      console.log(dim(`  运行方式: npx ${PACKAGE_SPEC}（登录时使用最新版）`));
+      if (registeredLatestNpx()) for (const line of autoUpdateLines()) console.log(dim(`  ${line}`));
+    } else if (mode === 'pinned') console.log(dim('  运行方式: 固定路径（升级后需 daemon uninstall 再重跑一条命令）'));
     const missing = missingLaunchPaths(plat, paths);
     if (missing?.length) {
       console.log(warn('后台服务已失效：登记的启动路径不存在，下次启动时（如重启电脑后）会失败；已在运行的旧后台进程可能还能撑到那时。'));
@@ -1020,20 +1130,21 @@ function restart() {
       '  $deadline = (Get-Date).AddSeconds(5)',
       `  while ((Get-ScheduledTask -TaskName ${taskName}).State -eq 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }`,
       '}',
-      `Start-ScheduledTask -TaskName ${taskName}`,
+      // Also right after a `daemon stop`, when the task no longer counts as running.
+      ...windowsStartLines(paths.cmd),
     ]));
-    console.log(result.ok ? success('服务已重启。') : failure(`重启失败: ${result.output}`));
+    console.log(result.ok ? success('服务已重启。') : failure(`重启失败: ${startProblem(result.output)}`));
   }
 }
 
-const SUBCOMMANDS = { install, uninstall, status, stop, restart };
+const SUBCOMMANDS = { install, uninstall, status, stop, restart, 'auto-update': autoUpdate };
 
-export async function manageDaemon(subcommand) {
+export async function manageDaemon(subcommand, value) {
   const fn = SUBCOMMANDS[subcommand];
   if (!fn) {
     console.error(failure(`未知 daemon 子命令: ${subcommand}`));
-    console.error(dim('  用法: vibe-usage daemon <install|uninstall|status|stop|restart>'));
+    console.error(dim('  用法: vibe-usage daemon <install|uninstall|status|stop|restart|auto-update>'));
     process.exit(1);
   }
-  fn();
+  fn(value);
 }

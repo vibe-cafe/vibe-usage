@@ -1,6 +1,8 @@
 import { loadConfig } from './config.js';
 import { runSync } from './sync.js';
-import { failure, dim } from './output.js';
+import { log } from './daemon-cli.js';
+import { createLauncher, isAutoUpdatingService } from './daemon-launcher.js';
+import { failure } from './output.js';
 import { systemProxyRoundTrouble } from './system-route.js';
 
 const INTERVAL = 30 * 60_000; // 30 minutes
@@ -21,11 +23,6 @@ export function proxyRetryDelay({ quickRetries, trouble }) {
   return trouble && quickRetries < PROXY_RETRY_DELAYS_MS.length ? PROXY_RETRY_DELAYS_MS[quickRetries] : null;
 }
 
-function log(msg) {
-  const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
-  process.stdout.write(dim(`[${ts}] ${msg}\n`));
-}
-
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -38,7 +35,8 @@ export async function runDaemon({ codexExtraHome } = {}) {
   }
 
   log('daemon started (sync every 30m, Ctrl+C to stop)');
-  await daemonLoop({ sync: () => runSync({ throws: true, quiet: true, surface: 'daemon', codexExtraHome }) });
+  const sync = () => runSync({ throws: true, quiet: true, surface: 'daemon', codexExtraHome });
+  await daemonLoop(codexExtraHome === undefined && isAutoUpdatingService() ? createLauncher({ syncInProcess: sync }) : { sync });
 }
 
 /**
@@ -74,7 +72,7 @@ export async function daemonLoop({
           return;
         }
         write(`API key invalid (attempt ${consecutiveAuthFailures}/${MAX_AUTH_FAILURES}), retrying in 30m.`);
-      } else {
+      } else if (!err.logged) {
         write(`sync error: ${err.message}`);
       }
       // A rejected key is the server's answer, not the proxy's: 30 minutes,

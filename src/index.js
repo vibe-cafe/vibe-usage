@@ -420,6 +420,7 @@ const FULL_HELP = `
     ${BARE} daemon status     Show background service status
     ${BARE} daemon stop       Stop background service
     ${BARE} daemon restart    Restart background service
+    ${BARE} daemon auto-update <on|off>  Let the background service update itself daily (default: on)
     ${BARE} reset        Delete all data and re-upload
     ${BARE} reset --local  Delete data for this host only and re-upload (--host is a legacy alias)
     ${BARE} skill         Install skill for AI coding tools
@@ -573,6 +574,10 @@ export async function run(rawArgs) {
         hint(`首次运行 ${BARE} 会自动开启后台同步，不用手动跑 daemon`);
         const { runDaemon } = await import('./daemon.js');
         await runDaemon({ codexExtraHome });
+      } else if (['run-once', 'check-update'].includes(sub)) {
+        // Started by the background service, not by people: no header, not in the help.
+        const { runDaemonChild } = await import('./daemon-child.js');
+        await runDaemonChild(args.slice(1));
       } else {
         if (codexExtraHome !== undefined) {
           console.error(failure('后台 daemon 不接受临时 Codex Home，请先运行 `config set codexExtraHome <path>`。'));
@@ -583,7 +588,7 @@ export async function run(rawArgs) {
         // infinite foreground loop.
         printSmallHeader();
         const { manageDaemon } = await import('./daemon-service.js');
-        await manageDaemon(sub);
+        await manageDaemon(sub, args[2]);
         if (sub === 'install') hint(`首次运行 ${BARE} 会自动开启后台同步，不用单独装`);
       }
       break;
