@@ -26,7 +26,7 @@ vibe-usage/
 │   │   ├── cola.js            # Cola Pi-compatible sessions; copied headers retain record identities
 │   │   ├── grok.js            # ~/.grok/sessions: updates.jsonl turn_completed usage, else usage.json ledger
 │   │   ├── copilot-cli.js
-│   │   ├── sqlite.js          # queryDbJson() — node:sqlite (Node ≥22.5), falls back to sqlite3 CLI
+│   │   ├── sqlite.js          # queryDbJson() — node:sqlite (Node ≥22.15 / 23.10), falls back to sqlite3 CLI
 │   │   ├── parser-cache.js    # Disposable SQLite parser index (node:sqlite): per-file entries + one whole-source snapshot per source, stamped with the CLI version
 │   │   ├── cursor.js          # Dashboard CSV / Billing V2 / web events, rolling 7 days and budgeted history
 │   │   ├── gemini-cli.js
@@ -97,7 +97,7 @@ vibe-usage/
 │   ├── quotas/                # Local discovery + opt-in subscription quota fetchers; never uploaded
 │   └── output.js              # Terminal output helpers: colors, OSC 8 links, big/small headers, hint() (TTY-only advisory line)
 ├── SKILL.md                   # Skill definition (also used by `npx skills add`)
-└── package.json               # @vibe-cafe/vibe-usage, ESM, Node >=20 (≥22.5 enables built-in node:sqlite), zero dependencies
+└── package.json               # @vibe-cafe/vibe-usage, ESM, Node >=20 (≥22.15 / 23.10 reads every store with built-in node:sqlite), zero dependencies
 ```
 
 ## Network Privacy Principle (highest rule, decided 2026-11-24)
@@ -926,7 +926,7 @@ Pi-compatible JSONL parsers (`pi-coding-agent.js`, `craft-agent.js`, `omp.js`):
 - Deduplicate stable message ids across copied/profile stores. Any directory read failure returns `skipped` so incremental state is not pruned.
 
 SQLite-backed parsers (alma, cindy, cursor, dimagent, hermes, kiro, mcode, mimocode, opencode, zcode):
-- Use `queryDbJson(dbPath, sql)` from `src/parsers/sqlite.js` — never shell out to `sqlite3` directly. It prefers Node's built-in `node:sqlite` (`DatabaseSync`, opened read-only; Node ≥ 22.5, works on Windows with no extra binary) and falls back to the `sqlite3` CLI on older Node.
+- Use `queryDbJson(dbPath, sql)` from `src/parsers/sqlite.js` — never shell out to `sqlite3` directly. It prefers Node's built-in `node:sqlite` (`DatabaseSync`, opened read-only; Node ≥ 22.15 / 23.10, works on Windows with no extra binary) and falls back to the `sqlite3` CLI on older Node.
 - **Never copy a store to read it on every sync (#325).** 0.15.22 to 0.15.25 copied each WAL-mode store without a `-wal` to the temp directory on every read, because an ordinary read-only open leaves an empty `-wal` and a `-shm` beside it (#236). A user with a 5.4 GB Cursor store and 19 GB of Antigravity conversations had 4.73 TB written in 4.5 days. `readCleanWal()` now opens such a store in place with `file:…?immutable=1`, which creates nothing. That is sound only while nobody writes, so the result (or error) counts only if afterwards there is still no `-wal` and the main file has the same size, mtime and inode. Otherwise it is discarded and the store is read as usual beside its new `-wal`, or in place once more if the application has closed it again. If it changes both times, the read fails with `database is locked`.
 - Node opens URIs since 22.15 / 23.10. On 22.13 / 22.14 clean WAL stores go to the `sqlite3` CLI, also in place. Without that CLI the tool is reported as unreadable with the hint to install it or update Node.
 - Rows come back as plain objects (`{ column: value }`), same shape as `sqlite3 -json` — INTEGER → number, TEXT → string, JSON via `json_extract` → string.

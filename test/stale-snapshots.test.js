@@ -114,12 +114,14 @@ test('a sync killed while it copies a locked store leaves a snapshot a later syn
   let DatabaseSync;
   try { ({ DatabaseSync } = createRequire(import.meta.url)('node:sqlite')); }
   catch { return t.skip('node:sqlite unavailable'); }
+  // Closed before tempRoot() deletes it: Windows does not delete an open file.
+  let app;
+  t.after(() => app?.close());
   const root = tempRoot(t);
   const temp = join(root, 'temp');
   mkdirSync(temp);
   const dbPath = join(root, 'state.vscdb');
-  const app = new DatabaseSync(dbPath);
-  t.after(() => app.close());
+  app = new DatabaseSync(dbPath);
   app.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok'); BEGIN EXCLUSIVE;");
 
   // The copy stops halfway and never returns, like one of several GB.

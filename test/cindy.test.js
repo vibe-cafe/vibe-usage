@@ -143,8 +143,6 @@ test('Cindy ledger augments Codex and Pi without duplicating Claude transcripts'
 
     const copies = countCopies(t);
     const codex = readCindyHarnessUsage('codex');
-    // Every sync reads each ledger twice (Codex, Pi): never through a copy (#325).
-    assert.equal(copies.stop().count, 0);
     assert.deepEqual(readdirSync(globalDir).sort(), ['cindy-global-owner.db', 'cindy-global-owner.db.bak']);
     assert.deepEqual(codex.sessions, []);
     assert.deepEqual(codex.buckets, [{
@@ -162,6 +160,8 @@ test('Cindy ledger augments Codex and Pi without duplicating Claude transcripts'
     }]);
 
     const pi = readCindyHarnessUsage('pi');
+    // Every sync reads each ledger twice (Codex, Pi): never through a copy (#325).
+    assert.equal(copies.stop().count, 0);
     assert.deepEqual(pi.buckets, [{
       source: 'pi-coding-agent',
       model: 'anthropic/claude-sonnet-4-6',
