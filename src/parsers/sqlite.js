@@ -1,6 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmdirSync,
+  rmSync, statSync, unlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -13,11 +16,37 @@ const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
 const LOCK_WAIT_MS = 2000;
 const LOCK_RETRY_MS = 100;
 
+// Every prefix a snapshot directory has had since 0.7.10, some without a final
+// dash. Add new ones; keep those no longer used, whose leftovers may remain.
+const SNAPSHOT_PREFIXES = [
+  'vibe-usage-antigravity-', 'vibe-usage-cindy-', 'vibe-usage-codearts-agent', 'vibe-usage-cursor-',
+  'vibe-usage-cursor-quota-', 'vibe-usage-devin', 'vibe-usage-dimagent-', 'vibe-usage-kilo-', 'vibe-usage-kiro-',
+  'vibe-usage-mcode', 'vibe-usage-qoder-', 'vibe-usage-sqlite', 'vibe-usage-sqlite-',
+];
+// mkdtemp() appends six letters or digits on every platform.
+const SNAPSHOT_NAME = new RegExp(`^(?:${SNAPSHOT_PREFIXES.join('|')})[A-Za-z0-9]{6}$`);
+const STALE_SNAPSHOT_MS = 6 * 60 * 60 * 1000;
+
 function resolveDatabasePath(dbPath) {
   try {
     return realpathSync(dbPath);
   } catch {
     return dbPath;
+  }
+}
+
+/** The first 20 bytes of a SQLite database, null for any other file. */
+function sqliteHeader(path) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const header = Buffer.alloc(20);
+    if (readSync(fd, header, 0, 20, 0) < 20) return null;
+    return header.toString('latin1', 0, 16) === SQLITE_HEADER_MAGIC ? header : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -32,19 +61,9 @@ function resolveDatabasePath(dbPath) {
  */
 function isWalWithoutWal(dbPath) {
   const realPath = resolveDatabasePath(dbPath);
-  let fd;
-  try {
-    fd = openSync(realPath, 'r');
-    const header = Buffer.alloc(20);
-    if (readSync(fd, header, 0, 20, 0) < 20) return false;
-    if (header.toString('latin1', 0, 16) !== SQLITE_HEADER_MAGIC) return false;
-    const walMode = header[18] === 2 || header[19] === 2;
-    return walMode && !existsSync(`${realPath}-wal`);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  const header = sqliteHeader(realPath);
+  const walMode = header !== null && (header[18] === 2 || header[19] === 2);
+  return walMode && !existsSync(`${realPath}-wal`);
 }
 
 /** `file:` URI that makes SQLite read `path` without locks, -wal or -shm. */
@@ -129,6 +148,47 @@ function withDisposableSnapshot(dbPath, tempPrefix, fn) {
     return fn(queryPath);
   } finally {
     rmSync(snapshotDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Delete snapshots that killed processes left in the temp directory. The
+ * desktop apps stop a sync after 120 seconds, often in the middle of a copy of
+ * several GB, and Windows never empties %TEMP% (#325). Called by every sync.
+ *
+ * Only a real directory with exactly one of our names goes, and only if it
+ * holds nothing but a database and its -wal / -shm, all untouched for six
+ * hours: another sync may be reading its own snapshot. The directory's time
+ * counts too, because on macOS a copy keeps the times of its source. Files are
+ * removed one by one, so whatever else appears meanwhile stays. Failures are
+ * ignored; the next sync tries again.
+ */
+export function removeStaleSnapshots(root = tmpdir()) {
+  let names;
+  try {
+    names = readdirSync(root).filter(name => SNAPSHOT_NAME.test(name));
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - STALE_SNAPSHOT_MS;
+  for (const name of names) {
+    const dir = join(root, name);
+    try {
+      const dirStat = lstatSync(dir);
+      if (!dirStat.isDirectory() || dirStat.mtimeMs > cutoff) continue;
+      const [database, ...companions] = readdirSync(dir).sort((a, b) => a.length - b.length);
+      if (!database || !companions.every(file => file === `${database}-wal` || file === `${database}-shm`)) continue;
+      const files = [...companions, database].map(file => join(dir, file));
+      const stale = file => {
+        const stat = lstatSync(file);
+        return stat.isFile() && stat.mtimeMs <= cutoff;
+      };
+      if (!files.every(stale) || !sqliteHeader(join(dir, database))) continue;
+      for (const file of files) unlinkSync(file);
+      rmdirSync(dir);
+    } catch {
+      // In use, not ours to delete, or gone already.
+    }
   }
 }
 
