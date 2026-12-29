@@ -67,7 +67,24 @@ function readRecords(filePath) {
 
   if (filePath.endsWith('.jsonl')) {
     const messages = [];
+    const messageIndexById = new Map();
     let directories = null;
+    const collectMessage = (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.type !== 'string' && typeof msg.role !== 'string') return;
+      const id = typeof msg.id === 'string' ? msg.id : null;
+      if (id === null) {
+        messages.push(msg);
+        return;
+      }
+      const index = messageIndexById.get(id);
+      if (index === undefined) {
+        messageIndexById.set(id, messages.length);
+        messages.push(msg);
+      } else {
+        messages[index] = msg;
+      }
+    };
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -79,7 +96,15 @@ function readRecords(filePath) {
       }
       // The metadata line carries directories; message lines carry a `type`.
       if (!directories && Array.isArray(obj.directories)) directories = obj.directories;
-      if (typeof obj.type === 'string' || typeof obj.role === 'string') messages.push(obj);
+      // v0.39+ appends the full message again whenever tokens or tool state
+      // change, with the same id. Keep its last version, as Gemini CLI's own
+      // loader does. Legacy `$set: { messages }` checkpoints are messages too;
+      // `$rewindTo` and `$patch` do not erase usage that already happened.
+      if (obj.$set && Array.isArray(obj.$set.messages)) {
+        for (const msg of obj.$set.messages) collectMessage(msg);
+      } else {
+        collectMessage(obj);
+      }
     }
     return { messages, directories };
   }
