@@ -24,12 +24,15 @@ export function cherryStudioDataDirs(bootConfig, env = process.env, platform = p
   return [...new Set([path.join(appData, 'CherryStudio'), ...configured])];
 }
 
-/** `Data/cherrystudio.sqlite` of every data directory. Cherry Studio 1.x has no such file. */
-export function getCherryStudioDbPaths() {
-  const bootConfig = readJsonSafe(join(homedir(), '.cherrystudio', 'boot-config.json'));
-  return cherryStudioDataDirs(bootConfig).map(dir => join(dir, 'Data', 'cherrystudio.sqlite'));
+// Cherry Studio 1.x has no such file.
+const dbPath = dir => join(dir, 'Data', 'cherrystudio.sqlite');
+
+/** The database of the platform's default data directory, without reading any configuration. */
+export function getDefaultCherryStudioDbPath() {
+  return dbPath(cherryStudioDataDirs(null)[0]);
 }
 
 export function findCherryStudioDbs() {
-  return getCherryStudioDbPaths().filter(existsSync);
+  const bootConfig = readJsonSafe(join(homedir(), '.cherrystudio', 'boot-config.json'));
+  return cherryStudioDataDirs(bootConfig).map(dbPath).filter(existsSync);
 }

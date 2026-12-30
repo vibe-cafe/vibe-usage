@@ -3,7 +3,7 @@ import { basename, delimiter, dirname, isAbsolute, join, posix, resolve, win32 }
 import { homedir } from 'node:os';
 import { getOpenCodeStores } from './opencode-roots.js';
 import { findClaudeCodeDataDirs } from './claude-roots.js';
-import { findCherryStudioDbs, getCherryStudioDbPaths } from './cherry-studio-roots.js';
+import { findCherryStudioDbs, getDefaultCherryStudioDbPath } from './cherry-studio-roots.js';
 import { findCindyDataDirs, getCindyDataRoots } from './cindy-roots.js';
 import { codexSessionDirs, resolveCodexHomes } from './codex-roots.js';
 import {
@@ -447,7 +447,7 @@ export const TOOLS = [
   {
     name: 'Cherry Studio',
     id: 'cherry-studio',
-    dataDir: getCherryStudioDbPaths()[0],
+    dataDir: getDefaultCherryStudioDbPath(),
     detectDataDirs: () => findCherryStudioDbs(),
   },
   {

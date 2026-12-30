@@ -42,22 +42,24 @@ const USAGE_SQL = `
 
 function realPath(path) {
   try {
-    return realpathSync(path);
+    // The native form returns the case on disk, so a root typed in another case
+    // still matches on Windows and macOS.
+    return realpathSync.native(path);
   } catch {
     return resolve(path);
   }
 }
 
 /**
- * Whether Claude Code already reads the transcripts Cherry Studio's own Agents
- * write (`Data/Agents/.claude`), because the user added that directory to it.
- * They then stay with `claude-code`, where their history was uploaded: dropping
- * the directory there instead would leave that history on the server and add it
- * again under this source.
+ * Whether Claude Code already reads the transcripts the Agents of this data
+ * directory write (`Data/Agents/.claude`), because the user added them to it.
+ * Those calls then stay with `claude-code`, where their history was uploaded:
+ * dropping the directory there instead would leave that history on the server
+ * and add it again under this source.
  */
-function claudeCodeReadsAgents(dbPaths, extraRoots) {
-  const read = new Set(getClaudeRoots({ extraRoots }).map(root => realPath(join(root, 'projects'))));
-  return dbPaths.some(path => read.has(realPath(join(dirname(path), 'Agents', '.claude', 'projects'))));
+function claudeCodeReadsAgents(dbPath, extraRoots) {
+  const projects = realPath(join(dirname(dbPath), 'Agents', '.claude', 'projects'));
+  return getClaudeRoots({ extraRoots }).some(root => realPath(join(root, 'projects')) === projects);
 }
 
 function modelName(value) {
@@ -76,6 +78,7 @@ export async function parse({ claudeExtraRoots = [] } = {}) {
   const dbPaths = findCherryStudioDbs();
   // A changed data directory leaves the previous one behind, with the same rows.
   const calls = new Map();
+  const claudeCodeCalls = new Set();
   const warnings = [];
   for (const dbPath of dbPaths) {
     let rows;
@@ -89,17 +92,19 @@ export async function parse({ claudeExtraRoots = [] } = {}) {
       warnings.push(`Cherry Studio: 无法读取 ${dbPath}: ${reason}`);
       continue;
     }
+    // Per directory: after a move Claude Code may read the previous one only.
+    const claudeAgentCalls = rows.filter(row => row.agentType === 'claude-code');
+    if (claudeAgentCalls.length > 0 && claudeCodeReadsAgents(dbPath, claudeExtraRoots)) {
+      for (const row of claudeAgentCalls) claudeCodeCalls.add(row.requestId);
+    }
     for (const row of rows) {
       if (!calls.has(row.requestId)) calls.set(row.requestId, row);
     }
   }
 
-  const recorded = [...calls.values()];
-  const skipClaudeAgents = recorded.some(row => row.agentType === 'claude-code')
-    && claudeCodeReadsAgents(dbPaths, claudeExtraRoots);
   const entries = [];
-  for (const row of recorded) {
-    if (skipClaudeAgents && row.agentType === 'claude-code') continue;
+  for (const row of calls.values()) {
+    if (claudeCodeCalls.has(row.requestId)) continue;
     // Input includes cache reads and writes, output includes reasoning. NULL
     // means the provider did not report it.
     const cachedInputTokens = toCount(row.cacheRead);

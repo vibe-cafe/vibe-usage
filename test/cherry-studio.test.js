@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -423,9 +423,34 @@ test('Cherry Studio leaves its Agents to Claude Code when that directory was add
       symlinkSync(agentsHome, link);
       assert.deepEqual(await models({ claudeExtraRoots: [link] }), ['chat', 'pi-agent']);
     }
+    // Typed in another case, where the file system does not care about case.
+    const otherCase = join(defaultDir, 'data', 'agents', '.claude');
+    if (existsSync(otherCase)) {
+      assert.deepEqual(await models({ claudeExtraRoots: [otherCase] }), ['chat', 'pi-agent']);
+    }
     // Added earlier, then emptied: its history is still in the cloud.
     rmSync(agentsHome, { recursive: true });
     assert.deepEqual(await models({ claudeExtraRoots: [agentsHome] }), ['chat', 'pi-agent']);
+  });
+});
+
+test('Cherry Studio leaves to Claude Code only the Agent calls of the directories it reads', async () => {
+  await withHome(async ({ home, defaultDir, bootConfig }) => {
+    const moved = join(home, 'moved');
+    bootConfig({ 'app.user_data_path': { exe: moved } });
+    const claudeAgent = (model_id, request_id) => record({ model_id, request_id, ...fromAgent('a-claude') });
+    // The move copied the first call; the second was made afterwards.
+    const before = claudeAgent('before-move', 'claude-agent:msg_1');
+    writeStore(defaultDir, [agent('a-claude', 'claude-code'), before]);
+    writeStore(moved, [agent('a-claude', 'claude-code'), before, claudeAgent('after-move', 'claude-agent:msg_2')]);
+    const agentsHome = dir => join(dir, 'Data', 'Agents', '.claude');
+    for (const dir of [defaultDir, moved]) mkdirSync(join(agentsHome(dir), 'projects'), { recursive: true });
+    const models = async dirs => (await parse({ claudeExtraRoots: dirs.map(agentsHome) })).buckets.map(b => b.model).sort();
+
+    assert.deepEqual(await models([]), ['after-move', 'before-move']);
+    assert.deepEqual(await models([defaultDir]), ['after-move']);
+    assert.deepEqual(await models([moved]), []);
+    assert.deepEqual(await models([defaultDir, moved]), []);
   });
 });
 
