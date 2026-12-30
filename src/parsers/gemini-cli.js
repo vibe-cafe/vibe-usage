@@ -121,9 +121,25 @@ function classifyRole(msg) {
   return null;
 }
 
-// Tokens live in msg.tokens.{input,output,cached,thoughts} (TokensSummary, where
-// `input` already includes cached). Fall back to the raw Gemini API usageMetadata
-// shape for any legacy record that stored it.
+// Tool results are `user` lines of their own since v0.44: the next reply starts
+// there, but nobody typed them.
+function isToolResult(content) {
+  return Array.isArray(content) && content.some(part => part?.functionResponse);
+}
+
+// Context Gemini CLI writes as a `user` line at startup: the environment (since
+// v0.64) and the output of a SessionStart hook (since v0.44). The closing tag is
+// checked because `gemini -p` puts the hook output and the prompt in one text.
+function isStartupContext(content) {
+  const text = Array.isArray(content) ? content[0]?.text : content;
+  return typeof text === 'string'
+    && /^<(session|hook)_context>[^]*<\/\1_context>$/.test(text.trim());
+}
+
+// Tokens live in msg.tokens.{input,output,cached,thoughts} (TokensSummary, the
+// API's counts: `input` includes cached, `output` does not include thoughts).
+// Fall back to the raw Gemini API usageMetadata shape for any legacy record that
+// stored it.
 function extractTokens(msg) {
   const t = msg.tokens;
   if (t) {
@@ -131,7 +147,7 @@ function extractTokens(msg) {
     const thoughts = t.thoughts || 0;
     return {
       inputTokens: (t.input || 0) - cached,
-      outputTokens: (t.output || 0) - thoughts,
+      outputTokens: t.output || 0,
       cachedInputTokens: cached,
       reasoningOutputTokens: thoughts,
     };
@@ -142,7 +158,7 @@ function extractTokens(msg) {
     const thoughts = u.thoughtsTokenCount || 0;
     return {
       inputTokens: (u.promptTokenCount || u.input_tokens || 0) - cached,
-      outputTokens: (u.candidatesTokenCount || u.output_tokens || 0) - thoughts,
+      outputTokens: u.candidatesTokenCount || u.output_tokens || 0,
       cachedInputTokens: cached,
       reasoningOutputTokens: thoughts,
     };
@@ -173,6 +189,7 @@ export async function parse() {
     for (const msg of record.messages) {
       const role = classifyRole(msg);
       if (!role) continue;
+      if (role === 'user' && isStartupContext(msg.content)) continue;
 
       const stamp = msg.timestamp || msg.createTime;
       if (!stamp) continue;
@@ -186,6 +203,7 @@ export async function parse() {
         project,
         timestamp: ts,
         role,
+        ...(role === 'user' && isToolResult(msg.content) ? { timingOnly: true } : {}),
         // Model time: the reply's output, thoughts included, sets its cap.
         ...(tokens ? { outputTokens: tokens.outputTokens + tokens.reasoningOutputTokens } : {}),
       });

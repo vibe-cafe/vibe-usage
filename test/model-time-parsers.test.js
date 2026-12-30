@@ -41,7 +41,7 @@ test('Gemini CLI replies are timed with their output tokens, thoughts included',
       const { parse } = await import(`../src/parsers/gemini-cli.js?home=${encodeURIComponent(home)}`);
       const result = await parse();
       assert.equal(result.sessions.length, 1);
-      // 20 output tokens (thoughts within them): 31 s; an output of 0: nothing.
+      // 20 output and 4 thought tokens: 31 s; an output of 0: nothing.
       assert.equal(result.sessions[0].activeSeconds, 31);
     });
   } finally {
