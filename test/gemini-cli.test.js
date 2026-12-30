@@ -39,40 +39,59 @@ const metadata = {
 };
 
 test('Gemini CLI JSONL counts each repeated message id once, with its latest tokens', async () => {
+  // An update keeps the id and the timestamp of the message it rewrites.
+  const reply = { id: 'm2', type: 'gemini', timestamp: at(10), model: 'gemini-3-pro', content: 'working' };
+  const tokens = { input: 1000, output: 100, cached: 400 };
   const result = await parseSession([
     metadata,
     { id: 'm1', type: 'user', timestamp: at(0), content: 'hello' },
-    { id: 'm2', type: 'gemini', timestamp: at(10), model: 'gemini-3-pro', content: 'working' },
-    { id: 'm2', type: 'gemini', timestamp: at(11), model: 'gemini-3-pro', tokens: { input: 1000, output: 100 } },
-    { id: 'm2', type: 'gemini', timestamp: at(12), model: 'gemini-3-pro', tokens: { input: 1000, output: 100 }, toolCalls: [{ id: 't1', status: 'running' }] },
-    { id: 'm2', type: 'gemini', timestamp: at(13), model: 'gemini-3-pro', tokens: { input: 1000, output: 100 }, toolCalls: [{ id: 't1', status: 'success' }] },
+    { $set: { lastUpdated: at(0) } },
+    reply,
+    { $set: { lastUpdated: at(10) } },
+    { ...reply, tokens },
+    { ...reply, tokens, toolCalls: [{ id: 't1', status: 'executing' }] },
+    { $set: { lastUpdated: at(12) } },
+    { ...reply, tokens, toolCalls: [{ id: 't1', status: 'success' }] },
   ]);
 
   assert.equal(result.buckets.length, 1);
-  assert.equal(result.buckets[0].inputTokens, 1000);
+  assert.equal(result.buckets[0].inputTokens, 600);
+  assert.equal(result.buckets[0].cachedInputTokens, 400);
   assert.equal(result.buckets[0].outputTokens, 100);
-  assert.equal(result.buckets[0].totalTokens, 1100);
+  assert.equal(result.buckets[0].totalTokens, 700);
   assert.equal(result.sessions.length, 1);
   assert.equal(result.sessions[0].messageCount, 2);
   assert.equal(result.sessions[0].userMessageCount, 1);
 });
 
-test('Gemini CLI JSONL still counts rewound turns and follows legacy $set message checkpoints', async () => {
+test('Gemini CLI JSONL still counts rewound turns and ignores $set message snapshots', async () => {
+  const context = { id: 'env', type: 'user', timestamp: at(0), content: [{ text: '<session_context>' }] };
+  const prompt = { id: 'm1', type: 'user', timestamp: at(60), content: 'rewound prompt' };
+  const reply = { id: 'm2', type: 'gemini', timestamp: at(70), model: 'gemini-3-pro', tokens: { input: 600, output: 30 } };
+  const nextPrompt = { id: 'm3', type: 'user', timestamp: at(80), content: 'replacement prompt' };
+  const nextReply = { id: 'm4', type: 'gemini', timestamp: at(90), model: 'gemini-3-pro', tokens: { input: 500, output: 25 } };
   const result = await parseSession([
     metadata,
-    { $set: { messages: [
-      { id: 'm1', type: 'user', timestamp: at(0), content: 'hello' },
-      { id: 'm2', type: 'gemini', timestamp: at(10), model: 'gemini-3-pro', tokens: { input: 400, output: 20 } },
-    ] } },
-    { id: 'm3', type: 'user', timestamp: at(20), content: 'rewound prompt' },
-    { id: 'm4', type: 'gemini', timestamp: at(30), model: 'gemini-3-pro', tokens: { input: 600, output: 30 } },
-    { $rewindTo: 'm3' },
-    { id: 'm5', type: 'user', timestamp: at(40), content: 'replacement prompt' },
-    { id: 'm6', type: 'gemini', timestamp: at(50), model: 'gemini-3-pro', tokens: { input: 500, output: 25 } },
+    // Written at startup, before the first prompt.
+    { $set: { messages: [context], lastUpdated: at(0) } },
+    prompt,
+    reply,
+    { $rewindTo: 'm1' },
+    nextPrompt,
+    nextReply,
+    // Written when the history changes: known messages plus a synthetic one.
+    { $set: {
+      messages: [context, nextPrompt, nextReply, { id: 'm5', type: 'gemini', timestamp: at(100), content: 'summary' }],
+      lastUpdated: at(100),
+    } },
   ]);
 
   assert.equal(result.buckets.length, 1);
-  assert.equal(result.buckets[0].inputTokens, 1500);
-  assert.equal(result.buckets[0].outputTokens, 75);
-  assert.equal(result.buckets[0].totalTokens, 1575);
+  assert.equal(result.buckets[0].inputTokens, 1100);
+  assert.equal(result.buckets[0].outputTokens, 55);
+  assert.equal(result.buckets[0].totalTokens, 1155);
+  assert.equal(result.sessions.length, 1);
+  assert.equal(result.sessions[0].messageCount, 4);
+  assert.equal(result.sessions[0].userMessageCount, 2);
+  assert.equal(result.sessions[0].firstMessageAt, at(60));
 });
