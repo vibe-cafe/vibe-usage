@@ -1,5 +1,5 @@
-import { realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { getClaudeRoots } from '../claude-roots.js';
 import { findCherryStudioDbs } from '../cherry-studio-roots.js';
 import { aggregateToBuckets } from './aggregate.js';
@@ -40,26 +40,24 @@ const USAGE_SQL = `
     AND (r.source_type IN ('assistant', 'mini-app') OR a.type IN ('claude-code', 'pi-durable'))
 `;
 
-function realPath(path) {
-  try {
-    // The native form returns the case on disk, so a root typed in another case
-    // still matches on Windows and macOS.
-    return realpathSync.native(path);
-  } catch {
-    return resolve(path);
-  }
-}
-
 /**
- * Whether Claude Code already reads the transcripts the Agents of this data
- * directory write (`Data/Agents/.claude`), because the user added them to it.
- * Those calls then stay with `claude-code`, where their history was uploaded:
- * dropping the directory there instead would leave that history on the server
- * and add it again under this source.
+ * Whether Claude Code already reads transcripts of Cherry Studio's own Agents
+ * (`Data/Agents/.claude`, beside the database), because the user added such a
+ * directory to it. All `claude-code` Agents are then left to it: after a move
+ * the same calls are in both directories, and the previous one may no longer be
+ * listed or readable here. Dropping the directory on Claude Code's side instead
+ * would leave its history on the server and add it again under this source.
  */
-function claudeCodeReadsAgents(dbPath, extraRoots) {
-  const projects = realPath(join(dirname(dbPath), 'Agents', '.claude', 'projects'));
-  return getClaudeRoots({ extraRoots }).some(root => realPath(join(root, 'projects')) === projects);
+function claudeCodeReadsAgents(extraRoots) {
+  return getClaudeRoots({ extraRoots }).some(root => {
+    let path = root;
+    try {
+      path = realpathSync(root);
+    } catch {
+      // Emptied since: its history is still on the server.
+    }
+    return existsSync(join(path, '..', '..', 'cherrystudio.sqlite'));
+  });
 }
 
 function modelName(value) {
@@ -78,7 +76,6 @@ export async function parse({ claudeExtraRoots = [] } = {}) {
   const dbPaths = findCherryStudioDbs();
   // A changed data directory leaves the previous one behind, with the same rows.
   const calls = new Map();
-  const claudeCodeCalls = new Set();
   const warnings = [];
   for (const dbPath of dbPaths) {
     let rows;
@@ -92,19 +89,17 @@ export async function parse({ claudeExtraRoots = [] } = {}) {
       warnings.push(`Cherry Studio: 无法读取 ${dbPath}: ${reason}`);
       continue;
     }
-    // Per directory: after a move Claude Code may read the previous one only.
-    const claudeAgentCalls = rows.filter(row => row.agentType === 'claude-code');
-    if (claudeAgentCalls.length > 0 && claudeCodeReadsAgents(dbPath, claudeExtraRoots)) {
-      for (const row of claudeAgentCalls) claudeCodeCalls.add(row.requestId);
-    }
     for (const row of rows) {
       if (!calls.has(row.requestId)) calls.set(row.requestId, row);
     }
   }
 
+  const recorded = [...calls.values()];
+  const skipClaudeAgents = recorded.some(row => row.agentType === 'claude-code')
+    && claudeCodeReadsAgents(claudeExtraRoots);
   const entries = [];
-  for (const row of calls.values()) {
-    if (claudeCodeCalls.has(row.requestId)) continue;
+  for (const row of recorded) {
+    if (skipClaudeAgents && row.agentType === 'claude-code') continue;
     // Input includes cache reads and writes, output includes reasoning. NULL
     // means the provider did not report it.
     const cachedInputTokens = toCount(row.cacheRead);

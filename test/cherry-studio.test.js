@@ -434,23 +434,27 @@ test('Cherry Studio leaves its Agents to Claude Code when that directory was add
   });
 });
 
-test('Cherry Studio leaves to Claude Code only the Agent calls of the directories it reads', async () => {
+test('Cherry Studio leaves all Claude Agents to Claude Code when it reads any of the data directories', async () => {
   await withHome(async ({ home, defaultDir, bootConfig }) => {
-    const moved = join(home, 'moved');
-    bootConfig({ 'app.user_data_path': { exe: moved } });
-    const claudeAgent = (model_id, request_id) => record({ model_id, request_id, ...fromAgent('a-claude') });
-    // The move copied the first call; the second was made afterwards.
-    const before = claudeAgent('before-move', 'claude-agent:msg_1');
-    writeStore(defaultDir, [agent('a-claude', 'claude-code'), before]);
-    writeStore(moved, [agent('a-claude', 'claude-code'), before, claudeAgent('after-move', 'claude-agent:msg_2')]);
+    const [previous, moved] = [join(home, 'previous'), join(home, 'moved')];
+    const claudeAgent = request_id => record({ model_id: 'claude-agent', request_id, ...fromAgent('a-claude') });
+    // Each move copied the first call and left the previous directory behind.
+    const copied = claudeAgent('claude-agent:msg_1');
+    const paths = [defaultDir, previous, moved].map(dir => writeStore(dir, [
+      agent('a-claude', 'claude-code'), copied, record({ model_id: 'chat', request_id: `chat-${dir}` }),
+    ]));
+    exec(paths[2], claudeAgent('claude-agent:msg_2'));
     const agentsHome = dir => join(dir, 'Data', 'Agents', '.claude');
-    for (const dir of [defaultDir, moved]) mkdirSync(join(agentsHome(dir), 'projects'), { recursive: true });
-    const models = async dirs => (await parse({ claudeExtraRoots: dirs.map(agentsHome) })).buckets.map(b => b.model).sort();
+    for (const dir of [defaultDir, previous, moved]) mkdirSync(join(agentsHome(dir), 'projects'), { recursive: true });
+    // Only the last directory stays in the configuration.
+    bootConfig({ 'app.user_data_path': { exe: moved } });
+    const read = async dirs => inputByModel(await parse({ claudeExtraRoots: dirs.map(agentsHome) }));
 
-    assert.deepEqual(await models([]), ['after-move', 'before-move']);
-    assert.deepEqual(await models([defaultDir]), ['after-move']);
-    assert.deepEqual(await models([moved]), []);
-    assert.deepEqual(await models([defaultDir, moved]), []);
+    assert.deepEqual(await read([]), { chat: 200, 'claude-agent': 200 });
+    for (const dir of [defaultDir, previous, moved]) assert.deepEqual(await read([dir]), { chat: 200 }, dir);
+    // The directory Claude Code reads cannot be read here.
+    writeFileSync(paths[0], 'not a database, only text that is long enough to be read as one'.repeat(20));
+    assert.deepEqual(await read([defaultDir]), { chat: 100 });
   });
 });
 
@@ -467,7 +471,7 @@ function rowsAddingUp(count, sums, row) {
 
 test('Cherry Studio totals match the summary its requester posted (#329, 2026-12-30)', async () => {
   await withHome(async ({ home, bootConfig }) => {
-    // He uses a changed data directory, with no key identity on any row.
+    // He uses a changed data directory.
     const dataDir = join(home, 'moved', 'CherryStudio');
     bootConfig({ 'app.user_data_path': { '/Applications/Cherry Studio.app/Contents/MacOS/Cherry Studio': dataDir } });
     const chat = i => ({ message_kind: 'chat', message_id: `m-${i}` });
