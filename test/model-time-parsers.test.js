@@ -32,7 +32,7 @@ test('Gemini CLI replies are timed with their output tokens, thoughts included',
       sessionId: 'abc',
       messages: [
         { type: 'user', timestamp: at(0), content: 'x' },
-        { type: 'gemini', timestamp: at(200), model: 'gemini-3-pro', tokens: { input: 10, output: 20, thoughts: 4 } },
+        { type: 'gemini', timestamp: at(200), model: 'gemini-3-pro', tokens: { input: 10, output: 20, thoughts: 80 } },
         { type: 'user', timestamp: at(300), content: 'y' },
         { type: 'gemini', timestamp: at(500), model: 'gemini-3-pro', tokens: { input: 10, output: 0 } },
       ],
@@ -41,8 +41,8 @@ test('Gemini CLI replies are timed with their output tokens, thoughts included',
       const { parse } = await import(`../src/parsers/gemini-cli.js?home=${encodeURIComponent(home)}`);
       const result = await parse();
       assert.equal(result.sessions.length, 1);
-      // 20 output tokens (thoughts within them): 31 s; an output of 0: nothing.
-      assert.equal(result.sessions[0].activeSeconds, 31);
+      // 20 output and 80 thought tokens: 30 + 5 s; an output of 0: nothing.
+      assert.equal(result.sessions[0].activeSeconds, 35);
     });
   } finally {
     rmSync(home, { recursive: true, force: true });
