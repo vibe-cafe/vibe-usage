@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -423,11 +423,8 @@ test('Cherry Studio leaves its Agents to Claude Code when that directory was add
       symlinkSync(agentsHome, link);
       assert.deepEqual(await models({ claudeExtraRoots: [link] }), ['chat', 'pi-agent']);
     }
-    // Typed in another case, where the file system does not care about case.
-    const otherCase = join(defaultDir, 'data', 'agents', '.claude');
-    if (existsSync(otherCase)) {
-      assert.deepEqual(await models({ claudeExtraRoots: [otherCase] }), ['chat', 'pi-agent']);
-    }
+    // Typed in another case, as Windows and macOS allow.
+    assert.deepEqual(await models({ claudeExtraRoots: [join(defaultDir, 'data', 'agents', '.claude')] }), ['chat', 'pi-agent']);
     // Added earlier, then emptied: its history is still in the cloud.
     rmSync(agentsHome, { recursive: true });
     assert.deepEqual(await models({ claudeExtraRoots: [agentsHome] }), ['chat', 'pi-agent']);
@@ -455,6 +452,13 @@ test('Cherry Studio leaves all Claude Agents to Claude Code when it reads any of
     // The directory Claude Code reads cannot be read here.
     writeFileSync(paths[0], 'not a database, only text that is long enough to be read as one'.repeat(20));
     assert.deepEqual(await read([defaultDir]), { chat: 100 });
+    // Deleted after the move, or on a disk that is not connected.
+    rmSync(defaultDir, { recursive: true });
+    assert.deepEqual(await read([defaultDir]), { chat: 100 });
+    writeStore(defaultDir, [agent('a-claude', 'claude-code'), copied]);
+    rmSync(moved, { recursive: true });
+    assert.deepEqual(await read([moved]), {});
+    assert.deepEqual(await read([]), { 'claude-agent': 100 });
   });
 });
 

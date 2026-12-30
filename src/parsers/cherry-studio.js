@@ -1,5 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { getClaudeRoots } from '../claude-roots.js';
 import { findCherryStudioDbs } from '../cherry-studio-roots.js';
 import { aggregateToBuckets } from './aggregate.js';
@@ -40,23 +39,25 @@ const USAGE_SQL = `
     AND (r.source_type IN ('assistant', 'mini-app') OR a.type IN ('claude-code', 'pi-durable'))
 `;
 
+// Where Cherry Studio's own Agents write Claude Code transcripts, in any data directory.
+const AGENTS_CLAUDE_HOME = /[\\/]Data[\\/]Agents[\\/]\.claude[\\/]*$/i;
+
 /**
- * Whether Claude Code already reads transcripts of Cherry Studio's own Agents
- * (`Data/Agents/.claude`, beside the database), because the user added such a
- * directory to it. All `claude-code` Agents are then left to it: after a move
- * the same calls are in both directories, and the previous one may no longer be
- * listed or readable here. Dropping the directory on Claude Code's side instead
- * would leave its history on the server and add it again under this source.
+ * Whether the user added such a directory to Claude Code. All `claude-code`
+ * Agents are then left to it: dropping the directory on Claude Code's side
+ * instead would leave its history on the server and add it again under this
+ * source. Judged by the path alone, for any data directory: after a move the
+ * same calls are in two of them, and the one Claude Code read may be deleted or
+ * on a disk that is not connected.
  */
 function claudeCodeReadsAgents(extraRoots) {
   return getClaudeRoots({ extraRoots }).some(root => {
-    let path = root;
+    if (AGENTS_CLAUDE_HOME.test(root)) return true;
     try {
-      path = realpathSync(root);
+      return AGENTS_CLAUDE_HOME.test(realpathSync(root));
     } catch {
-      // Emptied since: its history is still on the server.
+      return false;
     }
-    return existsSync(join(path, '..', '..', 'cherrystudio.sqlite'));
   });
 }
 
