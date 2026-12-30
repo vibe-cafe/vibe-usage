@@ -67,6 +67,7 @@ function readRecords(filePath) {
 
   if (filePath.endsWith('.jsonl')) {
     const messages = [];
+    const messageIndexById = new Map();
     let directories = null;
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
@@ -79,7 +80,21 @@ function readRecords(filePath) {
       }
       // The metadata line carries directories; message lines carry a `type`.
       if (!directories && Array.isArray(obj.directories)) directories = obj.directories;
-      if (typeof obj.type === 'string' || typeof obj.role === 'string') messages.push(obj);
+      if (typeof obj.type !== 'string' && typeof obj.role !== 'string') continue;
+      // v0.39+ appends the whole message again, with the same id, whenever its
+      // tokens or tool calls change. Keep the last version, as Gemini CLI's own
+      // loader does. Control lines carry no `type` and are skipped on purpose:
+      // `$set.messages` (v0.44-v0.63) repeats messages that have their own line
+      // and adds only ones without tokens, such as the startup environment
+      // context; `$rewindTo` and `$patch` do not undo usage that happened.
+      const id = typeof obj.id === 'string' ? obj.id : null;
+      const index = id === null ? undefined : messageIndexById.get(id);
+      if (index === undefined) {
+        if (id !== null) messageIndexById.set(id, messages.length);
+        messages.push(obj);
+      } else {
+        messages[index] = obj;
+      }
     }
     return { messages, directories };
   }
