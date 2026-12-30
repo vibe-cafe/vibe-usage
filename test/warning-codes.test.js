@@ -39,6 +39,8 @@ const CASES = [
   ['trae-cli: could not read local session logs; skipped this scan', 'read_failed'],
   ['trae-cli: original time bucket unavailable for 2 copied usage records', 'upload_withheld'],
   ['alma: cannot read usage database (incompatible database schema)', 'unsupported_format'],
+  [`Cherry Studio: 无法读取 ${WIN}\\CherryStudio\\Data\\cherrystudio.sqlite: database is locked`, 'read_failed'],
+  [`Cherry Studio: 无法读取 ${HOME}/Cherry/Data/cherrystudio.sqlite: 不认识的表结构`, 'unsupported_format'],
   ['cindy: cannot read usage database (database unavailable)', 'read_failed'],
   ['cindy: cannot read usage database (read failed)', 'read_failed'],
   [`MiniMax Code: 跳过结构不兼容的数据库 ${HOME}/.minimax/runtime.db`, 'unsupported_format'],

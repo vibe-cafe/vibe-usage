@@ -677,6 +677,11 @@ async function runSyncPasses({
         ...(source === 'qwenpaw' ? {
           previousBucketKeys: Object.keys(state.buckets).filter(key => key.startsWith('qwenpaw|')),
         } : {}),
+        // Agents whose transcripts Claude Code already reads are left to it
+        // (parsers/cherry-studio.js).
+        ...(source === 'cherry-studio' ? {
+          claudeExtraRoots: extraRootList(config.extraRoots?.['claude-code']),
+        } : {}),
         magpie,
         ...(source === 'antigravity' && guard?.scopes.has(source) ? { callModels: true } : {}),
         ...(source === 'codex' ? {
