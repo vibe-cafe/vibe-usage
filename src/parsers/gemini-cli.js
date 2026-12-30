@@ -129,9 +129,10 @@ function isToolResult(content) {
 
 // Context Gemini CLI writes as a `user` line at startup: the environment (since
 // v0.64) and the output of a SessionStart hook (since v0.44). The closing tag is
-// checked because `gemini -p` puts the hook output and the prompt in one text.
+// checked because `gemini -p` puts the hook output and the prompt in one text; a
+// line with more parts is a prompt as well.
 function isStartupContext(content) {
-  const text = Array.isArray(content) ? content[0]?.text : content;
+  const text = Array.isArray(content) && content.length === 1 ? content[0]?.text : content;
   return typeof text === 'string'
     && /^<(session|hook)_context>[^]*<\/\1_context>$/.test(text.trim());
 }

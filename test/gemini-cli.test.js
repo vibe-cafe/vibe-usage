@@ -165,6 +165,8 @@ test('Gemini CLI startup context is not a prompt and does not start the session'
     reply,
   ]);
   assert.equal(headless.userMessageCount, 1);
+  const [parts] = await session([{ ...prompt, content: [{ text: hook }, { text: 'hello' }] }, reply]);
+  assert.equal(parts.userMessageCount, 1);
 });
 
 test('Gemini CLI tool results start the next reply but are not prompts', async () => {
