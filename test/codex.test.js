@@ -88,10 +88,12 @@ function threadSettingsApplied(timestamp, model, serviceTier) {
  * Give the n-th file of a fixture a modification time of its own. Fixture
  * files of the same size written in one clock tick differ only by file id, and
  * Windows ids can be above 2^53, where two neighbours read as the same number:
- * the parser then takes them for hard links of one rollout (#295).
+ * the parser then takes them for hard links of one rollout (#295). In the past,
+ * because Windows stamps an append up to 16 ms behind `Date.now()`, and a file
+ * that got older is read as a whole.
  */
 function setOwnMtime(path, n) {
-  const mtime = new Date(Date.now() - n * 1000);
+  const mtime = new Date(Date.now() - (n + 1) * 1000);
   utimesSync(path, mtime, mtime);
 }
 
