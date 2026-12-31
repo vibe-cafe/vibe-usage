@@ -8,15 +8,17 @@ import { fetchGrokQuota } from './providers/grok.js';
 import { fetchKimiCodeQuota, kimiCodeNetworkURLs } from './providers/kimi-code.js';
 import { fetchOpenCodeGoQuota, openCodeGoNetworkURLs } from './providers/opencode-go.js';
 import { fetchZaiQuota, zaiNetworkURLs } from './providers/zai.js';
+import { setVariable } from './providers/child-process.js';
 import { FETCHABLE_QUOTA_PRODUCT_IDS, quotaEnvelope, quotaResult } from './schema.js';
-import { envProxyBlockFor } from '../env-proxy.js';
-import { vendorRoute } from '../system-route.js';
+import { envProxyBlockFor, mergedNoProxy } from '../env-proxy.js';
+import { programRoute, vendorRoute } from '../system-route.js';
 import { EGRESS_GATED_PRODUCTS, egressPauseFor } from '../egress-check.js';
 
 // Providers whose own request carries the user's vendor credential. When the
 // environment names a proxy this process cannot follow, they are not run
 // (network-privacy principle). Grok and Antigravity delegate account requests
-// to the official programs and check their egress before starting a read.
+// to the official programs; `programGate()` settles their route and egress
+// before a read starts one.
 // The URLs each read requests, resolved by the provider itself: a URL on the
 // user's bypass list is the user's own direct rule, so it is not blocked; a
 // read that requests nothing (no key) is not blocked either.
@@ -130,6 +132,32 @@ export function discoverQuotaProducts({
   ]);
 }
 
+/**
+ * Asked by the Antigravity and Grok providers right before they would start
+ * their official program, so a read that sends nothing checks nothing:
+ *   `{ pauseReason, message, region? }` -- start nothing: the system proxy's
+ *                       route cannot be handed over (`programRoute()`), or the
+ *                       egress is wrong (`egress-check.js`);
+ *   `{ environment }` -- start it with this: a copy naming the system's proxy,
+ *                       for that child only. Loopback is never proxied, and a
+ *                       bypass list of the user's own stays (a vendor host on it
+ *                       reads as direct, so the egress check still runs);
+ *   `null`            -- start it with the environment as it is.
+ */
+async function programGate(id, environment, options) {
+  const { block, proxy } = programRoute(EGRESS_GATED_PRODUCTS[id], { env: environment });
+  if (block) return { pauseReason: 'proxyUnsupported', message: block.message };
+  const handed = proxy ? { ...environment } : null;
+  if (handed) {
+    setVariable(handed, 'HTTPS_PROXY', proxy);
+    setVariable(handed, 'NO_PROXY', mergedNoProxy(environment));
+  }
+  const paused = await (options.egressPause || egressPauseFor)(id, {
+    environment: handed ?? environment, now: options.now || new Date(),
+  });
+  return paused ?? (handed && { environment: handed });
+}
+
 export async function fetchQuotaProducts(ids, options = {}) {
   const unique = [...new Set(ids)];
   const invalid = unique.filter(id => !FETCHABLE_QUOTA_PRODUCT_IDS.includes(id));
@@ -149,12 +177,8 @@ export async function fetchQuotaProducts(ids, options = {}) {
     }
     // A fetch the caller passed in (tests) is kept.
     const routed = route.fetch && options.fetchImpl === undefined ? { fetchImpl: route.fetch } : {};
-    // A vendor that pauses when the egress is wrong: the provider calls this
-    // right before it would make the vendor see the account
-    // (`egress-check.js`), so a read that sends nothing checks nothing.
-    const gated = Object.hasOwn(EGRESS_GATED_PRODUCTS, id) ? {
-      egressGate: () => (options.egressPause || egressPauseFor)(id, { environment, now: options.now || new Date() }),
-    } : {};
+    const gated = Object.hasOwn(EGRESS_GATED_PRODUCTS, id)
+      ? { egressGate: () => programGate(id, environment, options) } : {};
     try {
       return await providers.get(id)({ ...options, ...routed, ...gated });
     } catch {
