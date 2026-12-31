@@ -237,7 +237,7 @@ export function requestAntigravityQuota({ port, token, timeoutMs = 2000, scheme 
         }
       });
     });
-    const timer = setTimeout(() => request.destroy(new Error('Quota request timed out')), timeoutMs);
+    const timer = setTimeout(() => request.destroy(new TimedOut('Quota request timed out')), timeoutMs);
     request.once('close', () => clearTimeout(timer));
     request.once('error', reject);
     request.end('{}');
@@ -289,30 +289,28 @@ export async function readAntigravityQuota({
   const running = Promise.resolve().then(() => discoverImpl({ platform })).catch(() => [])
     .then(servers => (found = servers));
   const version = desktop ? desktopVersion(desktop, platform) : undefined;
-  let agyLogin = false, agyOutOfTime = false;
-  // `engineMs`: what the engine was given; `signedOut`: its last answer says there is no sign-in.
-  let desktopLogin = false, desktopTried = false, engineMs = 0, signedOut = false;
+  // `outOfTime`: somebody was cut short, or got no time at all.
+  let outOfTime = false, agyLogin = false;
+  // `signedOut`: the engine's last answer says there is no sign-in.
+  let desktopLogin = false, desktopTried = false, signedOut = false;
 
   try {
     for (const ask of turn === 'desktop' ? [askDesktop, askAgy] : [askAgy, askDesktop]) {
       const meters = await ask();
       if (!meters) continue;
-      // Once agy ran out of time, the one that answers keeps its turn: a slow agy needs all
+      // Once somebody ran out of time, the one that answers keeps its turn: a slow agy needs all
       // the time again, and while the desktop answers nobody waits for agy.
-      if (turn || agyOutOfTime) outcome.turn = ask === askAgy ? 'agy' : 'desktop';
+      if (turn || outOfTime) outcome.turn = ask === askAgy ? 'agy' : 'desktop';
       return done('ok', { meters });
     }
   } catch (error) {
     if (error instanceof Interrupted) return done('retryable_error', RETRY);
     throw error;
   }
-  // Nobody answered, so the next read is for the one that lacked time. The desktop: agy left the
-  // engine less than its share, often no time to start, or a running one unasked. One that asks
-  // for sign-in has answered. Else agy: then nothing is kept back from it, whatever the desktop
-  // did, or an agy slower than its share would fail for good.
-  const desktopOwed = turn !== 'desktop' && !desktopLogin && !signedOut
-    && (version ? engineMs < DESKTOP_READ_MS : found?.length > 0 && !desktopTried);
-  outcome.turn = desktopOwed ? 'desktop' : agyOutOfTime ? 'agy' : null;
+  // Nobody answered. If all had their say, the next read is an ordinary one. If somebody ran out
+  // of time, the other one goes first with the whole budget, so in turn each gets all there is.
+  const desktopThere = version || found?.length;
+  outcome.turn = !outOfTime ? null : turn !== 'desktop' && desktopThere ? 'desktop' : 'agy';
   // A desktop that asks for sign-in decides. One that merely failed means this
   // was not a sign-in problem, whatever agy said, and an agy that only failed
   // or hung may be signed in although our engine is not.
@@ -363,7 +361,7 @@ export async function readAntigravityQuota({
       if (error instanceof Interrupted) throw error;
       if (error instanceof LoginRequired) agyLogin = true;
       // A slow machine, an interactive login, which can wait a minute, or no time left to start.
-      else if (error instanceof TimedOut) agyOutOfTime = true;
+      else if (error instanceof TimedOut) outOfTime = true;
       return undefined;
     }
   }
@@ -378,12 +376,18 @@ export async function readAntigravityQuota({
           const left = remaining();
           const limit = Math.min(RUNNING_READ_MS,
             left < MIN_PATH_MS ? left + cleanupMs : left - (version ? DESKTOP_READ_MS : 0));
-          if (limit < 1000) break;
+          if (limit < 1000) {
+            outOfTime = true;
+            break;
+          }
           let response;
           desktopTried = true;
           try {
             response = await requestImpl({ port, token: server.token, scheme, timeoutMs: limit });
-          } catch { continue; } // Not this protocol on this port.
+          } catch (error) {
+            outOfTime ||= error instanceof TimedOut;
+            continue; // Not this protocol on this port.
+          }
           // Only the quota service's own answer means the account; another port
           // of the same process can refuse the token with a bare 401/403.
           if (response.payload?.code === 'unauthenticated') {
@@ -404,7 +408,7 @@ export async function readAntigravityQuota({
     if (!version) return undefined;
     try {
       const options = { ...optionsFor(), desktopVersion: version };
-      engineMs = options.timeoutMs;
+      desktopTried = true;
       const started = performance.now();
       // When agy is still to be asked, an engine that keeps saying it is signed out makes room for
       // it at the end of its usual share (questions are up to 2 s apart, hence a second early).
@@ -414,9 +418,9 @@ export async function readAntigravityQuota({
     } catch (error) {
       if (error instanceof Interrupted) throw error;
       if (error instanceof LoginRequired) desktopLogin = true;
-      else if (engineMs) desktopTried = true;
-      // Only an answer the engine still gives as its time runs out counts.
-      signedOut &&= error instanceof TimedOut;
+      // Only an answer the engine still gives as its time runs out counts, and then it had its say.
+      if (!(error instanceof TimedOut)) signedOut = false;
+      else if (!signedOut) outOfTime = true;
       return undefined;
     }
   }
@@ -446,6 +450,8 @@ export async function readAntigravityQuota({
 // Before 0.7.9 the Windows app asks every minute while its window is visible, which can be all day.
 const POLLING_APP = { 'windows-app': '0.7.9' };
 const POLLING_APP_INTERVAL_MS = 5 * 60 * 1000;
+// One outage or one busy minute must not leave people on our own engine: the official agy comes first.
+const DESKTOP_TURN_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Every call makes a real attempt (approved 2026-12-31): the desktop apps call
@@ -472,14 +478,15 @@ export async function fetchAntigravityQuota(options = {}) {
   };
   const failed = status => (status === 'unauthorized' ? quota(status, now, UNAUTHORIZED)
     : lastReading({ source: 'cache', failureReason: RETRY.failureReason }) ?? quota(status, now, RETRY));
+  // A time in the future (the clock was set back) is long ago.
+  const within = (time, ms) => {
+    const age = now.getTime() - Date.parse(time);
+    return age >= 0 && age < ms;
+  };
   const polling = desktopAppOlderThan(POLLING_APP, environment);
   if (polling) {
-    const recent = time => {
-      const age = now.getTime() - Date.parse(time);
-      return age >= 0 && age < POLLING_APP_INTERVAL_MS;
-    };
-    if (state.failedPoll && recent(state.failedPoll.at)) return failed(state.failedPoll.status);
-    const reading = state.reading && recent(state.reading.readAt) && lastReading();
+    if (state.failedPoll && within(state.failedPoll.at, POLLING_APP_INTERVAL_MS)) return failed(state.failedPoll.status);
+    const reading = state.reading && within(state.reading.readAt, POLLING_APP_INTERVAL_MS) && lastReading();
     if (reading) return reading;
   }
 
@@ -492,16 +499,19 @@ export async function fetchAntigravityQuota(options = {}) {
     });
   }
 
+  // A new agy starts over, and the desktop's turn ends a day after it got it.
+  const held = binary && state.agyVersion?.binary === binaryKey(binary)
+    && (state.turn !== 'desktop' || within(state.turnSince, DESKTOP_TURN_MS)) ? state.turn : null;
+  const since = held === 'desktop' ? state.turnSince : now.toISOString();
   const { result, agyVersion, turn = null } = await readImpl({
-    ...options, environment, platform, now, binary, desktop, agyVersion: state.agyVersion,
-    // A new agy starts over.
-    turn: binary && state.agyVersion?.binary === binaryKey(binary) ? state.turn : null,
+    ...options, environment, platform, now, binary, desktop, turn: held, agyVersion: state.agyVersion,
   });
   // Another call may have finished meanwhile. Its reading, or its sign-in answer, stands: a failed
   // read never brings back what the record held before.
   state = loadAntigravityState(statePath);
   state.agyVersion = agyVersion ?? state.agyVersion;
   state.turn = turn;
+  state.turnSince = turn === 'desktop' ? since : null;
   if (result.status === 'ok') state.reading = { readAt: now.toISOString(), meters: result.meters };
   // Signed out: the numbers may belong to an account that is gone.
   else if (result.status === 'unauthorized') state.reading = null;
