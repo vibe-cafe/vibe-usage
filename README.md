@@ -240,7 +240,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 npx @vibe-caf
 - `VIBE_USAGE_EGRESS_CHECK=0`：不检测，没检测到代理时直接读取。
 - `VIBE_USAGE_REQUIRE_PROXY=1`：这台电脑靠本机代理软件上网。没检测到代理时一律暂停（`pauseReason: proxyNotDetected`），也不发检测请求。
 
-在终端里读 Antigravity、Grok 的额度、又没设代理环境变量时，也照电脑的系统代理走。系统让这一家的所有地址都走同一个代理（固定地址，或 PAC 算出来的）时，CLI 把它作为 `HTTPS_PROXY` 交给自己启动的 `agy`、桌面版引擎或 `grok`：只交给这一个进程，不改你的环境，本机回环地址不走代理；这时不发出口检测请求，也不去问你开着的 Antigravity 桌面版，因为它走哪条线由它自己定。系统让这些地址都直连，或没开系统代理时，按上面说的先检测出口再读。线路算不出来、几个地址走的线路不一样，或拿不准这个程序认不认这种代理时（SOCKS 只交给 Antigravity，Grok 只交 HTTP 代理），不启动任何程序，也不发任何请求，返回 `unsupported` 和 `pauseReason: proxyUnsupported`，Grok 有未过期的本地账单时仍显示；可以在终端设置 `HTTPS_PROXY`，或交给桌面应用读取。只设了 `ALL_PROXY` 或 `HTTP_PROXY` 时不看系统代理，CLI 仍按直连检查这两家的出口。
+在终端里读 Antigravity、Grok 的额度、又没设代理环境变量时，也照电脑的系统代理走。系统让这一家的所有地址都走同一个代理（固定地址，或 PAC 算出来的）时，CLI 把它作为 `HTTPS_PROXY` 交给自己启动的 `agy`、桌面版引擎或 `grok`：只交给这一个进程，不改你的环境，本机回环地址不走代理；这时不发出口检测请求（你自己的 `NO_PROXY` 里写了这家地址的除外：那些地址仍是直连，照样先检测），也不去问你开着的 Antigravity 桌面版，因为它走哪条线由它自己定。系统让这些地址都直连，或没开系统代理时，按上面说的先检测出口再读。线路算不出来、几个地址走的线路不一样，或拿不准这个程序认不认这种代理时（SOCKS 只交给 Antigravity，Grok 只交 HTTP 代理），不启动任何程序，也不发任何请求，返回 `unsupported` 和 `pauseReason: proxyUnsupported`，Grok 有未过期的本地账单时仍显示；可以在终端设置 `HTTPS_PROXY`，或交给桌面应用读取。只设了 `ALL_PROXY` 或 `HTTP_PROXY` 时不看系统代理，CLI 仍按直连检查这两家的出口。
 
 Vibe Usage Mac 0.8.0、Windows 0.7.9 及更早版本的说明里，Grok 额度只读本机日志、不联网。这些版本启动 CLI 时，CLI 仍只读日志，不检测出口，也不启动 Grok；更新应用后才会实时读取。
 

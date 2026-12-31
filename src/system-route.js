@@ -77,10 +77,10 @@ export function followSystemProxy(urls, {
 
 // A vendor request a terminal or background run cannot route by the system
 // proxy. Not tied to one vendor; Cursor keeps its own wording (cursor-login.js).
-const vendorBlock = (stop, message, cause) => Object.freeze({
+const vendorBlock = (stop, message, cause, httpOnly = false) => Object.freeze({
   reason: `systemProxy${stop[0].toUpperCase()}${stop.slice(1)}`,
-  message: `${message}; not sent, to avoid a direct connection. Set HTTPS_PROXY in the terminal, or let the desktop app read it.`,
-  notice: `${cause}（可在终端设置 HTTPS_PROXY，或交给桌面端读取），为避免直连已跳过`,
+  message: `${message}; not sent, to avoid a direct connection. Set HTTPS_PROXY${httpOnly ? ' to an HTTP proxy' : ''} in the terminal, or let the desktop app read it.`,
+  notice: `${cause}（可在终端${httpOnly ? '把 HTTPS_PROXY 设为 HTTP 代理地址' : '设置 HTTPS_PROXY'}，或交给桌面端读取），为避免直连已跳过`,
 });
 export const VENDOR_SYSTEM_PROXY_BLOCKS = Object.freeze({
   pac: vendorBlock('pac', 'The system proxy uses a PAC script the system could not evaluate (unreachable or broken)',
@@ -99,7 +99,7 @@ export const VENDOR_SYSTEM_PROXY_BLOCKS = Object.freeze({
   splitRoute: vendorBlock('splitRoute', "The system proxy sends this product's addresses over different routes, which its own program cannot be told",
     '系统代理让这个产品的几个地址走不同的线路，没法照样交给它自己的程序'),
   programProxy: vendorBlock('programProxy', "The system proxy is of a kind this product's own program is not known to follow",
-    '系统代理的类型，不确定这个产品自己的程序能不能照着走'),
+    '系统代理的类型，不确定这个产品自己的程序能不能照着走', true),
 });
 
 /**

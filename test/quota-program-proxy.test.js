@@ -117,7 +117,8 @@ test('programRoute: one proxy for every address is handed over, all direct chang
     ]) {
       assert.equal(reason(route(product, system)), why);
       // Proxy variables and a desktop app's run already say the route: the system is not asked.
-      for (const env of [{ HTTPS_PROXY: 'http://127.0.0.1:1' }, { VIBE_USAGE_SURFACE: 'mac-app' }, { VIBE_USAGE_SURFACE: 'windows-app' }]) {
+      for (const env of [{ HTTPS_PROXY: 'http://127.0.0.1:1' }, { HTTP_PROXY: 'http://127.0.0.1:1' }, { ALL_PROXY: 'http://127.0.0.1:1' },
+        { VIBE_USAGE_SURFACE: 'mac-app' }, { VIBE_USAGE_SURFACE: 'windows-app' }]) {
         assert.deepEqual(route(product, system, env), {});
       }
     }
@@ -193,7 +194,7 @@ test('a route that cannot be handed over starts nothing and sends nothing, the e
     assert.equal(product.failureReason, undefined);
     if (product.status === 'unsupported') {
       assert.match(product.message, why);
-      assert.match(product.message, /not sent.*Set HTTPS_PROXY in the terminal, or let the desktop app read it/);
+      assert.match(product.message, /not sent.*Set HTTPS_PROXY( to an HTTP proxy)? in the terminal, or let the desktop app read it/);
     }
     return product;
   };
@@ -205,7 +206,7 @@ test('a route that cannot be handed over starts nothing and sends nothing, the e
       }
     }
   }
-  await paused('grok', h.hook('scutil', scutilTop({ socks: PROXY })), /not known to follow/);
+  await paused('grok', h.hook('scutil', scutilTop({ socks: PROXY })), /not known to follow.*Set HTTPS_PROXY to an HTTP proxy/);
   // Grok's own record still answers, as in any other pause.
   h.writeGrokLog();
   const local = await paused('grok', '1');
