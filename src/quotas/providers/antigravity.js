@@ -4,14 +4,14 @@ import { delimiter, join, isAbsolute, resolve } from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
+import { desktopAppOlderThan } from '../../client-meta.js';
 import { quotaResult } from '../schema.js';
 import {
   agyRequiresLogin, cleanupAllowanceMs, findRunningAntigravityServers, Interrupted, LoginRequired,
   rejectsDataDirFlag, runAntigravityCommand, TimedOut, withAntigravitySession,
 } from './antigravity-process.js';
 import {
-  antigravityActivity, antigravityStatePath, backoffMs, loadAntigravityState, MAX_AGY_HANGS, saveAntigravityState,
-  settledReading,
+  antigravityStatePath, loadAntigravityState, saveAntigravityState, unexpiredMeters,
 } from './antigravity-state.js';
 
 export { withAntigravitySession };
@@ -258,23 +258,20 @@ const RETRY = { failureReason: 'programNoAnswer', message: 'Check the Antigravit
 /**
  * One read, in the order the maintainer set on 2026-11-24: the official
  * `agy -p /usage`, then a running desktop's own language server, and only
- * then a short-lived desktop engine of our own. Returns the result plus what
- * the caller should remember (agy's version check, an agy sign-in failure).
+ * then a short-lived desktop engine of our own. `desktopFirst` puts agy last:
+ * it ran out of time before, or left the desktop none. Either way whatever the
+ * first ones could not answer goes to the others while time is left. Returns
+ * the result plus what the next read should know (agy's version check, and
+ * whether it starts with the desktop).
  */
 export async function readAntigravityQuota({
   environment = process.env, platform = process.platform, now = new Date(), timeoutMs = 20000,
-  binary, desktop, skipAgy = false, agyRetry = false, agyLoggedOut = false, agyVersion = null,
+  binary, desktop, desktopFirst = false, agyVersion = null,
   sessionImpl = withAntigravitySession, requestImpl = requestAntigravityQuota,
   commandImpl = runAntigravityCommand, discoverImpl = findRunningAntigravityServers,
 } = {}) {
-  // `agyUnusable`: agy asked for sign-in ('login') or ran out of time ('hang': a
-  // slow machine, or an interactive login, which can wait a minute). The caller
-  // skips agy after either and decides when a 'hang' is worth another try
-  // (`agyRetry`). Only 'login' is a sign-in answer.
-  // `tried`: whether anything was launched or requested; a round that could
-  // try nothing does not count as an attempt or a failure.
-  // `desktopOwed`: agy left the desktop engine less than its share, often no time to start.
-  const outcome = { agyVersion, agyUnusable: null, tried: false, desktopOwed: false };
+  // An interrupted read leaves the order as it was.
+  const outcome = { agyVersion, desktopFirst };
   const done = (status, extra) => ({ ...outcome, result: quota(status, now, extra) });
   // Both clients allow 30s, including up to 10s for the Windows launcher.
   // Earlier attempts' cleanup consumes this same clock. Keep the final cleanup
@@ -287,23 +284,48 @@ export async function readAntigravityQuota({
     if (available < minimum) throw new TimedOut();
     return { environment, platform, timeoutMs: Math.min(cap, available) };
   }
-  // Only local process and socket tables; nothing is sent until step 2.
+  // Only local process and socket tables; nothing is sent until the desktop is asked.
   let found;
   const running = Promise.resolve().then(() => discoverImpl({ platform })).catch(() => [])
     .then(servers => (found = servers));
   const version = desktop ? desktopVersion(desktop, platform) : undefined;
-  // A desktop that said "sign in" decides; a desktop that merely failed means
-  // this was not a sign-in problem, whatever agy said earlier.
-  let agyLogin = skipAgy && agyLoggedOut, desktopLogin = false, desktopTried = false, signedOut = false;
+  let agyLogin = false, agyHung = false;
+  // `engineMs`: what the engine was given; `signedOut`: its last answer says there is no sign-in.
+  let desktopLogin = false, desktopTried = false, engineMs = 0, signedOut = false;
 
-  // 1. The official, documented command.
-  if (binary && !skipAgy) {
-    // Time kept for the later steps, plus this step's own cleanup. A running desktop that was
+  try {
+    for (const ask of desktopFirst ? [askDesktop, askAgy] : [askAgy, askDesktop]) {
+      const meters = await ask();
+      if (!meters) continue;
+      // While the desktop answers, an agy that ran out of time is not waited for again.
+      outcome.desktopFirst = ask === askDesktop && (desktopFirst || agyHung);
+      return done('ok', { meters });
+    }
+  } catch (error) {
+    if (error instanceof Interrupted) return done('retryable_error', RETRY);
+    throw error;
+  }
+  // agy left the engine less than its share, often no time to start: the next read is the desktop's.
+  // One that asks for sign-in has answered; one that had its share is owed nothing.
+  outcome.desktopFirst = Boolean(!desktopFirst && version && !desktopLogin && !signedOut
+    && engineMs < DESKTOP_READ_MS);
+  // A desktop that asks for sign-in decides. One that merely failed means this
+  // was not a sign-in problem, whatever agy said, and an agy that only failed
+  // or hung may be signed in although our engine is not.
+  if (desktopLogin || (signedOut && (!binary || agyLogin)) || (agyLogin && !desktopTried)) {
+    return done('unauthorized', UNAUTHORIZED);
+  }
+  return done('retryable_error', RETRY);
+
+  // The official, documented command.
+  async function askAgy() {
+    if (!binary) return undefined;
+    // Time kept for the desktop, plus this step's own cleanup. A running desktop that was
     // found keeps its share. The engine keeps its own only while /usage still has what a slow
-    // machine needs; otherwise agy gets everything, and if it does not answer the next round
-    // belongs to the desktop (`desktopOwed`). A retry follows a round the desktop could not answer.
+    // machine needs; otherwise agy gets everything, and if it does not answer the next read
+    // starts with the desktop.
     const reserveFor = () => {
-      if (!desktop || agyRetry) return 0;
+      if (!desktop || desktopFirst) return 0;
       const engine = version ? DESKTOP_READ_MS : 0;
       if (found?.length) return RUNNING_READ_MS + engine + cleanupMs;
       return engine && remaining() - engine - cleanupMs >= AGY_READ_MS ? engine + cleanupMs : 0;
@@ -314,96 +336,95 @@ export async function readAntigravityQuota({
       let supported = key && agyVersion?.binary === key ? agyVersion.supported : undefined;
       if (supported === undefined) {
         // Older releases treat "/usage" as a billable prompt.
-        const versionOptions = optionsFor({ reserve: reserveFor(), cap: 2000 });
-        outcome.tried = true;
-        const version = await commandImpl(binary, ['--version'], versionOptions);
+        const version = await commandImpl(binary, ['--version'], optionsFor({ reserve: reserveFor(), cap: 2000 }));
         supported = version.code === 0 && supportsAntigravityUsage(version.stdout.trim() || version.stderr);
         if (version.code === 0 && key) outcome.agyVersion = { binary: key, supported };
       }
-      if (supported) {
-        // The local scan usually finishes first on macOS (about 50 ms); a short wait lets a running
-        // desktop keep its share. On Windows it takes about 2 s, and /usage does not wait for that.
-        if (desktop && found === undefined) await Promise.race([running, delay(300, undefined, { ref: false })]);
-        const options = optionsFor({ reserve: reserveFor() });
-        started = outcome.tried = true;
-        const args = ['-p', '/usage', '--output-format', 'json'];
-        // macOS: on a mirror without the user's skills (#229), unless this agy refused --gemini_dir before.
-        let usage = await commandImpl(binary, args, { ...options, isolate: outcome.agyVersion?.dataDirFlag !== false });
-        if (usage.isolated && rejectsDataDirFlag(usage)) {
-          // An older agy stopped at the flag before doing anything; ask it the way we always have.
-          if (outcome.agyVersion) outcome.agyVersion = { ...outcome.agyVersion, dataDirFlag: false };
-          let retry;
-          try { retry = optionsFor({ reserve: reserveFor() }); } catch { throw new Error('No time left for /usage'); }
-          usage = await commandImpl(binary, args, { ...retry, isolate: false });
-        }
-        return done('ok', { meters: parseUsage(usage) });
+      if (!supported) return undefined;
+      // The local scan usually finishes first on macOS (about 50 ms); a short wait lets a running
+      // desktop keep its share. On Windows it takes about 2 s, and /usage does not wait for that.
+      if (desktop && found === undefined) await Promise.race([running, delay(300, undefined, { ref: false })]);
+      const options = optionsFor({ reserve: reserveFor() });
+      started = true;
+      const args = ['-p', '/usage', '--output-format', 'json'];
+      // macOS: on a mirror without the user's skills (#229), unless this agy refused --gemini_dir before.
+      let usage = await commandImpl(binary, args, { ...options, isolate: outcome.agyVersion?.dataDirFlag !== false });
+      if (usage.isolated && rejectsDataDirFlag(usage)) {
+        // An older agy stopped at the flag before doing anything; ask it the way we always have.
+        if (outcome.agyVersion) outcome.agyVersion = { ...outcome.agyVersion, dataDirFlag: false };
+        let retry;
+        try { retry = optionsFor({ reserve: reserveFor() }); } catch { throw new Error('No time left for /usage'); }
+        usage = await commandImpl(binary, args, { ...retry, isolate: false });
       }
+      return parseUsage(usage);
     } catch (error) {
-      if (error instanceof LoginRequired) { agyLogin = true; outcome.agyUnusable = 'login'; }
-      else if (error instanceof TimedOut && started) outcome.agyUnusable = 'hang';
-      else if (error instanceof Interrupted) return done('retryable_error', RETRY);
+      if (error instanceof Interrupted) throw error;
+      if (error instanceof LoginRequired) agyLogin = true;
+      // A slow machine, or an interactive login, which can wait a minute.
+      else if (error instanceof TimedOut && started) agyHung = true;
+      return undefined;
     }
   }
 
-  // 2. A desktop the user already has open: its own loopback service, no new process.
-  for (const server of await running) {
-    for (const port of server.ports) {
-      for (const scheme of ['https', 'http']) {
-        // Nothing is launched here: once the engine cannot start any more, this
-        // may use the time kept for a last cleanup.
-        const left = remaining();
-        const limit = Math.min(RUNNING_READ_MS,
-          left < MIN_PATH_MS ? left + cleanupMs : left - (version ? DESKTOP_READ_MS : 0));
-        if (limit < 1000) break;
-        let response;
-        desktopTried = outcome.tried = true;
-        try {
-          response = await requestImpl({ port, token: server.token, scheme, timeoutMs: limit });
-        } catch { continue; } // Not this protocol on this port.
-        // Only the quota service's own answer means the account; another port
-        // of the same process can refuse the token with a bare 401/403.
-        if (response.payload?.code === 'unauthenticated') return done('unauthorized', UNAUTHORIZED);
-        if (response.status === 200) {
+  async function askDesktop() {
+    // A desktop the user already has open: its own loopback service, no new process.
+    for (const server of await running) {
+      for (const port of server.ports) {
+        for (const scheme of ['https', 'http']) {
+          // Nothing is launched here: once the engine cannot start any more, this
+          // may use the time kept for a last cleanup.
+          const left = remaining();
+          const limit = Math.min(RUNNING_READ_MS,
+            left < MIN_PATH_MS ? left + cleanupMs : left - (version ? DESKTOP_READ_MS : 0));
+          if (limit < 1000) break;
+          let response;
+          desktopTried = true;
           try {
-            const meters = parseAntigravityQuota(response.payload);
-            if (meters.length) return done('ok', { meters });
-          } catch { /* Not a quota summary. */ }
+            response = await requestImpl({ port, token: server.token, scheme, timeoutMs: limit });
+          } catch { continue; } // Not this protocol on this port.
+          // Only the quota service's own answer means the account; another port
+          // of the same process can refuse the token with a bare 401/403.
+          if (response.payload?.code === 'unauthenticated') {
+            desktopLogin = true;
+            return undefined;
+          }
+          if (response.status === 200) {
+            try {
+              const meters = parseAntigravityQuota(response.payload);
+              if (meters.length) return meters;
+            } catch { /* Not a quota summary. */ }
+          }
+          break; // This port answered; it is not the quota service.
         }
-        break; // This port answered; it is not the quota service.
       }
     }
-  }
-
-  // 3. Only when neither worked: the installed desktop engine, under its real version.
-  if (version) {
-    let engineMs = 0;
+    // Only when that did not work: the installed desktop engine, under its real version.
+    if (!version) return undefined;
     try {
-      const engineOptions = { ...optionsFor(), desktopVersion: version };
-      engineMs = engineOptions.timeoutMs;
-      outcome.tried = true;
-      return done('ok', { meters: await sessionImpl(desktop, readMeters, engineOptions) });
+      const options = { ...optionsFor(), desktopVersion: version };
+      engineMs = options.timeoutMs;
+      const started = performance.now();
+      // When agy is still to be asked, an engine that keeps saying it is signed out makes room for
+      // it at the end of its usual share (questions are up to 2 s apart, hence a second early).
+      const giveUp = () => desktopFirst && binary && signedOut
+        && performance.now() - started >= DESKTOP_READ_MS - 1000;
+      return await sessionImpl(desktop, endpoint => readMeters(endpoint, giveUp), options);
     } catch (error) {
-      const saidSignedOut = signedOut && error instanceof TimedOut;
-      // An agy that only failed or hung may be signed in on its own: its last numbers and retries stay.
-      if (error instanceof LoginRequired || (saidSignedOut && (!binary || agyLogin))) desktopLogin = true;
-      else if (error instanceof Interrupted) return done('retryable_error', RETRY);
-      else {
-        if (engineMs) desktopTried = true;
-        // Only agy's round can owe the desktop, so agy is never left out twice in a row for this.
-        // After an agy sign-in answer nothing is owed: agy is skipped anyway until it is used
-        // again, and then it is the one to ask.
-        outcome.desktopOwed = !skipAgy && !agyLogin && !saidSignedOut && engineMs < DESKTOP_READ_MS;
-      }
+      if (error instanceof Interrupted) throw error;
+      if (error instanceof LoginRequired) desktopLogin = true;
+      else if (engineMs) desktopTried = true;
+      // Only an answer the engine still gives as its time runs out counts.
+      signedOut &&= error instanceof TimedOut;
+      return undefined;
     }
   }
-  if (desktopLogin || (agyLogin && !desktopTried)) return done('unauthorized', UNAUTHORIZED);
-  return done('retryable_error', RETRY);
 
-  async function readMeters(endpoint) {
+  async function readMeters(endpoint, giveUp) {
     let response;
     try { response = await requestImpl(endpoint); } catch { return undefined; }
     // An engine may say this before it has loaded the sign-in, so only its last answer counts.
     signedOut = SIGNED_OUT.test(response.payload?.message);
+    if (giveUp()) throw new TimedOut();
     if ([401, 403].includes(response.status) || response.payload?.code === 'unauthenticated') {
       throw new LoginRequired();
     }
@@ -420,38 +441,21 @@ export async function readAntigravityQuota({
   }
 }
 
-const NEVER_USED = { emptyReason: 'noLocalRecord', message: 'Use Antigravity once on this computer to show its quota' };
-const NOT_YET = { emptyReason: 'noLocalRecord', message: 'Antigravity quota has not been read yet' };
-const USED_SINCE = { emptyReason: 'periodEnded', message: 'Antigravity was used after its window reset; the next read shows it' };
-
-/** What to show without asking Google: the remembered outcome. */
-function rememberedResult(state, now, activity) {
-  if (state.failure === 'unauthorized') return quota('unauthorized', now, UNAUTHORIZED);
-  if (!state.reading) {
-    if (state.failure) return quota('retryable_error', now, RETRY);
-    return quota('no_data', now, activity?.files === 0 ? NEVER_USED : NOT_YET);
-  }
-  // A window that reset while Antigravity sat unused is full again; after use
-  // its new usage is unknown until the next read, so it is not shown.
-  const idle = activity?.all === state.reading.seen;
-  const { meters, dataAsOf } = settledReading(state.reading, now, idle);
-  if (!meters.length) return state.failure ? quota('retryable_error', now, RETRY) : quota('no_data', now, USED_SINCE);
-  // After a failed read the numbers are the last good ones: the clients mark
-  // `source: "cache"` as "live read failed".
-  return quota('ok', now, { meters, dataAsOf, source: state.failure ? 'cache' : 'live',
-    failureReason: state.failure ? RETRY.failureReason : undefined });
-}
+// Before 0.7.9 the Windows app asks every minute while its window is visible.
+const POLLING_APP = { 'windows-app': '0.7.9' };
+const POLLING_APP_INTERVAL_MS = 5 * 60 * 1000;
 
 /**
- * Asks Google only when Antigravity was used since the last read (or there is
- * no good reading yet), at most once per 5 minutes, backing off after
- * failures; otherwise answers from the last reading. Approved 2026-11-24.
+ * Every call makes a real attempt (approved 2026-12-31): the desktop apps call
+ * only when the user opens the panel or refreshes. A failed one answers with
+ * the last good reading, marked `source: "cache"`, as far as its windows have
+ * not reset.
  */
 export async function fetchAntigravityQuota(options = {}) {
   const {
     environment = process.env, home = homedir(), platform = process.platform, now = new Date(),
-    readImpl = readAntigravityQuota, activityImpl = antigravityActivity,
-    statePath = antigravityStatePath(environment, home), egressGate = async () => null,
+    readImpl = readAntigravityQuota, statePath = antigravityStatePath(environment, home),
+    egressGate = async () => null,
   } = options;
   const binary = antigravityBinary(environment, home, platform);
   const desktop = firstExecutable(antigravityDesktopPaths(environment, home, platform), platform);
@@ -460,20 +464,18 @@ export async function fetchAntigravityQuota(options = {}) {
   });
 
   const state = loadAntigravityState(statePath);
-  const before = activityImpl(home);
-  const last = state.attemptAt ? Date.parse(state.attemptAt) : NaN;
-  // A clock set back past the last attempt does not lock reading out.
-  const waited = last <= now.getTime() ? now.getTime() - last : Infinity;
-  const used = before.all !== state.seen;
-  // Never used on this computer (no conversation at all): nothing to show, nothing asked.
-  const wanted = before.files === 0 ? false
-    : state.failure === 'unauthorized' ? used
-    : state.failure === 'retryable' || !state.reading || used;
-  if (!wanted || waited < backoffMs(state.failures)) return rememberedResult(state, now, before);
+  const lastReading = extra => {
+    const meters = state.reading ? unexpiredMeters(state.reading, now) : [];
+    return meters.length ? quota('ok', now, { meters, dataAsOf: state.reading.readAt, ...extra }) : null;
+  };
+  if (desktopAppOlderThan(POLLING_APP, environment)) {
+    const age = state.reading ? now.getTime() - Date.parse(state.reading.readAt) : -1;
+    const recent = age >= 0 && age < POLLING_APP_INTERVAL_MS && lastReading();
+    if (recent) return recent;
+  }
 
   // Every step below makes Google see the account. The egress check (the
-  // network-privacy work, handed in by the registry) goes here: after every
-  // rule that decides not to ask, so an answer from the record checks nothing.
+  // network-privacy work, handed in by the registry) goes first.
   const paused = await egressGate();
   if (paused) {
     return quota('unsupported', now, {
@@ -481,68 +483,17 @@ export async function fetchAntigravityQuota(options = {}) {
     });
   }
 
-  // The check can take seconds: another process may have started a read meanwhile.
-  const current = loadAntigravityState(statePath);
-  if (current.attemptAt !== state.attemptAt) return rememberedResult(current, now, before);
-  // Recorded first, so a second process in the same minute sees this attempt.
-  const previousAttempt = state.attemptAt;
-  state.attemptAt = now.toISOString();
-  if (!saveAntigravityState(statePath, state)) {
-    return state.reading ? rememberedResult(state, now, before) : quota('retryable_error', now, RETRY);
-  }
-
-  const key = binary && binaryKey(binary);
-  const blocked = state.agyLoginBlocked;
-  const retired = Boolean(blocked && blocked.cli === before.cli && blocked.binary === key);
-  // The last round left the desktop engine no time (#292): this one is the desktop's, without
-  // agy, whether or not agy was used since.
-  const desktopFirst = Boolean(state.desktopFirst && desktop);
-  // Running out of time is not an answer (#292): agy is asked again once the desktop had its
-  // turn and could not read either (`retry`), in a round the backoff above allows anyway. The
-  // count stops an agy that never answers.
-  const agyRetry = !desktopFirst && retired && blocked.reason === 'hang' && blocked.retry
-    && blocked.hangs < MAX_AGY_HANGS;
-  const skipAgy = desktopFirst || (retired && !agyRetry);
-  const { result, agyVersion, agyUnusable, tried = true, desktopOwed = false } = await readImpl({
-    ...options, environment, platform, now, binary, desktop, skipAgy, agyRetry,
-    agyLoggedOut: retired && blocked.reason === 'login', agyVersion: state.agyVersion,
+  const { result, agyVersion, desktopFirst } = await readImpl({
+    ...options, environment, platform, now, binary, desktop, agyVersion: state.agyVersion,
+    // A new agy gets its place back.
+    desktopFirst: Boolean(state.desktopFirst && binary && state.agyVersion?.binary === binaryKey(binary)),
   });
-  state.desktopFirst = desktopOwed;
-
-  if (!tried) {
-    // Nothing could be tried (agy retired, no desktop to ask): Google was not
-    // asked, so this round neither counts as an attempt nor lengthens the backoff.
-    // It still says what it found: agy needs sign-in, or the last numbers are
-    // not from this read (a read was due: Antigravity was used or the last read failed).
-    state.attemptAt = previousAttempt;
-    if (retired && blocked.reason === 'hang') blocked.retry = true;
-    saveAntigravityState(statePath, state);
-    if (result.status === 'unauthorized' || !state.reading) return result;
-    return rememberedResult({ ...state, failure: state.failure ?? 'retryable' }, now, before);
-  }
-
-  // Taken after the read, so a read that touched a store cannot look like use.
-  const after = activityImpl(home);
-  state.seen = after.all;
   state.agyVersion = agyVersion ?? state.agyVersion;
-  if (agyUnusable && key) {
-    // Without a desktop there is no other turn to wait for.
-    state.agyLoginBlocked = { cli: after.cli, binary: key, reason: agyUnusable,
-      ...(agyUnusable === 'hang' ? { hangs: agyRetry ? blocked.hangs + 1 : 1,
-        retry: !desktop && result.status !== 'ok' } : {}) };
-  } else if (!skipAgy) state.agyLoginBlocked = null;
-  else if (retired && blocked.reason === 'hang') blocked.retry = result.status !== 'ok';
-  if (result.status === 'ok') {
-    state.reading = { readAt: now.toISOString(), meters: result.meters, seen: after.all };
-    state.failures = 0;
-    state.failure = null;
-  } else {
-    state.failures += 1;
-    state.failure = result.status === 'unauthorized' ? 'unauthorized' : 'retryable';
-    // Signed out: the numbers may belong to an account that is gone.
-    if (state.failure === 'unauthorized') state.reading = null;
-  }
+  state.desktopFirst = Boolean(desktopFirst);
+  if (result.status === 'ok') state.reading = { readAt: now.toISOString(), meters: result.meters };
+  // Signed out: the numbers may belong to an account that is gone.
+  else if (result.status === 'unauthorized') state.reading = null;
   saveAntigravityState(statePath, state);
-  if (result.status === 'ok' || state.failure === 'unauthorized' || !state.reading) return result;
-  return rememberedResult(state, now, after);
+  if (result.status !== 'retryable_error') return result;
+  return lastReading({ source: 'cache', failureReason: result.failureReason }) ?? result;
 }

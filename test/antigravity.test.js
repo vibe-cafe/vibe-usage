@@ -19,7 +19,6 @@ import { mergeCascadeUsage, parse, parseWinProcessList } from '../src/parsers/an
 import { antigravityConversationDirs, validateExtraRoot } from '../src/extra-roots.js';
 import { orcaConfigDir } from '../src/orca-roots.js';
 import { findAntigravityDataDirs } from '../src/tools.js';
-import { antigravityActivity } from '../src/quotas/providers/antigravity-state.js';
 import { countCopies } from '../test-support/count-copies.js';
 
 const parserCacheDir = mkdtempSync(join(tmpdir(), 'vibe-parser-cache-test-'));
@@ -730,8 +729,6 @@ test('T3 discovers only offline cascades and preserves history from the symlink 
   fs.unlinkSync(legacy);
   assert.deepEqual(await parse({ home }), baseline);
   assert.ok(findAntigravityDataDirs([], home).includes(app));
-  // The quota read's "used since" check sees the T3 store too, without the symlink.
-  assert.equal(antigravityActivity(home).files, 1);
 
   const second = join(provider, 'c3d4', 'custom-app', 'conversations');
   cascade(second, 'new-session', 'Orchestrator (Neon)', 45);
@@ -1047,10 +1044,6 @@ test('Orca isolated agy sessions are discovered for usage and detection', async 
     'Orca (Neon)': 777,
   });
   assert.ok(findAntigravityDataDirs([], home).includes(dirname(conversations)));
-  // Quota activity deliberately does not include Orca stores yet: that changes
-  // when account-bearing requests are sent to Google, so it is reviewed
-  // separately from usage discovery (issue #252, PR #255 review).
-  assert.equal(antigravityActivity(home).files, 0);
 
   // A half-written Orca store is warning-only: it cannot blank the good one.
   mkdirSync(join(sessions, 'broken-hash', 'conversations'), { recursive: true });
