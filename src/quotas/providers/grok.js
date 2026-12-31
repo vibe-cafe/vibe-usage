@@ -305,17 +305,20 @@ export async function fetchGrokQuota({
   if (desktopAppOlderThan(LIVE_READ_MIN_APP, environment)) return logQuota(readLog, now);
   if (!grokBinary) return logQuota(readLog, now, 'programNotFound');
   const quota = fields => quotaResult({ id: PRODUCT_ID, fetchedAt: now, ...fields });
-  const paused = await egressGate();
-  if (paused) {
+  const gate = await egressGate();
+  if (gate?.pauseReason) {
     const local = logQuota(readLog, now);
-    const reason = { pauseReason: paused.pauseReason, egressRegion: paused.region };
+    const reason = { pauseReason: gate.pauseReason, egressRegion: gate.region };
     if (local.status === 'ok') return quota({ ...local, ...reason });
-    return quota({ status: 'unsupported', message: paused.message, ...reason });
+    return quota({ status: 'unsupported', message: gate.message, ...reason });
   }
 
   let answer;
   try {
-    answer = await requestGrokBilling(grokBinary, { environment, platform, timeoutMs, spawnImpl });
+    // In a terminal the gate may hand Grok the system proxy.
+    answer = await requestGrokBilling(grokBinary, {
+      environment: gate?.environment ?? environment, platform, timeoutMs, spawnImpl,
+    });
   } catch (failure) {
     return logQuota(readLog, now, failure instanceof TimedOut ? 'timedOut' : 'programNoAnswer');
   }

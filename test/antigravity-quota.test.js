@@ -530,7 +530,8 @@ test('cleanup that exhausts the shared deadline prevents another launch', async 
 function machine(t) {
   const home = mkdtempSync(join(tmpdir(), 'vbu-agy-machine-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const environment = { PATH: '', ANTIGRAVITY_CLI_PATH: process.execPath, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota') };
+  const environment = { PATH: '', ANTIGRAVITY_CLI_PATH: process.execPath, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota'),
+    VIBE_USAGE_SYSTEM_PROXY: '0' };
   const reads = [];
   const T0 = Date.parse('2026-11-24T10:00:00Z');
   const at = minutes => new Date(T0 + minutes * 60_000);

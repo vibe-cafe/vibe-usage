@@ -7,7 +7,9 @@
 // First written for Cursor (`cursorRoute()` in cursor-login.js; #218, plan B
 // approved by the maintainer 2026-12-14). The part that does not depend on
 // Cursor's sign-in lives here and also routes the Kimi, ZCode and OpenCode Go
-// quota reads (`vendorRoute()`; #260, approved 2026-12-16). Every other
+// quota reads (`vendorRoute()`; #260, approved 2026-12-16) and tells which
+// proxy the official programs behind the Antigravity and Grok reads are handed
+// (`programRoute()`; approved 2026-12-31). Every other
 // request -- our own server above all -- follows the same route through the
 // process's global agents (`setupSystemProxy()`; #261, approved 2026-12-16).
 // A PAC script is evaluated by the system (`pac.js`), its first answer used.
@@ -37,11 +39,12 @@ export function isDesktopAppRun(env = process.env) {
  *                  proxy for any of them (the user's network as it is: TUN,
  *                  a router, no proxy at all);
  *   `{ stop }`  -- not sent; one of `SYSTEM_PROXY_STOPS`;
- *   `{ fetch, proxied }` -- send with this fetch, which follows a fixed system
- *                  proxy and its bypass list (on macOS the settings the system
- *                  itself picks for each host) through `proxy-tunnel.js`;
- *                  `proxied(url)` tells whether a request to `url` goes through
- *                  a proxy or direct, as the system sends it.
+ *   `{ fetch, proxied, proxies }` -- send with this fetch, which follows a
+ *                  fixed system proxy and its bypass list (on macOS the settings
+ *                  the system itself picks for each host) through
+ *                  `proxy-tunnel.js`; `proxied(url)` tells whether a request to
+ *                  `url` goes through a proxy or direct, as the system sends it;
+ *                  `proxies` holds the proxy of each of `urls`, null where direct.
  * The system proxy is read again on every call, never cached. Each hop,
  * redirects included, is routed again; one whose route cannot be worked out
  * fails with `stopError(stop)` instead of choosing a route.
@@ -68,15 +71,16 @@ export function followSystemProxy(urls, {
       },
     }),
     proxied: url => systemProxyRoute(url, settings).route === 'proxy',
+    proxies: routes.map(({ proxy }) => proxy ?? null),
   };
 }
 
 // A vendor request a terminal or background run cannot route by the system
 // proxy. Not tied to one vendor; Cursor keeps its own wording (cursor-login.js).
-const vendorBlock = (stop, message, cause) => Object.freeze({
+const vendorBlock = (stop, message, cause, httpOnly = false) => Object.freeze({
   reason: `systemProxy${stop[0].toUpperCase()}${stop.slice(1)}`,
-  message: `${message}; not sent, to avoid a direct connection. Set HTTPS_PROXY in the terminal, or let the desktop app read it.`,
-  notice: `${cause}（可在终端设置 HTTPS_PROXY，或交给桌面端读取），为避免直连已跳过`,
+  message: `${message}; not sent, to avoid a direct connection. Set HTTPS_PROXY${httpOnly ? ' to an HTTP proxy' : ''} in the terminal, or let the desktop app read it.`,
+  notice: `${cause}（可在终端${httpOnly ? '把 HTTPS_PROXY 设为 HTTP 代理地址' : '设置 HTTPS_PROXY'}，或交给桌面端读取），为避免直连已跳过`,
 });
 export const VENDOR_SYSTEM_PROXY_BLOCKS = Object.freeze({
   pac: vendorBlock('pac', 'The system proxy uses a PAC script the system could not evaluate (unreachable or broken)',
@@ -91,12 +95,17 @@ export const VENDOR_SYSTEM_PROXY_BLOCKS = Object.freeze({
   scopedUnsure: vendorBlock('scopedUnsure', 'The system proxy is set for some network services or interfaces and not others',
     '系统代理只在部分网络服务或接口上开着，命令行拿不准该走哪条线'),
   bun: vendorBlock('bun', 'The system proxy cannot be followed under Bun', 'Bun 下无法按系统代理连接'),
+  // Only for the official programs (`programRoute()`).
+  splitRoute: vendorBlock('splitRoute', "The system proxy sends this product's addresses over different routes, which its own program cannot be told",
+    '系统代理让这个产品的几个地址走不同的线路，没法照样交给它自己的程序'),
+  programProxy: vendorBlock('programProxy', "The system proxy is of a kind this product's own program is not known to follow",
+    '系统代理的类型，不确定这个产品自己的程序能不能照着走', true),
 });
 
 /**
  * How a request carrying a vendor account goes out (#260): `{ block }` (not
- * sent; `reason`, English `message`, Chinese `notice`), `{ fetch, proxied }`
- * or `{}` (the caller's own fetch), as `followSystemProxy()`. An environment
+ * sent; `reason`, English `message`, Chinese `notice`), `{ fetch, proxied,
+ * proxies }` or `{}` (the caller's own fetch), as `followSystemProxy()`. An environment
  * proxy this process cannot follow stops it first (`envProxyBlockFor()`); a
  * desktop app's run keeps the environment's route, unchanged.
  */
@@ -110,6 +119,30 @@ export function vendorRoute(urls, {
     env, systemProxy, versions, stopError: stop => new Error(VENDOR_SYSTEM_PROXY_BLOCKS[stop].message),
   });
   return route.stop ? { block: VENDOR_SYSTEM_PROXY_BLOCKS[route.stop] } : route;
+}
+
+/**
+ * How the official program a product is read through (`agy`, our own run of the
+ * Antigravity desktop's engine, `grok`) goes out. It signs in by itself and
+ * knows only the proxy its environment names, so a terminal run hands it the
+ * system's (approved by the maintainer 2026-12-31):
+ *   `{}`        -- started with the environment as it is: the system sends all
+ *                  of `urls` direct, or proxy variables or a desktop app's run
+ *                  already say the route, as in `vendorRoute()`;
+ *   `{ proxy }` -- the one proxy the system sends all of them through, to be
+ *                  its `HTTPS_PROXY`;
+ *   `{ block }` -- not started: the route cannot be worked out, differs between
+ *                  the addresses, or is a kind of proxy (`proxyKinds`, URL
+ *                  protocols) the program is not known to follow.
+ */
+export function programRoute({ urls, proxyKinds }, { env = process.env, systemProxy = systemProxySettings } = {}) {
+  // What this process could follow itself (its variables, Bun) plays no part.
+  const { block, proxies = [] } = vendorRoute(urls, { env, systemProxy, blockFor: () => null, versions: {} });
+  if (block) return { block };
+  const [proxy] = proxies;
+  if (proxies.some(other => other !== proxy)) return { block: VENDOR_SYSTEM_PROXY_BLOCKS.splitRoute };
+  if (!proxy) return {};
+  return proxyKinds.includes(new URL(proxy).protocol) ? { proxy } : { block: VENDOR_SYSTEM_PROXY_BLOCKS.programProxy };
 }
 
 // --- Every other request of a terminal or background run (#261) -----------

@@ -493,14 +493,19 @@ export async function fetchAntigravityQuota(options = {}) {
     if (reading) return reading;
   }
 
-  // Every step below makes Google see the account. The egress check (the
-  // network-privacy work, handed in by the registry) goes first.
-  const paused = await egressGate();
-  if (paused) {
+  // Every step below makes Google see the account. The route and egress check
+  // (the network-privacy work, handed in by the registry) goes first.
+  const gate = await egressGate();
+  if (gate?.pauseReason) {
     return quota('unsupported', now, {
-      message: paused.message, pauseReason: paused.pauseReason, egressRegion: paused.region,
+      message: gate.message, pauseReason: gate.pauseReason, egressRegion: gate.region,
     });
   }
+  // In a terminal the gate may hand our own agy and engine the system proxy. A
+  // desktop the user has open never got it from us (2.43.1 gives its own server
+  // only environment variables), and its egress was not checked either: a
+  // question of ours could go out direct, so it is not asked.
+  const handed = gate?.environment ? { environment: gate.environment, discoverImpl: async () => [] } : { environment };
 
   // A new agy starts over, and the desktop's turn ends a day after its first answer. One it was
   // only handed has no time and waits for it, however long.
@@ -508,7 +513,7 @@ export async function fetchAntigravityQuota(options = {}) {
     && (!state.turnSince || within(state.turnSince, DESKTOP_TURN_MS)) ? state.turn : null;
   const since = (held && state.turnSince) ?? now.toISOString();
   const { result, agyVersion, turn = null } = await readImpl({
-    ...options, environment, platform, now, binary, desktop, turn: held, agyVersion: state.agyVersion,
+    ...options, ...handed, platform, now, binary, desktop, turn: held, agyVersion: state.agyVersion,
   });
   // Another call may have finished meanwhile. Its reading, or its sign-in answer, stands: a failed
   // read never brings back what the record held before.

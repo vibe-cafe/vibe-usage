@@ -40,15 +40,24 @@ export const UNSUPPORTED_EGRESS_REGIONS = Object.freeze(['CN', 'HK', 'MO']);
  */
 export const SUBSTITUTE_TRACE_HOSTS = Object.freeze(['chatgpt.com', 'api.anthropic.com']);
 
-/** Check every account route, including Grok's startup requests and token refresh. */
+/**
+ * Check every account route, including Grok's startup requests and token
+ * refresh. `proxyKinds`: the proxies the product's own program follows from
+ * `HTTPS_PROXY`, for a terminal run that hands it the system's
+ * (`programRoute()`, system-route.js). `agy` and the desktop's engine are Go
+ * programs: net/http takes all three. Grok over SOCKS (or a TLS proxy) was
+ * never measured, and an ignored proxy would mean a direct request.
+ */
 export const EGRESS_GATED_PRODUCTS = Object.freeze({
   grok: Object.freeze({
     urls: ['https://cli-chat-proxy.grok.com/', 'https://auth.x.ai/', 'https://api.x.ai/'],
     traceHosts: ['cli-chat-proxy.grok.com', 'api.x.ai'],
+    proxyKinds: ['http:'],
   }),
   antigravity: Object.freeze({
     urls: ['https://daily-cloudcode-pa.googleapis.com/', 'https://generativelanguage.googleapis.com/'],
     traceHosts: [],
+    proxyKinds: ['http:', 'https:', 'socks5:'],
   }),
 });
 

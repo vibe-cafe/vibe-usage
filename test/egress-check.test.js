@@ -296,7 +296,7 @@ test('the trace request is anonymous, direct and bounded', async () => {
 });
 
 test('quota fetch reports a pause as unsupported with its reason and starts nothing', async t => {
-  const environment = { VIBE_USAGE_QUOTA_CACHE_DIR: cacheDir(t), ANTIGRAVITY_CLI_PATH: process.execPath };
+  const environment = { VIBE_USAGE_QUOTA_CACHE_DIR: cacheDir(t), ANTIGRAVITY_CLI_PATH: process.execPath, VIBE_USAGE_SYSTEM_PROXY: '0' };
   // Antigravity used here before, so a read is due and only the egress check stands in its way.
   const home = cacheDir(t);
   mkdirSync(join(home, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
@@ -338,6 +338,7 @@ test('Grok checks every xAI account route, preferring its own direct trace hosts
   assert.deepEqual(EGRESS_GATED_PRODUCTS.grok, {
     urls: ['https://cli-chat-proxy.grok.com/', 'https://auth.x.ai/', 'https://api.x.ai/'],
     traceHosts: ['cli-chat-proxy.grok.com', 'api.x.ai'],
+    proxyKinds: ['http:'],
   });
   const HTTPS_PROXY = 'socks5://127.0.0.1:1080';
   for (const [env, expectedHost, reason] of [
@@ -360,7 +361,7 @@ test('Grok registry checks only an installed binary and a pause starts nothing',
   const home = cacheDir(t);
   const checks = [], spawns = [];
   const options = {
-    home, environment: { HOME: home, PATH: home, VIBE_USAGE_QUOTA_CACHE_DIR: home }, now: NOW,
+    home, environment: { HOME: home, PATH: home, VIBE_USAGE_QUOTA_CACHE_DIR: home, VIBE_USAGE_SYSTEM_PROXY: '0' }, now: NOW,
     spawnImpl: (...args) => { spawns.push(args); throw new Error('unexpected spawn'); },
     egressPause: async id => {
       checks.push(id);

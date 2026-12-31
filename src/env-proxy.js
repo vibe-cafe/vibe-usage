@@ -119,7 +119,8 @@ export function mergedNoProxy(env = process.env) {
  *     (SOCKS4, or Bun);
  *   - `unsupported`: a proxy is set that neither can follow.
  * The environment itself is never changed (children such as `agy` see what
- * the user or the app set). Where the runtime can be configured at run time
+ * the user or the app set, or a copy naming the system proxy: `programGate()`
+ * in quotas/registry.js). Where the runtime can be configured at run time
  * (`http.setGlobalProxyFromEnv`, Node 24.14+ / 25.4+), it gets the chosen
  * proxies directly, a value without a scheme read as `http://`. Where only
  * the startup switch exists, Node already decided from the environment as it
