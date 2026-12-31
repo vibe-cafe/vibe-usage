@@ -4,23 +4,22 @@ import fs, {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import timers, { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   antigravityBinary, antigravityDesktopPaths, asarPackageVersion, desktopVersion, fetchAntigravityQuota,
   readAntigravityQuota, requestAntigravityQuota, supportsAntigravityUsage, withAntigravitySession,
 } from '../src/quotas/providers/antigravity.js';
 import {
-  findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
+  cleanupAllowanceMs, findRunningAntigravityServers, LoginRequired, mirrorAgyDataDir, parseLsofPorts, parseUnixProcessList,
   parseWindowsServers, rejectsDataDirFlag, removeMirror, runAntigravityCommand, TimedOut,
 } from '../src/quotas/providers/antigravity-process.js';
-import {
-  antigravityActivity, loadAntigravityState, saveAntigravityState,
-} from '../src/quotas/providers/antigravity-state.js';
+import { loadAntigravityState, saveAntigravityState } from '../src/quotas/providers/antigravity-state.js';
 import { discoverQuotaProducts, fetchQuotaProducts } from '../src/quotas/registry.js';
 import { quotaResult } from '../src/quotas/schema.js';
 
@@ -53,6 +52,15 @@ const signedOut = { status: 500, payload: { code: 'internal', message: 'internal
   + 'response: error getting token source: You are not logged into Antigravity. (error ID: 0f3a)' } };
 const silentAuth = 'Print mode: not authenticated, trying silent auth';
 const noTerminal = 'Print mode: not logged in and no controlling terminal; cannot complete interactive login';
+
+/**
+ * The clock of one test, however often it sets it. Mocks would not do: one that replaced another
+ * restores that one, and every later test would run on a clock that stands still.
+ */
+function fakeClock(t, now) {
+  performance.now = now;
+  t.after(() => { delete performance.now; });
+}
 
 test('only a confirmed agy release with read-only slash commands can receive /usage', () => {
   for (const version of ['1.1.11', '1.1.110', '1.2.0-beta.1', '1.10.0', '2.0.0', 'agy version v1.5.13\n']) {
@@ -152,7 +160,7 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
   }
   const read = async ({
     version = output('1.5.13'), command = output(JSON.stringify(usage)), running = [],
-    answer = () => ({ status: 404 }), hub = rpc, onAttempt = () => {}, skipAgy, agyRetry, agyLoggedOut, agyVersion,
+    answer = () => ({ status: 404 }), hub = rpc, onAttempt = () => {}, turn, agyVersion,
     discover = async () => structuredClone(running),
   } = {}) => {
     const calls = [];
@@ -162,7 +170,7 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
     };
     const outcome = await readAntigravityQuota({
       environment, platform, binary: cli ? agy : undefined, desktop: desktop ? engine : undefined,
-      skipAgy, agyRetry, agyLoggedOut, agyVersion,
+      turn, agyVersion,
       discoverImpl: discover,
       commandImpl: async (binary, args, options) => {
         assert.equal(binary, agy);
@@ -178,7 +186,7 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
         assert.equal(options.desktopVersion, installedVersion);
         record('desktop', options.timeoutMs);
         const meters = await callback({ port: 1235, token: 'engine-token' });
-        if (!meters) throw new Error('fixture startup timed out');
+        if (!meters) throw new TimedOut('fixture startup timed out');
         return meters;
       },
       requestImpl: async ({ port, scheme, token, timeoutMs }) => {
@@ -197,12 +205,12 @@ function install(t, { cli = true, desktop = true, platform = 'win32', version: i
 test('the official command comes first and needs nothing else when it works', async t => {
   for (const desktop of [true, false]) {
     const read = install(t, { desktop });
-    const { calls, result, agyVersion, agyUnusable } = await read();
+    const { calls, result, agyVersion, turn } = await read();
     assert.deepEqual(calls, ['version', 'usage']);
     assert.equal(result.status, 'ok');
     assert.equal(result.source, 'live');
     assert.deepEqual(result.meters, usageMeters);
-    assert.equal(agyUnusable, null);
+    assert.equal(turn, null);
     const stat = statSync(read.agy);
     assert.deepEqual(agyVersion, { binary: `${read.agy}\0${stat.size}\0${stat.mtimeMs}`, supported: true });
   }
@@ -271,7 +279,7 @@ test('a failed /usage asks a running desktop before starting an engine of our ow
   assert.equal(failed.result.status, 'retryable_error');
 });
 
-test('agy sign-in failures fall through to the desktop and are reported for the caller to remember', async t => {
+test('agy sign-in failures fall through to the desktop, whose answer decides', async t => {
   const logins = [output('{"status":"ERROR","error":"UNAUTHENTICATED","email":"private@example.invalid"}'),
     output('{"status":"UNAUTHENTICATED"}'), output('', 1, noTerminal),
     output('', 1, 'I1121 08:59:49.787026  1 printmode.go:409] Print mode: not logged in'),
@@ -279,33 +287,43 @@ test('agy sign-in failures fall through to the desktop and are reported for the 
   for (const desktop of [true, false]) {
     const read = install(t, { desktop });
     for (const command of logins) {
-      const { calls, result, agyUnusable } = await read({ command });
+      const { calls, result, turn } = await read({ command });
       assert.deepEqual(calls, desktop ? ['version', 'usage', 'desktop'] : ['version', 'usage']);
       assert.equal(result.status, desktop ? 'ok' : 'unauthorized');
-      assert.equal(agyUnusable, 'login');
+      // It answers at once, so it is asked first again next time.
+      assert.equal(turn, null);
       assert.ok(!JSON.stringify(result).includes('private@example.invalid'));
     }
-    const skipped = await read({ skipAgy: true, agyLoggedOut: true });
-    assert.deepEqual(skipped.calls, desktop ? ['desktop'] : []);
-    assert.equal(skipped.result.status, desktop ? 'ok' : 'unauthorized');
-    assert.equal(skipped.agyUnusable, null);
-    // agy skipped because it hung last time: that was never a sign-in answer.
-    assert.equal((await read({ skipAgy: true, hub: { status: 503 } })).result.status, 'retryable_error');
-    if (desktop) {
-      // A desktop that merely failed: not a sign-in problem, whatever agy said.
-      assert.equal((await read({ skipAgy: true, agyLoggedOut: true, hub: { status: 503 } })).result.status, 'retryable_error');
-      assert.equal((await read({ command: new LoginRequired(), hub: { status: 503 } })).result.status, 'retryable_error');
-      assert.equal((await read({ skipAgy: true, agyLoggedOut: true, hub: { status: 401 } })).result.status, 'unauthorized');
-    }
   }
-  // A /usage that hangs (an interactive login waits a minute) also retires agy until it is used again;
-  // running out of time before agy even starts does not.
-  const read = install(t, { desktop: false });
-  const hung = await read({ command: new TimedOut() });
-  assert.equal(hung.agyUnusable, 'hang');
-  assert.equal(hung.result.status, 'retryable_error');
-  assert.equal((await read({ command: new Error('exit 1') })).agyUnusable, null);
-  assert.equal((await read({ version: new TimedOut() })).agyUnusable, null);
+  const read = install(t);
+  const command = new LoginRequired();
+  // A desktop that merely failed: not a sign-in problem, whatever agy said.
+  assert.equal((await read({ command, hub: { status: 503 } })).result.status, 'retryable_error');
+  assert.equal((await read({ command, hub: { status: 401 } })).result.status, 'unauthorized');
+});
+
+test('a read that starts with the desktop asks agy as well when the desktop has no quota', async t => {
+  const read = install(t);
+  const running = [{ pid: '42', token: 'running-token', ports: [1111] }];
+  const unauthenticated = { status: 401, payload: { code: 'unauthenticated' } };
+  const command = new LoginRequired();
+  for (const [options, calls, status, turn] of [
+    [{}, ['desktop'], 'ok', 'desktop'],
+    [{ running, answer: () => rpc }, ['https:1111'], 'ok', 'desktop'],
+    // Whatever keeps the desktop from answering, a signed-in agy still gives the numbers.
+    [{ hub: { status: 503 } }, ['desktop', 'version', 'usage'], 'ok', 'agy'],
+    [{ hub: { status: 401 } }, ['desktop', 'version', 'usage'], 'ok', 'agy'],
+    [{ running, answer: () => unauthenticated }, ['https:1111', 'version', 'usage'], 'ok', 'agy'],
+    [{ hub: { status: 404 }, command }, ['desktop', 'version', 'usage'], 'retryable_error', null],
+    // The desktop ran out of time (503 to the end): the next read is agy's.
+    [{ hub: { status: 503 }, command }, ['desktop', 'version', 'usage'], 'retryable_error', 'agy'],
+    [{ hub: { status: 401 }, command }, ['desktop', 'version', 'usage'], 'unauthorized', null],
+  ]) {
+    const outcome = await read({ turn: 'desktop', ...options });
+    assert.deepEqual([outcome.calls, outcome.result.status, outcome.turn], [calls, status, turn]);
+  }
+  // Where there is no desktop to take turns with, the next read is agy's again.
+  assert.equal((await install(t, { desktop: false })({ command: new TimedOut() })).turn, 'agy');
 });
 
 test('desktop-only installations can return quota or a sign-in status', async t => {
@@ -391,7 +409,7 @@ test('asar reading rejects archives it cannot index safely', t => {
 
 test('all steps share one deadline, including version detection and cleanup', async t => {
   let elapsed = 0;
-  t.mock.method(performance, 'now', () => elapsed);
+  fakeClock(t, () => elapsed);
   for (const [platform, readMs, cleanupMs] of [['darwin', 18150, 1850], ['win32', 16900, 3100]]) {
     const dual = install(t, { platform });
     const cli = install(t, { platform, desktop: false });
@@ -409,8 +427,10 @@ test('all steps share one deadline, including version detection and cleanup', as
       // A hanging desktop port still leaves the engine its 5s.
       [dual, { version: 500 }, [version, ['usage', readMs - 1000 - reserve], ['https:1111', 4000], ['desktop', 5000]],
         { running }],
-      // A retry follows a round in which the desktop could not answer: /usage gets everything.
-      [dual, { version: 500 }, [version, ['usage', readMs - 1000]], { running, agyRetry: true }],
+      // agy's turn: nothing is kept back from /usage.
+      [dual, { version: 500 }, [version, ['usage', readMs - 1000]], { running, turn: 'agy' }],
+      // The desktop's turn: it gets all the time there is.
+      [dual, {}, [['https:1111', 4000], ['http:1111', 4000], ['desktop', readMs - 8000]], { running, turn: 'desktop' }],
       [dual, {}, [version, ...idle(readMs - 2000 - cleanupMs)]],
       // A slow version check: /usage only if 3s remain beyond the running desktop's share.
       [dual, {}, readMs - 2000 - cleanupMs - reserve >= 3000
@@ -449,14 +469,14 @@ function pendingScan(servers) {
 
 test('a /usage that takes 9s is read when no running desktop is found, however long the scan takes (#292)', async t => {
   let elapsed = 0;
-  t.mock.method(performance, 'now', () => elapsed);
+  fakeClock(t, () => elapsed);
   for (const platform of ['win32', 'darwin']) {
     const read = install(t, { platform });
     for (const slowScan of [true, false]) {
       elapsed = 0;
       const scan = pendingScan([]);
       const limits = {};
-      const { calls, result, agyUnusable } = await read({
+      const { calls, result, turn } = await read({
         discover: slowScan ? scan.discover : async () => [],
         onAttempt(name, limit) {
           limits[name] = limit;
@@ -470,7 +490,7 @@ test('a /usage that takes 9s is read when no running desktop is found, however l
       assert.deepEqual(calls, ['version', 'usage'], label);
       assert.equal(result.status, 'ok', label);
       assert.deepEqual(result.meters, usageMeters);
-      assert.equal(agyUnusable, null);
+      assert.equal(turn, null);
       assert.ok(limits.usage >= 10000, label);
     }
   }
@@ -478,12 +498,12 @@ test('a /usage that takes 9s is read when no running desktop is found, however l
 
 test('a running desktop found while /usage hangs is still asked, inside the same 20s (#292)', async t => {
   let elapsed = 0;
-  t.mock.method(performance, 'now', () => elapsed);
+  fakeClock(t, () => elapsed);
   for (const [cleanup, expected] of [[600, ['https:1111', 2500]], [3100, null]]) {
     elapsed = 0;
     const scan = pendingScan([{ pid: '7', token: 'running-token', ports: [1111] }]);
     const attempts = [];
-    const { result, agyUnusable } = await install(t)({
+    const { result, turn } = await install(t)({
       command: new TimedOut(), answer: () => rpc, discover: scan.discover,
       onAttempt(name, limit) {
         attempts.push([name, limit]);
@@ -494,686 +514,738 @@ test('a running desktop found while /usage hangs is still asked, inside the same
     assert.deepEqual(attempts, [['version', 2000], ['usage', 16400], ...(expected ? [expected] : [])]);
     assert.ok(elapsed <= 20000, `${elapsed}ms`);
     assert.equal(result.status, expected ? 'ok' : 'retryable_error');
-    assert.equal(agyUnusable, 'hang');
+    assert.equal(turn, 'desktop');
   }
 });
 
 test('cleanup that exhausts the shared deadline prevents another launch', async t => {
   let elapsed = 0;
-  t.mock.method(performance, 'now', () => elapsed);
+  fakeClock(t, () => elapsed);
   const { calls, result } = await install(t)({ version: new TimedOut(), onAttempt() { elapsed = 20000; } });
   assert.deepEqual(calls, ['version']);
   assert.equal(result.status, 'retryable_error');
 });
 
-/** One machine for the read-only-after-use rules: a fake read, real records and conversation stores. */
+/** One machine: a fake read and real records. Nothing here ever used Antigravity: no conversation file exists. */
 function machine(t) {
-  const home = mkdtempSync(join(tmpdir(), 'vbu-agy-gate-'));
+  const home = mkdtempSync(join(tmpdir(), 'vbu-agy-machine-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const environment = { PATH: '', ANTIGRAVITY_CLI_PATH: process.execPath, VIBE_USAGE_QUOTA_CACHE_DIR: join(home, 'quota') };
-  const stores = { desktop: join(home, '.gemini', 'antigravity', 'conversations'),
-    cli: join(home, '.gemini', 'antigravity-cli', 'conversations'),
-    ide: join(home, '.gemini', 'antigravity-ide', 'conversations') };
-  for (const store of Object.values(stores)) mkdirSync(store, { recursive: true });
-  writeFileSync(join(stores.desktop, 'earlier.db'), 'used before');
   const reads = [];
-  let written = 0;
   const T0 = Date.parse('2026-11-24T10:00:00Z');
   const at = minutes => new Date(T0 + minutes * 60_000);
   const reading = (now = at(0)) => quotaResult({ id: 'antigravity', status: 'ok', fetchedAt: now, meters: [
-    { id: 'gemini-5h', label: '5h', utilization: 40, resetsAt: new Date(T0 + 3_600_000).toISOString(), windowSeconds: 18000 },
-    { id: 'gemini-weekly', label: '7d', utilization: 10, resetsAt: new Date(T0 + 3 * 86_400_000).toISOString(), windowSeconds: 604800 },
+    { id: 'gemini-5h', label: '5h', utilization: 40, resetsAt: at(60).toISOString(), windowSeconds: 18000 },
+    { id: 'gemini-weekly', label: '7d', utilization: 10, resetsAt: at(3 * 24 * 60).toISOString(), windowSeconds: 604800 },
   ] });
   let respond = options => ({ result: reading(options.now) });
   return {
-    home, environment, stores, reads, at, reading, T0,
+    home, environment, reads, at, reading,
     statePath: join(home, 'quota', 'antigravity-quota.json'),
     answer(next) { respond = next; },
-    use(store = 'cli', name = 'conversation.db') { writeFileSync(join(stores[store], name), 'x'.repeat(++written)); },
+    breaks(status = 'retryable_error') {
+      respond = ({ now }) => ({ result: quotaResult({ id: 'antigravity', status, fetchedAt: now,
+        ...(status === 'retryable_error' ? { failureReason: 'programNoAnswer' } : {}) }) });
+    },
+    works() { respond = options => ({ result: reading(options.now) }); },
     fetch(now, extra = {}) {
-      return fetchAntigravityQuota({ environment, home, platform: 'linux', now, ...extra,
-        readImpl: async options => { reads.push(options); return respond(options); } });
+      return fetchAntigravityQuota({ environment, home, platform: 'linux', now,
+        readImpl: async options => { reads.push(options); return respond(options); }, ...extra });
     },
   };
 }
 
-test('Google is asked only after Antigravity was used, at most once per 5 minutes', async t => {
+test('every call asks: with nothing used here, right after an answer and right after a failure', async t => {
   const m = machine(t);
-  const first = await m.fetch(m.at(0));
-  assert.equal(m.reads.length, 1);
-  assert.equal(first.status, 'ok');
-  for (const [minutes, store, expectedReads] of [[1, null, 1], [2, 'cli', 1], [5, null, 2], [11, null, 2],
-    [12, 'desktop', 3], [30, 'ide', 4]]) {
-    if (store) m.use(store);
+  let expected = 0;
+  for (const [minutes, status] of [[0, 'ok'], [0, 'ok'], [0.1, 'ok'], [1, 'retryable_error'], [1.1, 'retryable_error'],
+    [1.2, 'retryable_error'], [2, 'unauthorized'], [2.1, 'unauthorized'], [2.2, 'ok'], [2.3, 'ok']]) {
+    if (status === 'ok') m.works(); else m.breaks(status);
     const result = await m.fetch(m.at(minutes));
-    assert.equal(m.reads.length, expectedReads, `${minutes} min`);
-    assert.equal(result.status, 'ok');
-    assert.equal(result.source, 'live');
-    assert.equal(result.fetchedAt, m.at(minutes).toISOString());
+    assert.equal(m.reads.length, expected += 1, `${minutes} min`);
+    if (status !== 'ok') continue;
+    assert.deepEqual([result.status, result.source, result.dataAsOf], ['ok', 'live', m.at(minutes).toISOString()]);
+    assert.deepEqual(result.meters, m.reading().meters);
   }
-  // A read-only open (our own sync) changes only `.db-shm`.
-  writeFileSync(join(m.stores.cli, 'conversation.db-shm'), 'opened');
-  const remembered = await m.fetch(m.at(59));
-  assert.equal(m.reads.length, 4);
-  assert.equal(remembered.dataAsOf, m.at(30).toISOString());
-  assert.deepEqual(remembered.meters, m.reading().meters);
-  const record = JSON.parse(readFileSync(m.statePath, 'utf8'));
-  assert.deepEqual(Object.keys(record).sort(), ['agyLoginBlocked', 'agyVersion', 'attemptAt', 'desktopFirst',
-    'failure', 'failures', 'reading', 'seen', 'version']);
+  // The whole record. `version`, `reading` and `agyVersion` keep the shape of 0.15.x, which a
+  // downgraded CLI reads; it takes the missing fingerprint as "used since" and asks.
+  const agyVersion = { binary: 'fixture build', supported: true, dataDirFlag: false };
+  m.answer(({ now }) => ({ result: m.reading(now), agyVersion, turn: 'agy' }));
+  await m.fetch(m.at(3));
+  assert.deepEqual(JSON.parse(readFileSync(m.statePath, 'utf8')), {
+    version: 1, reading: { readAt: m.at(3).toISOString(), meters: m.reading().meters }, agyVersion, turn: 'agy',
+    turnSince: null, failedPoll: null,
+  });
   if (process.platform !== 'win32') assert.equal(statSync(m.statePath).mode & 0o777, 0o600);
 });
 
-test('windows that reset while Antigravity sat unused show as recovered', async t => {
+test('a failed read shows the last numbers only of windows that have not reset, and why', async t => {
   const m = machine(t);
   await m.fetch(m.at(0));
-  const afterFiveHour = await m.fetch(m.at(120));
-  assert.equal(m.reads.length, 1);
-  assert.deepEqual(afterFiveHour.meters, [
-    { id: 'gemini-5h', label: '5h', utilization: 0, windowSeconds: 18000 },
-    m.reading().meters[1],
-  ]);
-  assert.equal(afterFiveHour.dataAsOf, new Date(m.T0 + 3_600_000).toISOString());
-  const afterWeek = await m.fetch(m.at(4 * 24 * 60));
-  assert.deepEqual(afterWeek.meters.map(meter => [meter.utilization, meter.resetsAt]), [[0, undefined], [0, undefined]]);
-  assert.equal(afterWeek.dataAsOf, new Date(m.T0 + 3 * 86_400_000).toISOString());
-
-  // Used after the reset: the new window's usage is unknown, so it is left out until the next read.
-  const busy = machine(t);
-  await busy.fetch(busy.at(0));
-  busy.use();
-  const unknown = await busy.fetch(busy.at(62), { egressGate: async () => ({ message: 'held back' }) });
-  assert.equal(unknown.status, 'unsupported', 'used and due: it would ask now');
-  const meanwhile = await busy.fetch(busy.at(3));
-  assert.deepEqual(meanwhile.meters, busy.reading().meters, 'before the reset nothing changes');
-  busy.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
-  const failed = await busy.fetch(busy.at(63));
-  assert.equal(failed.source, 'cache');
-  assert.deepEqual(failed.meters, [busy.reading().meters[1]]);
-  assert.equal(failed.dataAsOf, new Date(busy.T0 + 3_600_000).toISOString());
-
-  const shown = machine(t);
-  await shown.fetch(shown.at(0));
-  const recovered = await shown.fetch(shown.at(61));
-  assert.equal(recovered.meters[0].utilization, 0);
-  shown.use();
-  const afterUse = await shown.fetch(shown.at(62), { egressGate: async () => null });
-  assert.equal(afterUse.status, 'ok', 'asked again');
-  const withinFloor = await shown.fetch(shown.at(63));
-  assert.equal(withinFloor.dataAsOf, shown.at(62).toISOString());
+  m.breaks();
+  const [fiveHour, weekly] = m.reading().meters;
+  for (const [minutes, meters] of [[5, [fiveHour, weekly]], [59, [fiveHour, weekly]], [60, [weekly]], [24 * 60, [weekly]]]) {
+    const result = await m.fetch(m.at(minutes));
+    assert.deepEqual([result.status, result.source, result.failureReason], ['ok', 'cache', 'programNoAnswer']);
+    assert.equal(result.dataAsOf, m.at(0).toISOString());
+    assert.deepEqual(result.meters, meters, `${minutes} min`);
+  }
+  // Every window has reset: no number is made up, only the failure is left.
+  const none = await m.fetch(m.at(3 * 24 * 60));
+  assert.deepEqual([none.status, none.failureReason, none.meters], ['retryable_error', 'programNoAnswer', []]);
 
   // A window without a reset time is over once its whole length has passed.
-  const rolling = machine(t);
-  rolling.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'ok', fetchedAt: options.now,
+  m.answer(({ now }) => ({ result: quotaResult({ id: 'antigravity', status: 'ok', fetchedAt: now,
     meters: [{ id: 'gemini-5h', label: '5h', utilization: 70, windowSeconds: 18000 }] }) }));
-  await rolling.fetch(rolling.at(0));
-  assert.equal((await rolling.fetch(rolling.at(299))).meters[0].utilization, 70);
-  assert.equal((await rolling.fetch(rolling.at(300))).meters[0].utilization, 0);
+  await m.fetch(m.at(5000));
+  m.breaks();
+  assert.equal((await m.fetch(m.at(5299))).meters[0].utilization, 70);
+  assert.equal((await m.fetch(m.at(5300))).status, 'retryable_error');
 });
 
-test('a computer where Antigravity was never used asks nothing until a conversation exists', async t => {
+test('a sign-in answer drops the last numbers, and the first call after signing in shows the new ones', async t => {
   const m = machine(t);
-  rmSync(join(m.stores.desktop, 'earlier.db'));
-  const never = await m.fetch(m.at(0));
-  assert.equal(never.status, 'no_data');
-  assert.equal(never.emptyReason, 'noLocalRecord');
-  assert.equal(m.reads.length, 0);
-  assert.equal(existsSync(m.statePath), false);
-  m.use('ide');
-  assert.equal((await m.fetch(m.at(1))).status, 'ok');
-  assert.equal(m.reads.length, 1);
+  await m.fetch(m.at(0));
+  m.breaks('unauthorized');
+  assert.deepEqual((await m.fetch(m.at(1))).meters, []);
+  // They may be another account's: not shown again by a later failure either.
+  m.breaks();
+  const failed = await m.fetch(m.at(2));
+  assert.deepEqual([failed.status, failed.meters], ['retryable_error', []]);
+  m.works();
+  assert.equal((await m.fetch(m.at(3))).status, 'ok');
 });
 
-test('Antigravity used through T3 Code counts as use, like the official stores', async t => {
-  // An explicit directory list turns T3 discovery off, as it does for sync.
-  const previous = process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
-  delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
-  t.after(() => {
-    if (previous === undefined) delete process.env.VIBE_USAGE_ANTIGRAVITY_DIRS;
-    else process.env.VIBE_USAGE_ANTIGRAVITY_DIRS = previous;
-  });
-  const m = machine(t);
-  rmSync(join(m.stores.desktop, 'earlier.db'));
-  const officialOnly = antigravityActivity(m.home);
-  const t3 = join(m.home, '.t3', 'userdata', 'providers', 'antigravity', 'profile', 'antigravity-acp', 'conversations');
-  mkdirSync(t3, { recursive: true });
-  // A T3 folder without a conversation changes nothing, and neither does a machine without T3.
-  assert.deepEqual(antigravityActivity(m.home), officialOnly);
-  assert.equal((await m.fetch(m.at(0))).emptyReason, 'noLocalRecord');
-  assert.equal(m.reads.length, 0);
-  // Used only through T3 Code: the first read. Here agy asks for sign-in.
-  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'login' }));
-  writeFileSync(join(t3, 'session.db'), 'one turn');
-  assert.equal((await m.fetch(m.at(1))).status, 'ok');
-  assert.equal(m.reads.length, 1);
-  // Used again in T3 Code: read again once the 5 minutes are up. T3's store is
-  // not agy's own, so agy stays skipped.
-  m.answer(options => ({ result: m.reading(options.now) }));
-  writeFileSync(join(t3, 'session.db'), 'two turns');
-  await m.fetch(m.at(3));
-  assert.equal(m.reads.length, 1);
-  assert.equal((await m.fetch(m.at(6))).fetchedAt, m.at(6).toISOString());
-  assert.equal(m.reads.length, 2);
-  assert.equal(m.reads[1].skipAgy, true);
-  // Unused since, or only opened read-only by our own sync: answered from the record.
-  writeFileSync(join(t3, 'session.db-shm'), 'opened');
-  assert.equal((await m.fetch(m.at(30))).dataAsOf, m.at(6).toISOString());
-  assert.equal(m.reads.length, 2);
-});
-
-test('without T3 stores the fingerprint is the one earlier releases recorded, so upgrading asks nothing', t => {
-  const home = mkdtempSync(join(tmpdir(), 'vbu-agy-fingerprint-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const files = { 'antigravity/conversations/a.db': 'abc', 'antigravity/conversations/a.db-wal': '',
-    'antigravity/conversations/a.db-shm': 'x', 'antigravity/conversations/notes.json': '{}',
-    'antigravity-cli/conversations/b.db': 'hello', 'antigravity-ide/conversations/c.pb': 'pb' };
-  for (const [name, body] of Object.entries(files)) {
-    const path = join(home, '.gemini', name);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, body);
-    fs.utimesSync(path, 1795000000, 1795000000);
+test('a Windows app that asks every minute gets one attempt per 5 minutes and its last answer in between', async t => {
+  const app = (m, surface, version) => ({ environment: { ...m.environment,
+    VIBE_USAGE_SURFACE: surface, VIBE_USAGE_SURFACE_VERSION: version } });
+  const works = machine(t);
+  let checks = 0;
+  const egressGate = async () => { checks += 1; return null; };
+  for (const [minutes, reads] of [[0, 1], [1, 1], [4.9, 1], [5, 2], [6, 2]]) {
+    const result = await works.fetch(works.at(minutes), { ...app(works, 'windows-app', '0.7.8'), egressGate });
+    assert.equal(works.reads.length, reads, `${minutes} min`);
+    assert.equal(checks, reads, 'an answer from the record checks nothing');
+    assert.deepEqual([result.status, result.source, result.dataAsOf], ['ok', 'live', works.at(minutes < 5 ? 0 : 5).toISOString()]);
   }
-  // Computed by 0.15.13 and 0.15.14 on the same files.
-  assert.deepEqual(antigravityActivity(home), { files: 4,
-    all: 'f431a298b217ac15e075099976abacec000b461851c9497e0deae81902cb13fa',
-    cli: '3062f9147c5ba835896cbf45fcc94a3339a64ad7455b9dbc55c413127de8042c' });
-});
 
-test('failed reads back off from 5 minutes to an hour, with or without use', async t => {
-  const m = machine(t);
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
-  let minutes = 0;
-  assert.equal((await m.fetch(m.at(minutes))).status, 'retryable_error');
-  for (const wait of [5, 10, 20, 40, 60, 60]) {
+  // The same after a failure, with and without numbers to show, and after a sign-in answer.
+  for (const [before, status] of [[true, 'retryable_error'], [false, 'retryable_error'], [true, 'unauthorized']]) {
+    const m = machine(t);
+    const old = app(m, 'windows-app', '0.7.8');
+    if (before) await m.fetch(m.at(0));
+    m.breaks(status);
+    const { fetchedAt: _, ...first } = await m.fetch(m.at(10), old);
+    assert.deepEqual([first.status, first.source, first.meters.length],
+      before && status === 'retryable_error' ? ['ok', 'cache', 2] : [status, 'live', 0]);
     const reads = m.reads.length;
-    assert.equal((await m.fetch(m.at(minutes + wait - 0.01))).status, 'retryable_error');
-    assert.equal(m.reads.length, reads, `before ${wait} min`);
-    minutes += wait;
-    await m.fetch(m.at(minutes));
-    assert.equal(m.reads.length, reads + 1, `after ${wait} min`);
+    m.works();
+    for (const minutes of [11, 12, 14.9]) {
+      const { fetchedAt, ...again } = await m.fetch(m.at(minutes), old);
+      assert.equal(fetchedAt, m.at(minutes).toISOString());
+      // `dataAsOf` of an answer without a reading is its own time.
+      assert.deepEqual({ ...again, dataAsOf: null }, { ...first, dataAsOf: null });
+    }
+    assert.equal(m.reads.length, reads);
+    assert.equal((await m.fetch(m.at(15), old)).dataAsOf, m.at(15).toISOString());
+
+    // Nobody else waits, and their answer is the old app's next one.
+    for (const [index, extra] of [app(m, 'windows-app', '0.7.9'), app(m, 'mac-app', '0.5.5'), {}].entries()) {
+      m.breaks(status);
+      await m.fetch(m.at(30 + 10 * index), old);
+      const asked = m.reads.length;
+      m.works();
+      const time = m.at(31 + 10 * index);
+      assert.equal((await m.fetch(time, extra)).dataAsOf, time.toISOString());
+      assert.equal(m.reads.length, asked + 1);
+      assert.equal((await m.fetch(m.at(32 + 10 * index), old)).dataAsOf, time.toISOString());
+      assert.equal(m.reads.length, asked + 1);
+    }
+    m.breaks(status);
+    await m.fetch(m.at(70));
+    assert.equal(loadAntigravityState(m.statePath).failedPoll, null, 'kept only for the app that polls');
   }
-  // Success clears the backoff; from then on only use leads to another read.
-  m.answer(options => ({ result: m.reading(options.now) }));
-  minutes += 60;
-  assert.equal((await m.fetch(m.at(minutes))).status, 'ok');
-  const reads = m.reads.length;
-  await m.fetch(m.at(minutes + 30));
-  assert.equal(m.reads.length, reads);
-  m.use();
-  await m.fetch(m.at(minutes + 35));
-  assert.equal(m.reads.length, reads + 1);
 });
 
-test('a failed read keeps the last numbers, marked as not from this read', async t => {
-  const m = machine(t);
-  await m.fetch(m.at(0));
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
-  m.use();
-  for (const minutes of [5, 6]) {
-    const result = await m.fetch(m.at(minutes));
-    assert.equal(result.status, 'ok');
-    assert.equal(result.source, 'cache');
-    assert.equal(result.failureReason, 'programNoAnswer');
-    assert.equal(result.dataAsOf, m.at(0).toISOString());
-    assert.deepEqual(result.meters, m.reading().meters);
-  }
-  assert.equal(m.reads.length, 2);
-});
-
-test('a sign-in failure is remembered and retried only after Antigravity is used again', async t => {
-  const m = machine(t);
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'unauthorized', fetchedAt: options.now }) }));
-  assert.equal((await m.fetch(m.at(0))).status, 'unauthorized');
-  assert.equal((await m.fetch(m.at(120))).status, 'unauthorized');
-  assert.equal(m.reads.length, 1);
-  m.use();
-  m.answer(options => ({ result: m.reading(options.now) }));
-  assert.equal((await m.fetch(m.at(121))).status, 'ok');
-  assert.equal(m.reads.length, 2);
-
-  // After a sign-in failure the old numbers may be another account's: never shown again.
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'unauthorized', fetchedAt: options.now }) }));
-  m.use('cli', 'switch.db');
-  assert.equal((await m.fetch(m.at(130))).status, 'unauthorized');
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
-  m.use('cli', 'other-account.db');
-  assert.equal((await m.fetch(m.at(140))).status, 'retryable_error');
-});
-
-test('agy is skipped after it asked for sign-in until agy itself is used or replaced', async t => {
-  const m = machine(t);
-  const memo = { binary: 'fixture build', supported: true };
-  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'login', agyVersion: memo }));
-  await m.fetch(m.at(0));
-  m.answer(options => ({ result: m.reading(options.now) }));
-  m.use('desktop');
-  await m.fetch(m.at(5));
-  assert.equal(m.reads.at(-1).skipAgy, true);
-  assert.equal(m.reads.at(-1).agyLoggedOut, true);
-  assert.deepEqual(m.reads.at(-1).agyVersion, memo);
-  m.use('desktop', 'second.db');
-  await m.fetch(m.at(10));
-  assert.equal(m.reads.at(-1).skipAgy, true);
-  m.use('cli');
-  await m.fetch(m.at(15));
-  assert.equal(m.reads.at(-1).skipAgy, false);
-
-  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'login' }));
-  m.use('cli', 'again.db');
-  await m.fetch(m.at(20));
-  const replaced = join(m.home, 'agy-copy');
-  copyFileSync(process.execPath, replaced);
-  fs.chmodSync(replaced, 0o755);
-  m.use('desktop', 'third.db');
-  await m.fetch(m.at(25), { environment: { ...m.environment, ANTIGRAVITY_CLI_PATH: replaced } });
-  assert.equal(m.reads.at(-1).skipAgy, false);
-
-  // A hang in a round that still read the quota retires agy too, but is not remembered as a
-  // sign-in answer, and a later failure keeps the numbers.
-  m.answer(options => ({ result: m.reading(options.now), agyUnusable: 'hang' }));
-  m.use('desktop', 'fourth.db');
-  assert.equal((await m.fetch(m.at(30))).source, 'live');
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }) }));
-  m.use('desktop', 'fifth.db');
-  const next = await m.fetch(m.at(35));
-  assert.equal(m.reads.at(-1).skipAgy, true);
-  assert.equal(m.reads.at(-1).agyLoggedOut, false);
-  assert.equal(next.status, 'ok');
-  assert.equal(next.source, 'cache');
-});
-
-test('a round that could try nothing neither counts as an attempt nor lengthens the backoff', async t => {
-  const m = machine(t);
-  await m.fetch(m.at(0));
-  m.use();
-  // agy hung as often as it is asked in a row; nothing else to ask on this machine.
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
-    agyUnusable: 'hang' }));
-  for (const minutes of [5, 10, 20]) {
-    await m.fetch(m.at(minutes));
-    assert.equal(m.reads.at(-1).skipAgy, false);
-  }
-  m.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
-    tried: false }));
-  for (const minutes of [40, 50, 80, 120]) {
-    const result = await m.fetch(m.at(minutes));
-    assert.equal(result.source, 'cache');
-    assert.equal(m.reads.at(-1).skipAgy, true);
-  }
-  const record = JSON.parse(readFileSync(m.statePath, 'utf8'));
-  assert.equal(record.failures, 3);
-  assert.equal(record.attemptAt, m.at(20).toISOString());
-  // Back online and agy used again: asked at once, not an hour later.
-  m.answer(options => ({ result: m.reading(options.now) }));
-  m.use('cli', 'back.db');
-  const back = await m.fetch(m.at(121));
-  assert.equal(m.reads.at(-1).skipAgy, false);
-  assert.equal(back.source, 'live');
-
-  // agy signed out, the desktop read worked, then the desktop was used and closed: nothing
-  // can be tried, and the card says so instead of passing the old numbers off as current.
-  const signedOut = machine(t);
-  signedOut.answer(options => ({ result: signedOut.reading(options.now), agyUnusable: 'login' }));
-  await signedOut.fetch(signedOut.at(0));
-  signedOut.use('desktop');
-  signedOut.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'unauthorized', fetchedAt: options.now }),
-    tried: false }));
-  assert.equal((await signedOut.fetch(signedOut.at(5))).status, 'unauthorized');
-  const hungOnly = machine(t);
-  await hungOnly.fetch(hungOnly.at(0));
-  hungOnly.use('desktop');
-  hungOnly.answer(options => ({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: options.now }),
-    tried: false }));
-  const stale = await hungOnly.fetch(hungOnly.at(5));
-  assert.equal(stale.status, 'ok');
-  assert.equal(stale.source, 'cache', 'marked as not from this read');
-
-  // Through the real read: agy retired and no desktop installed tries nothing.
-  const read = install(t, { desktop: false });
-  const idle = await read({ skipAgy: true });
-  assert.equal(idle.tried, false);
-  assert.deepEqual(idle.calls, []);
-  assert.equal((await read()).tried, true);
-});
-
-/** Whole rounds on one Windows machine: real record, backoff and read; only launches, requests and the clock are fake. */
+/**
+ * Whole reads on one Windows machine: real record and read; only launches, requests and the clock are fake.
+ * A program that runs out of time also takes the longest cleanup there is.
+ */
 function rounds(t, { desktop = true } = {}) {
   const m = machine(t);
   const environment = { ...m.environment, LOCALAPPDATA: m.home };
   const [engine] = antigravityDesktopPaths(environment, m.home, 'win32');
-  const packageJson = join(dirname(engine), '..', 'app', 'package.json');
+  const manifest = join(dirname(engine), '..', 'app', 'package.json');
   if (desktop) {
-    for (const [path, body] of [[engine, ''], [packageJson, '{"version":"2.42.0"}']]) {
+    for (const [path, body] of [[engine, ''], [manifest, '{"version":"2.42.0"}']]) {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, body);
     }
   }
-  let elapsed = 0;
-  t.mock.method(performance, 'now', () => elapsed);
-  const r = { ...m, packageJson, usageMs: Infinity, engine: { status: 503 }, engineMs: 0, running: [], calls: [] };
-  r.fetch = async minutes => {
+  let elapsed = 0, minutes = 0;
+  fakeClock(t, () => elapsed);
+  const runOut = () => { elapsed += cleanupAllowanceMs('win32'); throw new TimedOut(); };
+  const r = { ...m, manifest, usageMs: Infinity, engine: { status: 503 }, engineMs: 0, calls: [] };
+  // One call a minute; `r.calls` says which programs it started.
+  r.fetch = async (extra = {}) => {
     elapsed = 0;
     r.calls = [];
     const result = await fetchAntigravityQuota({
-      environment, home: m.home, platform: 'win32', now: m.at(minutes),
-      discoverImpl: async () => structuredClone(r.running),
+      environment: { ...environment, ...extra }, home: m.home, platform: 'win32', now: m.at(minutes += 1),
+      discoverImpl: async () => [],
       commandImpl: async (_, args, { timeoutMs }) => {
-        if (args[0] === '--version') return output('1.5.14');
+        if (args[0] === '--version') { elapsed += 500; return output('1.5.14'); }
         r.calls.push('agy');
         elapsed += Math.min(r.usageMs, timeoutMs);
+        if (r.usageMs > timeoutMs) runOut();
         if (r.login) throw new LoginRequired();
-        if (r.usageMs > timeoutMs) throw new TimedOut();
         return r.fails ? output('', 1) : output(JSON.stringify(usage));
       },
+      // Asks its engine about once a second, like the real one, until it has the quota or no time.
       sessionImpl: async (_, callback, { timeoutMs }) => {
         r.calls.push('engine');
+        const end = elapsed + timeoutMs;
         elapsed += Math.min(r.engineMs, timeoutMs);
-        if (r.engineMs > timeoutMs) throw new TimedOut();
-        const meters = await callback({ port: 1235, token: 'engine-token' });
-        if (!meters) throw new TimedOut();
-        return meters;
+        for (; elapsed < end; elapsed = Math.min(end, elapsed + 1000)) {
+          const meters = await callback({ port: 1235, token: 'engine-token' });
+          if (meters) return meters;
+        }
+        return runOut();
       },
-      requestImpl: async ({ port }) => (port === 1235 ? r.engine : { status: 404 }),
+      requestImpl: async () => r.engine,
     });
     assert.ok(elapsed <= 20000, `${elapsed}ms`);
     return result;
   };
-  // A client that asks every 5 minutes: at which minutes each program was started.
-  r.poll = async (from, to) => {
-    const started = { agy: [], engine: [] };
-    for (let minutes = from; minutes <= to; minutes += 5) {
-      await r.fetch(minutes);
-      for (const name of r.calls) started[name].push(minutes);
+  /** The programs each of the next `count` calls started. */
+  r.started = async count => {
+    const started = [];
+    for (let call = 0; call < count; call += 1) {
+      await r.fetch();
+      started.push(r.calls);
     }
     return started;
   };
+  r.set = changes => Object.assign(r, changes);
+  /** Moves the clock before the next call; negative: it was set back. */
+  r.wait = more => { minutes += more; };
   return r;
 }
 
-test('an agy that keeps hanging is asked three times in a row at most, inside the usual backoff (#292)', async t => {
-  // With a desktop, every retry waits until the desktop alone could not read either.
-  const both = rounds(t);
-  assert.deepEqual(await both.poll(0, 300), { agy: [0, 15, 75], engine: [5, 35, 135, 195, 255] });
-  // agy used again: it is asked again, and the count starts over.
-  both.use('cli');
-  assert.deepEqual((await both.poll(305, 700)).agy, [315, 435, 555]);
+const agyVersionOf = binary => {
+  const stat = statSync(binary);
+  return { binary: `${binary}\0${stat.size}\0${stat.mtimeMs}`, supported: true };
+};
 
-  const cliOnly = rounds(t, { desktop: false });
-  assert.deepEqual(await cliOnly.poll(0, 600), { agy: [0, 5, 15], engine: [] });
-
-  // A desktop that answers in its turn: agy is left alone, however long the desktop keeps working.
-  const covered = rounds(t);
-  covered.engine = rpc;
-  assert.equal((await covered.fetch(0)).status, 'retryable_error');
-  for (let minutes = 5; minutes <= 60; minutes += 5) {
-    const result = await covered.fetch(minutes);
-    assert.equal(result.status, 'ok');
-    assert.equal(result.source, 'live');
-    assert.ok(!covered.calls.includes('agy'));
-    covered.use('desktop', `chat-${minutes}.db`);
-  }
-});
-
-test('an agy that asked for sign-in is never retried by time alone (#292)', async t => {
-  for (const desktop of [true, false]) {
-    const r = rounds(t, { desktop });
-    r.login = true;
-    r.usageMs = 1000;
-    // Without a desktop nothing is asked until Antigravity is used; with a failing one only the desktop is.
-    assert.deepEqual((await r.poll(0, 600)).agy, [0]);
-    r.use('desktop');
-    assert.deepEqual((await r.poll(605, 1200)).agy, []);
-    const { agyLoginBlocked } = JSON.parse(readFileSync(r.statePath, 'utf8'));
-    assert.equal(agyLoginBlocked.reason, 'login');
-  }
-});
-
-test('one slow /usage does not keep the quota away: the next chance reads it with all the time there is (#292)', async t => {
-  for (const [desktop, recovered] of [[true, 15], [false, 5]]) {
-    const r = rounds(t, { desktop });
-    assert.equal((await r.fetch(0)).status, 'retryable_error');
-    // Slow, not stuck. A desktop that opened meanwhile but has no quota service takes nothing away from the retry.
-    r.usageMs = 14000;
-    r.running = [{ pid: '7', token: 'running-token', ports: [1111] }];
-    for (let minutes = 1; minutes < recovered; minutes += 1) {
-      assert.equal((await r.fetch(minutes)).status, 'retryable_error');
-      assert.ok(!r.calls.includes('agy'), `${minutes} min`);
+/**
+ * What a call does with the record around its read, through the real one: `record` is `{ turn, timed,
+ * known }` (`timed`: the turn has a time, `gap` ago). Returns what the read is asked, and the record
+ * after it had `outcome`. The same on every machine, so each case is tried once.
+ */
+function recorder(t) {
+  const m = machine(t);
+  const tried = new Map();
+  return async (record, gap, installed, { status = 'retryable_error', turn = null, known = false } = {}) => {
+    const key = [record.turn, record.timed && gap, record.known, installed, status, turn, known].join();
+    if (!tried.has(key)) {
+      const agyVersion = agyVersionOf(process.execPath);
+      // Without agy only a desktop is found.
+      const environment = { ...m.environment, LOCALAPPDATA: m.home, ...(installed ? {} : { ANTIGRAVITY_CLI_PATH: '' }) };
+      const [engine] = antigravityDesktopPaths(environment, m.home, 'win32');
+      mkdirSync(dirname(engine), { recursive: true });
+      writeFileSync(engine, '');
+      saveAntigravityState(m.statePath, { turn: record.turn, agyVersion: record.known ? agyVersion : null,
+        turnSince: record.timed ? new Date(m.at(0) - gap).toISOString() : null });
+      let asked;
+      await m.fetch(m.at(0), { environment, platform: 'win32', readImpl: async options => {
+        asked = { turn: options.turn, known: Boolean(options.agyVersion) };
+        return { result: quotaResult({ id: 'antigravity', status, fetchedAt: m.at(0) }), turn, agyVersion: known ? agyVersion : null };
+      } });
+      const next = loadAntigravityState(m.statePath);
+      tried.set(key, { asked, next: { turn: next.turn, timed: Boolean(next.turnSince), known: Boolean(next.agyVersion) } });
     }
-    const result = await r.fetch(recovered);
-    assert.deepEqual(r.calls, ['agy']);
-    assert.equal(result.status, 'ok');
-    assert.equal(result.source, 'live');
-    assert.deepEqual(result.meters, usageMeters);
-    const record = JSON.parse(readFileSync(r.statePath, 'utf8'));
-    assert.equal(record.agyLoginBlocked, null);
-    assert.equal(record.failures, 0);
+    return tried.get(key);
+  };
+}
+
+/**
+ * One machine on which every program, request, process scan and cleanup only moves a fake clock.
+ * `agy` / `engine` / `running`: `{ ms, says }`, what they say after how long (`Infinity`: never). An
+ * engine may also say it is signed out for its first `signedOutFor`, and take `takes` for an answer.
+ */
+function simulation(t, platform) {
+  const { engine: desktop, environment } = install(t, { platform });
+  const binary = process.execPath;
+  // `ps` and `lsof` take about 50 ms, the PowerShell query about 2 s.
+  const scanMs = platform === 'win32' ? 2000 : 50;
+  let now = 0, scanned = () => {};
+  const spend = ms => {
+    now += ms;
+    if (now >= scanMs) scanned();
+  };
+  fakeClock(t, () => now);
+  const pause = t.mock.method(timers, 'setTimeout', async ms => spend(ms));
+  syncBuiltinESMExports();
+  t.after(() => { pause.mock.restore(); syncBuiltinESMExports(); });
+  const engineAnswers = { quota: rpc, signedOut, noService: { status: 404 } };
+  const runningAnswers = { quota: rpc, noService: { status: 404 },
+    signedOut: { status: 401, payload: { code: 'unauthenticated' } } };
+
+  /** One whole read; `known`: agy's version check is remembered. */
+  async function read({ turn, known }, { agy, engine, running, cleanupMs }) {
+    now = 0;
+    let idle, opened;
+    const stopped = error => { spend(cleanupMs); throw error; };
+    const within = (ms, limit) => {
+      spend(Math.min(ms, limit));
+      return ms <= limit;
+    };
+    const outcome = await readAntigravityQuota({
+      environment, platform, turn, agyVersion: known ? agyVersionOf(binary) : null,
+      binary: agy && binary, desktop: engine && desktop,
+      discoverImpl: () => new Promise(resolve => {
+        scanned = () => resolve(running ? [{ pid: '7', token: 'running-token', ports: [1111] }] : []);
+        // Everything else here is a microtask, so by now the read waits for nothing but the scan.
+        idle = setImmediate(() => { now = Math.max(now, scanMs); scanned(); });
+      }),
+      commandImpl: async (_, args, { timeoutMs }) => {
+        if (args[0] === '--version') { spend(500); return output('1.5.13'); }
+        if (!within(agy.ms, timeoutMs)) stopped(new TimedOut());
+        if (agy.says === 'signedOut') stopped(new LoginRequired());
+        return agy.says === 'error' ? output('', 1) : output(JSON.stringify(usage));
+      },
+      // Asks as `withAntigravitySession` does: once the port is open, then 0.3 s to 2 s apart.
+      sessionImpl: async (_, callback, { timeoutMs }) => {
+        const end = now + timeoutMs;
+        within(engine.ms, timeoutMs);
+        opened = now;
+        for (let wait = 300; now < end; wait = Math.min(2000, wait * 2)) {
+          let meters;
+          try { meters = await callback({ port: 1235, timeoutMs: Math.min(2000, end - now) }); } catch (error) { stopped(error); }
+          if (meters) return meters;
+          spend(Math.min(wait, end - now));
+        }
+        return stopped(new TimedOut());
+      },
+      requestImpl: async ({ port, scheme, timeoutMs }) => {
+        if (port === 1235) {
+          if (now - opened < engine.signedOutFor) return signedOut;
+          if (!within(engine.takes ?? 0, timeoutMs)) throw new TimedOut();
+          return engineAnswers[engine.says];
+        }
+        // An HTTP port, the last way it is asked: no later request can notice that time ran out.
+        if (scheme === 'https') throw new Error('wrong version number');
+        if (!within(running.ms, timeoutMs)) throw new TimedOut();
+        return runningAnswers[running.says];
+      },
+    });
+    clearImmediate(idle);
+    return { status: outcome.result.status, turn: outcome.turn, known: Boolean(outcome.agyVersion), elapsed: now };
+  }
+
+  /** Could one of the two alone answer in a whole read? */
+  function able({ agy, engine, running }) {
+    const budget = 20000 - cleanupAllowanceMs(platform);
+    if (agy?.says === 'quota' && agy.ms <= budget) return true;
+    if (running?.says === 'quota' && running.ms <= 4000) return true;
+    if (engine?.says !== 'quota' || running?.says === 'signedOut') return false;
+    const asked = [0, 300, 900, 2100, 4100].find(ms => ms >= (engine.signedOutFor ?? 0));
+    return scanMs + Math.min(running?.ms ?? 0, 4000) + engine.ms + asked + (engine.takes ?? 0) <= budget;
+  }
+  return { read, able };
+}
+
+test('numbers come within three calls and then keep coming, whenever agy or the desktop alone could give them', async t => {
+  const quota = (ms, more) => ({ ms, says: 'quota', ...more });
+  const silent = quota(Infinity);
+  const named = (list, name, value) => Object.fromEntries(list.map(ms => [`${name} ${ms}`, value(ms)]));
+  const agys = { missing: undefined, hangs: silent, ...named([5000, 9000, 14000, 16000], 'answers after', quota),
+    ...named([100, 9000, 14000], 'asks for sign-in after', ms => ({ ms, says: 'signedOut' })),
+    ...named([300, 9000], 'fails after', ms => ({ ms, says: 'error' })) };
+  const good = named([1000, 4000, 8000, 12000], 'ready after', quota);
+  const useless = { hangs: silent, 'signed out': { ms: 700, says: 'signedOut' }, 'answers 404': { ms: 700, says: 'noService' } };
+  const engines = { ...good, ...useless,
+    ...named([500, 4000], 'signed out for 2 s, ready after', ms => quota(ms, { signedOutFor: 2000 })),
+    'signed out for 2 s, ready after 1000, slow to answer': quota(1000, { signedOutFor: 2000, takes: 1900 }) };
+  const services = { ...named([200, 2100, 3100, 3900], 'answers after', quota), hangs: silent,
+    'has no quota': { ms: 100, says: 'noService' }, 'is signed out': { ms: 100, says: 'signedOut' } };
+  const desktops = [['none', {}], ...Object.entries(engines).map(([name, engine]) => [`engine ${name}`, { engine }])];
+  for (const [name, running] of Object.entries(services)) {
+    // Installed where we do not look: no engine to start.
+    desktops.push([`open ${name}, installed elsewhere`, { running }]);
+    // Where the open one gives no numbers, an engine still can.
+    const others = running.says === 'quota' && running.ms < Infinity ? useless : { ...useless, ...good };
+    for (const [other, engine] of Object.entries(others)) desktops.push([`open ${name}, engine ${other}`, { running, engine }]);
+  }
+  // A first call, and whatever an earlier state of this machine can have left.
+  const starts = [{ turn: null, timed: false, known: false }, ...[[null, false], ['agy', false], ['desktop', false], ['desktop', true]]
+    .map(([turn, timed]) => ({ turn, timed, known: true }))];
+  const minute = 60_000;
+  for (const [platform, fastMs] of [['darwin', 150], ['win32', 300]]) {
+    await t.test(platform, async t => {
+      const machine = simulation(t, platform);
+      const call = recorder(t);
+      const wrong = [];
+      for (const [agyName, agy] of Object.entries(agys)) {
+        for (const [desktopName, desktop] of desktops) {
+          const able = machine.able({ agy, ...desktop });
+          for (const cleanupMs of [fastMs, cleanupAllowanceMs(platform)]) {
+            // A read depends on nothing but what it is asked, so each is made once and then followed.
+            const reads = new Map();
+            for (const gap of [15 * minute, 25 * 60 * minute]) {
+              for (const start of starts) {
+                const label = `agy ${agyName}; desktop ${desktopName}; cleanup ${cleanupMs}; every ${gap / minute} min; from ${JSON.stringify(start)}`;
+                const calls = [];
+                for (let record = start; calls.length < 9;) {
+                  const { asked } = await call(record, gap, Boolean(agy));
+                  const key = `${asked.turn} ${asked.known}`;
+                  if (!reads.has(key)) reads.set(key, await machine.read(asked, { agy, ...desktop, cleanupMs }));
+                  const read = reads.get(key);
+                  assert.ok(read.elapsed <= 20000, `${label}: ${read.elapsed} ms`);
+                  calls.push(read.status);
+                  record = (await call(record, gap, Boolean(agy), read)).next;
+                }
+                if (!able) continue;
+                const shown = calls.map(status => ({ ok: '+', unauthorized: '!' }[status] ?? '-')).join('');
+                // The desktop's turn ends after a day: once a day a call may start over with agy.
+                const kept = gap < 24 * 60 * minute ? /^[^+]{0,2}[+]+$/ : /^[^+]{0,2}([+]+[^+]?)+$/;
+                // Only an open desktop that itself says so may have the last word on the sign-in.
+                if (!kept.test(shown) || (shown.includes('!') && desktop.running?.says !== 'signedOut')) wrong.push(`${label}: ${shown}`);
+              }
+            }
+          }
+        }
+      }
+      assert.deepEqual(wrong, []);
+    });
   }
 });
 
-test('a desktop engine that got no time goes first in the next round, whatever agy does (#292)', async t => {
-  // One launch per round, in the rounds the backoff allows anyway.
-  const turns = { agy: [0, 15, 75, 195], engine: [5, 35, 135] };
-
-  // An agy that fails late is not a timeout, so nothing retires it.
-  const failing = rounds(t);
-  Object.assign(failing, { usageMs: 15000, fails: true });
-  assert.deepEqual(await failing.poll(0, 195), turns);
-
-  // An agy that is used between the rounds gets out of its block every time.
-  const used = rounds(t);
-  const started = { agy: [], engine: [] };
-  for (let minutes = 0; minutes <= 195; minutes += 5) {
-    used.use('cli');
-    const { agy, engine } = await used.poll(minutes, minutes);
-    started.agy.push(...agy);
-    started.engine.push(...engine);
-  }
-  assert.deepEqual(started, turns);
-
-  // The desktop's turn is over once it was started, also when it answers.
-  const working = rounds(t);
-  Object.assign(working, { usageMs: 15000, fails: true, engine: rpc });
-  assert.equal((await working.fetch(0)).status, 'retryable_error');
-  const read = await working.fetch(5);
-  assert.deepEqual([working.calls, read.status, read.source], [['engine'], 'ok', 'live']);
-  working.use('desktop');
-  Object.assign(working, { usageMs: 9000, fails: false });
-  assert.equal((await working.fetch(10)).status, 'ok');
-  assert.deepEqual(working.calls, ['agy']);
+test('a question the engine had no time to answer is no answer, whatever it said before', async t => {
+  // Signed out for 5 s, which counts; then it has loaded the sign-in, but this answer is cut short.
+  const { status, turn } = await simulation(t, 'win32').read({ turn: null, known: true }, { cleanupMs: 300,
+    agy: { ms: 9000, says: 'error' }, engine: { ms: 700, says: 'quota', signedOutFor: 5000, takes: 1900 } });
+  assert.deepEqual([status, turn], ['retryable_error', 'desktop']);
 });
 
-test('a desktop engine that agy left too little time goes first in the next round too (#292)', async t => {
-  // The engine starts with 3.9 s of its 5 s, needs 4 s, and agy's failure retires nothing.
-  const r = rounds(t);
-  Object.assign(r, { usageMs: 13000, fails: true, engine: rpc, engineMs: 4000 });
-  assert.equal((await r.fetch(0)).status, 'retryable_error');
-  assert.deepEqual(r.calls, ['agy', 'engine']);
-  const read = await r.fetch(5);
-  assert.deepEqual([r.calls, read.status, read.source], [['engine'], 'ok', 'live']);
-  // An engine that fails with its full share is owed nothing: agy is asked again.
-  r.use('desktop');
-  Object.assign(r, { engine: { status: 503 } });
-  await r.fetch(10);
-  assert.deepEqual(r.calls, ['agy', 'engine']);
-  await r.fetch(15);
-  assert.deepEqual(r.calls, ['engine']);
-  Object.assign(r, { usageMs: 9000, fails: false });
-  assert.equal((await r.fetch(25)).status, 'ok');
+test('a local request that is cut short says so, unlike one that is refused', async t => {
+  const silent = createServer(() => {});
+  await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve));
+  const { port } = silent.address();
+  t.after(() => silent.close());
+  const ask = () => requestAntigravityQuota({ port, token: 'token', scheme: 'http', timeoutMs: 50 });
+  await assert.rejects(ask(), TimedOut);
+  silent.closeAllConnections();
+  await new Promise(resolve => silent.close(resolve));
+  await assert.rejects(ask(), error => !(error instanceof TimedOut));
+});
+
+test('an agy that keeps running out of time is asked again, and the first good answer is shown (#292)', async t => {
+  const recovers = async (r, calls) => {
+    const result = await r.fetch();
+    assert.deepEqual([r.calls, result.status, result.source, result.meters], [calls, 'ok', 'live', usageMeters]);
+  };
+  // Without a desktop every call is agy's, also after more than three timeouts.
+  const alone = rounds(t, { desktop: false });
+  assert.deepEqual(await alone.started(4), Array(4).fill(['agy']));
+  alone.set({ usageMs: 14000 });
+  await recovers(alone, ['agy']);
+
+  // With an installed desktop that is signed out: agy still has its time after the desktop's turn.
+  const signedOutDesktop = rounds(t).set({ engine: signedOut });
+  assert.deepEqual(await signedOutDesktop.started(5),
+    [['agy'], ['engine', 'agy'], ['agy'], ['engine', 'agy'], ['agy']]);
+  signedOutDesktop.set({ usageMs: 9400 });
+  await recovers(signedOutDesktop, ['engine', 'agy']);
+  await recovers(signedOutDesktop, ['agy']);
+
+  // With one that fails for as long as it is asked: the two take turns.
+  const failingDesktop = rounds(t);
+  assert.deepEqual(await failingDesktop.started(5), [['agy'], ['engine'], ['agy'], ['engine'], ['agy']]);
+  failingDesktop.set({ usageMs: 14000 });
+  assert.deepEqual(await failingDesktop.started(1), [['engine']]);
+  await recovers(failingDesktop, ['agy']);
+});
+
+test('while the desktop answers, an agy that ran out of time is not waited for again (#292)', async t => {
+  const r = rounds(t).set({ engine: rpc });
+  assert.equal((await r.fetch()).status, 'retryable_error');
+  assert.deepEqual(r.calls, ['agy']);
+  for (let call = 0; call < 5; call += 1) {
+    const result = await r.fetch();
+    assert.deepEqual([r.calls, result.status, result.source], [['engine'], 'ok', 'live']);
+  }
+  // Once it cannot answer, agy is asked in the same call and is first again.
+  r.set({ engine: signedOut, usageMs: 5000 });
+  const result = await r.fetch();
+  assert.deepEqual([r.calls, result.status, result.source], [['engine', 'agy'], 'ok', 'live']);
+  assert.deepEqual(await r.started(1), [['agy']]);
+
+  // So is a new agy: here an update replaced the one that ran out of time.
+  r.set({ engine: rpc, usageMs: Infinity });
+  assert.deepEqual(await r.started(2), [['agy'], ['engine']]);
+  const replaced = join(r.home, 'agy-copy');
+  copyFileSync(process.execPath, replaced);
+  chmodSync(replaced, 0o755);
+  r.set({ usageMs: 5000 });
+  assert.equal((await r.fetch({ ANTIGRAVITY_CLI_PATH: replaced })).status, 'ok');
   assert.deepEqual(r.calls, ['agy']);
 });
 
-test('a late agy sign-in answer is not hidden by a desktop that never started (#292)', async t => {
-  for (const [store, next] of [['cli', 'agy'], ['desktop', 'engine']]) {
-    const r = rounds(t);
-    r.usageMs = 9000;
-    assert.equal((await r.fetch(0)).status, 'ok');
-    r.use('desktop');
-    Object.assign(r, { usageMs: 15000, login: true });
-    const result = await r.fetch(5);
-    assert.deepEqual([r.calls, result.status, result.meters], [['agy'], 'unauthorized', []]);
-    // Asked again only after use: agy when agy was used (it has an account again), else the desktop.
-    assert.deepEqual(await r.poll(10, 60), { agy: [], engine: [] });
-    Object.assign(r, { usageMs: 9000, login: false, engine: rpc });
-    r.use(store, 'later.db');
-    assert.equal((await r.fetch(65)).status, 'ok');
-    assert.deepEqual(r.calls, [next]);
+test('the desktop keeps the turn for a day at most, then the official agy goes first again', async t => {
+  const day = 24 * 60;
+  const live = async (r, calls) => {
+    const { status, source } = await r.fetch();
+    assert.deepEqual([r.calls, status, source], [calls, 'ok', 'live']);
+  };
+  // One outage: agy fails at once, the engine until its time is up. Then both work again. The turn
+  // the desktop is only handed waits for its first answer, however long.
+  const outage = async () => {
+    const r = rounds(t).set({ usageMs: 1000, engine: rpc });
+    await live(r, ['agy']);
+    r.set({ fails: true, engine: { status: 503 } });
+    await r.fetch();
+    r.set({ fails: false, engine: rpc });
+    r.wait(3 * day);
+    await live(r, ['engine']);
+    return r;
+  };
+  const r = await outage();
+  // The day began with the first answer, and the later ones do not renew it.
+  r.wait(day / 2);
+  await live(r, ['engine']);
+  r.wait(day / 2 - 3);
+  await live(r, ['engine']);
+  await live(r, ['agy']);
+  r.wait(3 * day);
+  for (let call = 0; call < 3; call += 1) await live(r, ['agy']);
+  assert.equal(loadAntigravityState(r.statePath).turnSince, null);
+
+  // A clock set back does not keep it longer.
+  const back = await outage();
+  back.wait(-60);
+  await live(back, ['agy']);
+
+  // agy's own turn does not end: it may need all the time there is every time.
+  const slow = rounds(t).set({ engine: signedOut });
+  await slow.started(2);
+  slow.set({ usageMs: 14000 });
+  for (let call = 0; call < 3; call += 1) {
+    await live(slow, ['agy']);
+    assert.equal(loadAntigravityState(slow.statePath).turn, 'agy');
+    slow.wait(2 * day);
   }
+});
+
+test('an agy that never answers costs one failed read a day while the desktop works', async t => {
+  const r = rounds(t).set({ engine: rpc });
+  const failed = [];
+  // Every 10 minutes for three days.
+  for (let minute = 0; minute < 3 * 24 * 60; minute += 10) {
+    const { source, status } = await r.fetch();
+    if (status !== 'ok' || source !== 'live') failed.push(minute);
+    r.wait(9);
+  }
+  // Each day begins with the answer after the failed read.
+  assert.deepEqual(failed, [0, 10 + 24 * 60, 2 * (10 + 24 * 60)]);
+});
+
+test('signing in to agy is enough: the next call shows its numbers, with or without a desktop', async t => {
+  for (const [desktop, asked] of [[true, ['agy', 'engine']], [false, ['agy']]]) {
+    const r = rounds(t, { desktop }).set({ login: true, usageMs: 1000, engine: signedOut });
+    for (let call = 0; call < 4; call += 1) {
+      const result = await r.fetch();
+      assert.deepEqual([r.calls, result.status, result.meters], [asked, 'unauthorized', []]);
+    }
+    r.set({ login: false });
+    const result = await r.fetch();
+    assert.deepEqual([r.calls, result.status, result.meters], [['agy'], 'ok', usageMeters]);
+  }
+});
+
+test('a desktop engine that got no time goes first in the next call, whatever agy does (#292)', async t => {
+  // An agy that fails late, or says late that it needs a sign-in, leaves the engine no time either.
+  // Neither says that the user has to sign in: the engine was not asked.
+  for (const trouble of [{ fails: true }, { login: true }]) {
+    const r = rounds(t).set({ usageMs: 1000, engine: rpc });
+    await r.fetch();
+    r.set({ usageMs: 15000, ...trouble });
+    const kept = await r.fetch();
+    assert.deepEqual([r.calls, kept.status, kept.source, kept.meters.length], [['agy'], 'ok', 'cache', 1]);
+    const read = await r.fetch();
+    assert.deepEqual([r.calls, read.status, read.source], [['engine'], 'ok', 'live']);
+    // Its turn is over once it was started and could not answer.
+    r.set({ engine: { status: 503 } });
+    assert.deepEqual(await r.started(4), [['engine'], ['agy'], ['engine'], ['agy']]);
+  }
+});
+
+test('a desktop engine that agy left too little time goes first in the next call too (#292)', async t => {
+  // The engine starts with 3.9 s of its 5 s, needs 4 s, and agy only failed.
+  const r = rounds(t).set({ usageMs: 13000, fails: true, engine: rpc, engineMs: 4000 });
+  assert.equal((await r.fetch()).status, 'retryable_error');
+  assert.deepEqual(r.calls, ['agy', 'engine']);
+  const read = await r.fetch();
+  assert.deepEqual([r.calls, read.status, read.source], [['engine'], 'ok', 'live']);
+  // So does one that ran out of time with its full share; then it is agy's turn again.
+  const full = rounds(t).set({ usageMs: 1000, fails: true });
+  assert.deepEqual(await full.started(4), [['agy', 'engine'], ['engine'], ['agy', 'engine'], ['engine']]);
 });
 
 test('a signed-out desktop takes nothing away from an agy that only failed or hung (#296)', async t => {
-  // One failed /usage: the last numbers stay, and agy is asked again without any use.
-  const failing = Object.assign(rounds(t), { engine: signedOut, usageMs: 1000 });
-  assert.equal((await failing.fetch(0)).status, 'ok');
-  failing.use('desktop');
-  failing.fails = true;
-  const kept = await failing.fetch(5);
+  // One failed /usage: the last numbers stay, and agy is first again.
+  const failing = rounds(t).set({ engine: signedOut, usageMs: 1000 });
+  assert.equal((await failing.fetch()).status, 'ok');
+  failing.set({ fails: true });
+  const kept = await failing.fetch();
   assert.deepEqual(failing.calls, ['agy', 'engine']);
   // The 5-hour window of the sample is over by now.
   assert.deepEqual([kept.status, kept.source, kept.meters.map(meter => meter.id)], ['ok', 'cache', ['gemini-weekly']]);
-  failing.fails = false;
-  const recovered = await failing.fetch(10);
+  failing.set({ fails: false });
+  const recovered = await failing.fetch();
   assert.deepEqual([failing.calls, recovered.status, recovered.source], [['agy'], 'ok', 'live']);
 
-  // A late failure leaves the engine 3.9 s of its 5 s: it answered, so it is owed no turn.
-  const late = Object.assign(rounds(t), { engine: signedOut, usageMs: 13000, fails: true });
-  for (const minutes of [0, 5]) {
-    assert.equal((await late.fetch(minutes)).status, 'retryable_error');
-    assert.deepEqual(late.calls, ['agy', 'engine']);
+  // A late failure leaves the engine 3.9 s, too short to be sure: it may only be starting up.
+  const late = rounds(t).set({ engine: signedOut, usageMs: 13000, fails: true });
+  assert.deepEqual(await late.started(2), [['agy', 'engine'], ['engine', 'agy']]);
+
+  // A hang, in the usual order and after the desktop's turn: never a sign-in problem.
+  const hanging = rounds(t).set({ engine: signedOut });
+  for (const calls of [['agy'], ['engine', 'agy'], ['agy']]) {
+    assert.equal((await hanging.fetch()).status, 'retryable_error');
+    assert.deepEqual(hanging.calls, calls);
   }
-
-  // A hang: the desktop has its turn, then agy its usual retries.
-  const hanging = Object.assign(rounds(t), { engine: signedOut });
-  assert.deepEqual(await hanging.poll(0, 5), { agy: [0], engine: [5] });
-  assert.equal((await hanging.fetch(6)).status, 'retryable_error');
-  assert.deepEqual(await hanging.poll(10, 70), { agy: [15], engine: [35] });
-  hanging.usageMs = 14000;
-  const answered = await hanging.fetch(75);
-  assert.deepEqual([hanging.calls, answered.status, answered.source], [['agy'], 'ok', 'live']);
+  // It is one once agy asks for it too.
+  hanging.set({ login: true, usageMs: 1000 });
+  assert.equal((await hanging.fetch()).status, 'unauthorized');
+  assert.deepEqual(hanging.calls, ['engine', 'agy']);
 });
 
-test('agy and the desktop both signed out ask for sign-in, also when agy said so earlier (#296)', async t => {
-  const r = Object.assign(rounds(t), { engine: signedOut, usageMs: 1000, login: true });
-  const first = await r.fetch(0);
-  assert.deepEqual([r.calls, first.status, first.meters], [['agy', 'engine'], 'unauthorized', []]);
-  assert.deepEqual(await r.poll(5, 60), { agy: [], engine: [] });
-  r.use('desktop');
-  const later = await r.fetch(65);
-  assert.deepEqual([r.calls, later.status], [['engine'], 'unauthorized']);
-});
-
-test('a desktop that cannot be asked gives its turn back to agy (#292)', async t => {
+test('a desktop that cannot be asked gives its turn back to agy at once (#292)', async t => {
   // No engine starts without a readable version, and here no desktop is running. Either agy timed
-  // out and waits for the desktop's turn, or it failed late and the engine is owed a turn.
+  // out, or it failed late; the engine is owed a turn after both.
   for (const first of [{ usageMs: Infinity }, { usageMs: 15000, fails: true }]) {
-    const r = Object.assign(rounds(t), first);
-    assert.equal((await r.fetch(0)).status, 'retryable_error');
-    rmSync(r.packageJson);
-    assert.equal((await r.fetch(5)).status, 'retryable_error');
-    assert.deepEqual(r.calls, []);
-    Object.assign(r, { usageMs: 9000, fails: false });
-    assert.equal((await r.fetch(10)).status, 'ok');
+    const r = rounds(t).set(first);
+    assert.equal((await r.fetch()).status, 'retryable_error');
+    rmSync(r.manifest);
+    r.set({ usageMs: 9000, fails: false });
+    assert.equal((await r.fetch()).status, 'ok');
     assert.deepEqual(r.calls, ['agy']);
   }
 });
 
-test('a machine an earlier release left without agy after a timeout recovers by itself (#292)', async t => {
-  const r = rounds(t);
-  r.usageMs = 9400;
-  const { cli, all } = antigravityActivity(r.home);
+test('a record of an earlier release loads, and nothing in it holds a read back', async t => {
   const stat = statSync(process.execPath);
-  const record = { version: 1, reading: null, seen: all, attemptAt: r.at(0).toISOString(), failures: 6, failure: 'retryable',
-    agyVersion: null,
-    agyLoginBlocked: { cli, binary: `${process.execPath}\0${stat.size}\0${stat.mtimeMs}`, reason: 'hang' } };
-  mkdirSync(dirname(r.statePath), { recursive: true });
-  writeFileSync(r.statePath, JSON.stringify(record));
-  assert.equal((await r.fetch(59)).status, 'retryable_error');
-  assert.deepEqual(r.calls, [], 'the hour of backoff still counts');
-  assert.equal((await r.fetch(60)).status, 'ok');
-  assert.deepEqual(r.calls, ['agy']);
-
-  // The desktop has been answering for it since: agy stays retired.
-  writeFileSync(r.statePath, JSON.stringify({ ...record, failures: 0, failure: null }));
-  r.engine = rpc;
-  assert.equal((await r.fetch(120)).status, 'ok');
-  assert.deepEqual(r.calls, ['engine']);
+  const binary = `${process.execPath}\0${stat.size}\0${stat.mtimeMs}`;
+  const hash = 'a'.repeat(64);
+  for (const agyLoginBlocked of [null, { cli: hash, binary, reason: 'login' }, { cli: hash, binary, reason: 'hang' },
+    { cli: hash, binary, reason: 'hang', hangs: 3, retry: true }]) {
+    for (const failure of [null, 'retryable', 'unauthorized']) {
+      const r = rounds(t);
+      const reading = { readAt: r.at(0).toISOString(), meters: r.reading().meters, seen: hash };
+      const agyVersion = { binary, supported: true, dataDirFlag: false };
+      mkdirSync(dirname(r.statePath), { recursive: true });
+      writeFileSync(r.statePath, JSON.stringify({ version: 1, reading: failure === 'unauthorized' ? null : reading,
+        seen: hash, attemptAt: r.at(0.9).toISOString(), failures: failure ? 6 : 0, failure, agyVersion, agyLoginBlocked,
+        desktopFirst: true }));
+      assert.deepEqual(loadAntigravityState(r.statePath), { agyVersion, turn: null, turnSince: null, failedPoll: null,
+        reading: failure === 'unauthorized' ? null : { readAt: reading.readAt, meters: reading.meters } });
+      r.set({ usageMs: 9400 });
+      assert.equal((await r.fetch()).source, 'live');
+      assert.deepEqual(r.calls, ['agy']);
+      assert.deepEqual(Object.keys(JSON.parse(readFileSync(r.statePath, 'utf8'))).sort(),
+        ['agyVersion', 'failedPoll', 'reading', 'turn', 'turnSince', 'version']);
+    }
+  }
 });
 
-test('the egress check runs only when Google would be asked, and a pause records no attempt', async t => {
+test('an egress pause starts nothing, records nothing, and is checked before every read', async t => {
   const m = machine(t);
-  const checks = [];
-  const pause = { message: 'Paused', pauseReason: 'egressRegionUnsupported', region: 'CN' };
-  let paused = pause;
-  const egressGate = async () => { checks.push(paused); return paused; };
+  let checks = 0;
+  let paused = { message: 'Paused', pauseReason: 'egressRegionUnsupported', region: 'CN' };
+  const egressGate = async () => { checks += 1; return paused; };
   const first = await m.fetch(m.at(0), { egressGate });
-  assert.equal(first.status, 'unsupported');
+  assert.deepEqual([first.status, first.pauseReason, first.egressRegion], ['unsupported', 'egressRegionUnsupported', 'CN']);
   assert.equal(m.reads.length, 0);
   assert.equal(existsSync(m.statePath), false);
   paused = null;
-  assert.equal((await m.fetch(m.at(1), { egressGate })).status, 'ok');
-  assert.equal(m.reads.length, 1);
-  await m.fetch(m.at(2), { egressGate });
-  assert.equal(checks.length, 2, 'an answer from the record checks nothing');
+  for (const minutes of [1, 2]) assert.equal((await m.fetch(m.at(minutes), { egressGate })).status, 'ok');
+  assert.deepEqual([checks, m.reads.length], [3, 2]);
 });
 
-test('nothing is asked when the attempt cannot be recorded', async t => {
+test('a record that cannot be written does not cost the reading', async t => {
   const m = machine(t);
   const file = join(m.home, 'not-a-directory');
   writeFileSync(file, '');
   const result = await m.fetch(m.at(0), { environment: { ...m.environment, VIBE_USAGE_QUOTA_CACHE_DIR: file } });
-  assert.equal(m.reads.length, 0);
-  assert.equal(result.status, 'retryable_error');
-  assert.equal(result.failureReason, 'programNoAnswer');
+  assert.deepEqual([m.reads.length, result.status, result.meters], [1, 'ok', m.reading().meters]);
 });
 
-test('a window that ended after use is omitted while the next read is waiting', async t => {
-  const m = machine(t);
-  m.answer(({ now }) => ({ result: quotaResult({ id: 'antigravity', status: 'ok', fetchedAt: now,
-    meters: [{ id: 'short', label: '5h', utilization: 25, resetsAt: m.at(1).toISOString() }] }) }));
-  await m.fetch(m.at(0));
-  m.use();
-  const result = await m.fetch(m.at(2));
-  assert.equal(result.status, 'no_data');
-  assert.equal(result.emptyReason, 'periodEnded');
-  assert.equal(m.reads.length, 1);
-});
-
-test('two processes at the same moment ask only once', async t => {
+test('two processes at the same moment both get their answer', async t => {
   const m = machine(t);
   m.answer(async options => { await delay(50); return { result: m.reading(options.now) }; });
-  const [one, two] = await Promise.all([m.fetch(m.at(0)), m.fetch(m.at(0))]);
-  assert.equal(m.reads.length, 1);
-  assert.deepEqual([one.status, two.status].sort(), ['no_data', 'ok']);
-  assert.equal([one, two].find(result => result.status === 'no_data').emptyReason, 'noLocalRecord');
-  // Also while the egress check keeps both waiting before the attempt is recorded.
-  m.use();
-  const egressGate = async () => { await delay(20); return null; };
-  await Promise.all([m.fetch(m.at(10), { egressGate }), m.fetch(m.at(10), { egressGate })]);
-  assert.equal(m.reads.length, 2);
+  const results = await Promise.all([m.fetch(m.at(0)), m.fetch(m.at(0))]);
+  assert.deepEqual(results.map(result => [result.status, result.source]), [['ok', 'live'], ['ok', 'live']]);
+  assert.deepEqual(loadAntigravityState(m.statePath).reading.meters, m.reading().meters);
 });
 
-test('a clock set back, a corrupt record or a missing installation do not block or fake a read', async t => {
-  const m = machine(t);
-  await m.fetch(m.at(60));
-  m.use();
-  await m.fetch(m.at(0));
-  assert.equal(m.reads.length, 2);
-  for (const content of ['{', '[]', JSON.stringify({ version: 99, attemptAt: m.at(0).toISOString() }),
-    JSON.stringify({ version: 1, reading: { readAt: 'never', meters: [] }, failures: -3, failure: 'odd' })]) {
-    writeFileSync(m.statePath, content);
-    await m.fetch(m.at(1));
+test('a failed read that finishes last never brings back what the record held when it started', async t => {
+  for (const [between, expected] of [['unauthorized', ['retryable_error', []]], ['ok', ['ok', [88]]]]) {
+    const m = machine(t);
+    await m.fetch(m.at(0));
+    let finish;
+    m.answer(() => new Promise(resolve => { finish = resolve; }));
+    const slow = m.fetch(m.at(1));
+    await delay(0);
+    // Another call starts later and is done first: signed out, or another account's numbers.
+    m.answer(({ now }) => ({ result: quotaResult({ id: 'antigravity', status: between, fetchedAt: now,
+      meters: between === 'ok' ? [{ ...m.reading().meters[1], utilization: 88 }] : [] }) }));
+    await m.fetch(m.at(2));
+    const held = readFileSync(m.statePath, 'utf8');
+    finish({ result: quotaResult({ id: 'antigravity', status: 'retryable_error', fetchedAt: m.at(1),
+      failureReason: 'programNoAnswer' }) });
+    const result = await slow;
+    assert.deepEqual([result.status, result.meters.map(meter => meter.utilization)], expected);
+    assert.equal(result.failureReason, 'programNoAnswer');
+    if (between === 'ok') assert.equal(result.dataAsOf, m.at(2).toISOString());
+    assert.equal(readFileSync(m.statePath, 'utf8'), held);
   }
-  assert.equal(m.reads.length, 6);
+});
+
+test('a corrupt record is a first run, and a missing installation asks nothing', async t => {
+  const m = machine(t);
+  m.breaks();
+  for (const content of ['{', '[]', JSON.stringify({ version: 99, reading: { readAt: m.at(0).toISOString(), meters: m.reading().meters } }),
+    JSON.stringify({ version: 1, reading: { readAt: 'never', meters: [] }, turn: 'yes', turnSince: 'never', agyVersion: {}, failedPoll: { at: 'never', status: 'ok' } }),
+    JSON.stringify({ version: 1, reading: { readAt: m.at(0).toISOString(), meters: [{ id: 'gemini-5h' }] } })]) {
+    mkdirSync(dirname(m.statePath), { recursive: true });
+    writeFileSync(m.statePath, content);
+    assert.deepEqual(loadAntigravityState(m.statePath), { reading: null, agyVersion: null, turn: null, turnSince: null, failedPoll: null });
+    const reads = m.reads.length;
+    assert.equal((await m.fetch(m.at(1))).status, 'retryable_error');
+    assert.equal(m.reads.length, reads + 1);
+  }
+  const reads = m.reads.length;
   const missing = await m.fetch(m.at(2), { environment: { PATH: '', VIBE_USAGE_QUOTA_CACHE_DIR: join(m.home, 'other') } });
   assert.equal(missing.status, 'missing_credentials');
+  assert.equal(m.reads.length, reads);
   assert.equal(existsSync(join(m.home, 'other')), false);
 });
 
-test('the registry passes the reading through without its own cache', async t => {
+test('the registry passes every answer through and never brings a reading back from its own cache', async t => {
   const m = machine(t);
-  const options = { environment: m.environment, home: m.home, platform: 'linux', now: m.at(0),
-    egressPause: async () => null, readImpl: async ({ now }) => ({ result: m.reading(now) }) };
-  const { products: [result] } = await fetchQuotaProducts(['antigravity'], options);
-  assert.equal(result.status, 'ok');
-  assert.equal(result.cacheScope, undefined);
+  const fetch = async minutes => (await fetchQuotaProducts(['antigravity'], { environment: m.environment, home: m.home,
+    platform: 'linux', now: m.at(minutes), egressPause: async () => null,
+    readImpl: async ({ now }) => ({ result: quotaResult({ id: 'antigravity', status: statuses.shift(), fetchedAt: now,
+      meters: minutes ? [] : m.reading().meters }) }) })).products[0];
+  const statuses = ['ok', 'unauthorized', 'retryable_error'];
+  const result = await fetch(0);
+  assert.deepEqual([result.status, result.meters, result.cacheScope], ['ok', m.reading().meters, undefined]);
+  // Signed out, then a failure: the first account's numbers are gone.
+  for (const [minutes, status] of [[1, 'unauthorized'], [2, 'retryable_error']]) {
+    const { status: shown, meters } = await fetch(minutes);
+    assert.deepEqual([shown, meters], [status, []]);
+  }
   assert.equal(existsSync(join(m.home, 'quota', 'quota-cache.json')), false);
   assert.ok(existsSync(m.statePath));
 });
@@ -1181,9 +1253,8 @@ test('the registry passes the reading through without its own cache', async t =>
 test('the registry isolates a thrown provider error and returns only its fixed reason', async t => {
   const m = machine(t);
   const { products: [failed, grok] } = await fetchQuotaProducts(['antigravity', 'grok'], {
-    environment: m.environment, home: m.home, platform: 'linux', now: m.at(0),
-    activityImpl: () => { throw new Error('private vendor details'); },
-    egressPause: () => assert.fail('unexpected check'),
+    environment: m.environment, home: m.home, platform: 'linux', now: m.at(0), egressPause: async () => null,
+    readImpl: () => { throw new Error('private vendor details'); },
   });
   assert.equal(failed.status, 'retryable_error');
   assert.equal(failed.failureReason, 'internalError');
@@ -1591,6 +1662,16 @@ for (const mode of ['old', 'old-plural']) {
     });
 }
 
+test('no time left to ask an agy again that refused --gemini_dir counts as out of time', async t => {
+  let elapsed = 0;
+  fakeClock(t, () => elapsed);
+  const { calls, result, turn } = await install(t, { platform: 'darwin', desktop: false })({
+    command: { ...output('', 2, 'flag provided but not defined: -gemini_dir'), isolated: true },
+    onAttempt(name) { if (name === 'usage') elapsed += 16000; },
+  });
+  assert.deepEqual([calls, result.status, turn], [['version', 'usage'], 'retryable_error', 'agy']);
+});
+
 test('only an unknown-flag error that names gemini_dir itself counts as a refusal', () => {
   const refused = stderr => rejectsDataDirFlag({ code: 2, stderr });
   for (const text of ['flag provided but not defined: -gemini_dir', 'flags provided but not defined: -gemini_dir',
@@ -1756,7 +1837,7 @@ test('the engine is asked over the protocol its log reports, however the line ar
   }));
 });
 
-test('a desktop engine that opens only an HTTP port is read, and its last answer tells a missing sign-in (#296)', async t => {
+test('a desktop engine that opens only an HTTP port is read, and what it keeps answering tells a missing sign-in (#296)', async t => {
   const engine = `const [answers, ...args] = process.argv.slice(1);
     const queue = JSON.parse(answers);
     const server = require('node:http').createServer((request, response) => {
@@ -1776,14 +1857,14 @@ test('a desktop engine that opens only an HTTP port is read, and its last answer
     [[signedOut], 'unauthorized'],
     [[otherError], 'retryable_error'],
     [[signedOut, otherError], 'retryable_error'],
-    // Time runs out on the fourth question: the answer before it still counts.
-    [[signedOut, signedOut, signedOut, null], 'unauthorized'],
+    // Cut short from the fourth question on: what it said while starting up is not its answer.
+    [[signedOut, signedOut, signedOut, null], 'retryable_error'],
   ].map(async ([answers, expected]) => {
     let questions = 0;
-    const { result, desktopOwed } = await readAntigravityQuota({
+    const { result, turn } = await readAntigravityQuota({
       environment, platform: 'win32', desktop, discoverImpl: async () => [],
       sessionImpl: (binary, callback, options) => withAntigravitySession(binary, callback, {
-        ...options, timeoutMs: 4000,
+        ...options, timeoutMs: 7000,
         spawnImpl: (_, args, spawnOptions) => spawn(process.execPath,
           ['-e', engine, '--', JSON.stringify(answers), ...args], spawnOptions),
       }),
@@ -1791,9 +1872,10 @@ test('a desktop engine that opens only an HTTP port is read, and its last answer
     });
     assert.equal(result.status, expected, JSON.stringify(answers));
     assert.deepEqual(result.meters.map(meter => meter.id), expected === 'ok' ? ['gemini-5h'] : []);
-    assert.equal(desktopOwed, false);
-    // Each question makes the engine ask Google: 0.3, 0.6, 1.2, then 2 s apart, so four fit into 4 s.
-    assert.ok(questions <= 4, `${questions} questions: ${JSON.stringify(answers)}`);
+    // Running out of time is the one failure that is not an answer.
+    assert.equal(turn, expected === 'retryable_error' ? 'desktop' : null);
+    // Each question makes the engine ask Google: 0.3, 0.6, 1.2, then 2 s apart, so six fit into 7 s.
+    assert.ok(questions <= 6, `${questions} questions: ${JSON.stringify(answers)}`);
   }));
 });
 
@@ -1839,7 +1921,7 @@ test('a locked temporary directory leaves the command result intact', async t =>
 });
 
 if (process.platform !== 'win32') {
-  test('the quota CLI asks agy once, answers from its record until agy is used again, and never opens a browser', t => {
+  test('the quota CLI asks agy on every call, signed in or not, and never opens a browser', t => {
     const cli = fileURLToPath(new URL('../bin/vibe-usage.js', import.meta.url));
     // A regression in the fake CLI path must never launch a system-wide Mac install or scan processes.
     const isolate = "data:text/javascript,Object.defineProperty(process,'platform',{value:'linux'})";
@@ -1870,9 +1952,6 @@ if (process.platform !== 'win32') {
       writeFileSync(join(system, 'open'), `#!/bin/sh\ntouch '${join(home, 'real-browser')}'\n`, { mode: 0o755 });
       const trace = join(home, 'calls');
       writeFileSync(trace, '');
-      const used = join(home, '.gemini', 'antigravity-cli', 'conversations');
-      mkdirSync(used, { recursive: true });
-      writeFileSync(join(used, 'earlier.db'), 'used before');
       const run = () => JSON.parse(execFileSync(process.execPath,
         ['--import', isolate, cli, 'quota', 'fetch', '--product', 'antigravity', '--json'], {
           timeout: 8000, env: { HOME: home, PATH: `${dirname(process.execPath)}${delimiter}${system}`,
@@ -1888,18 +1967,12 @@ if (process.platform !== 'win32') {
     assert.equal(first.schemaVersion, 1);
     assert.equal(first.products[0].status, 'ok');
     assert.equal(ok.calls(), 'version usage ');
+    // The version check is remembered; the quota is asked again at once.
     const again = ok.run().products[0];
     assert.equal(again.status, 'ok');
-    assert.equal(again.dataAsOf, first.products[0].dataAsOf);
-    assert.equal(ok.calls(), 'version usage ');
-    writeFileSync(join(ok.home, '.gemini', 'antigravity-cli', 'conversations', 'session.db'), 'used');
-    ok.run();
-    assert.equal(ok.calls(), 'version usage ', 'used, but within 5 minutes');
-    const record = JSON.parse(readFileSync(ok.record, 'utf8'));
-    record.attemptAt = new Date(Date.now() - 6 * 60_000).toISOString();
-    writeFileSync(ok.record, JSON.stringify(record));
-    assert.equal(ok.run().products[0].status, 'ok');
+    assert.ok(again.dataAsOf > first.products[0].dataAsOf);
     assert.equal(ok.calls(), 'version usage usage ');
+    assert.ok(existsSync(ok.record));
     assert.equal(existsSync(join(ok.home, '.vibe-usage', 'quota-cache.json')), false);
     assert.equal(existsSync(join(ok.home, '.gemini', 'antigravity')), false);
 
@@ -1907,7 +1980,7 @@ if (process.platform !== 'win32') {
       const signedOut = machineFor(mode);
       assert.equal(signedOut.run().products[0].status, 'unauthorized');
       assert.equal(signedOut.run().products[0].status, 'unauthorized');
-      assert.equal(signedOut.calls(), 'version usage ');
+      assert.equal(signedOut.calls(), 'version usage usage ');
       assert.equal(existsSync(join(signedOut.home, 'real-browser')), false);
     }
   });
