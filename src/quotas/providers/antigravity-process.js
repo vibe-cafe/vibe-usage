@@ -29,8 +29,8 @@ export class LoginRequired extends Error {}
  * browser launcher it finds on PATH (CodexBar #4441, verified with agy 1.3.3).
  * Stubs that only leave a mark go first on PATH for our child, and BROWSER
  * points at one; the caller stops agy as soon as the mark appears. A launcher
- * agy reaches without PATH is not covered (none is known): a signed-out agy is
- * asked on every read, so it would open a tab each time.
+ * agy reaches without PATH is not covered (none is known); it would open a tab
+ * on every read that asks a signed-out agy.
  */
 function installBrowserStubs(directory, env, platform) {
   const bin = join(directory, 'browser-stubs');

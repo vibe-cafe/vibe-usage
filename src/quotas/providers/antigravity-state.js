@@ -5,9 +5,11 @@ import { normalizeMeter } from '../schema.js';
 /**
  * What the Antigravity quota reader remembers between runs: the last good
  * reading (shown, marked as cached, when a read fails), agy's version check,
- * and whether the next read starts with the desktop. It never decides whether
- * to read: every call does (approved 2026-12-31). Never a credential, account,
- * or conversation content.
+ * and whose turn the next read is (`readAntigravityQuota`). It does not decide
+ * whether to read: every call does (approved 2026-12-31). The one exception is
+ * a Windows app before 0.7.9, which asks every minute: `reading` and, only for
+ * that app, `failedPoll` (when its last read failed, and how) answer it for 5
+ * minutes. Never a credential, account, or conversation content.
  */
 const VERSION = 1;
 
@@ -17,15 +19,16 @@ export function antigravityStatePath(environment = process.env, home) {
 }
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const FAILURES = new Set(['retryable_error', 'unauthorized']);
 const isDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 
 /**
  * A missing, unreadable or malformed file is a first run: every field is
  * checked on its own, and the fields earlier releases kept (conversation
- * fingerprint, attempts and backoff, agy's block) are dropped.
+ * fingerprint, attempts and backoff, agy's block, `desktopFirst`) are dropped.
  */
 export function loadAntigravityState(path) {
-  const state = { reading: null, agyVersion: null, desktopFirst: false };
+  const state = { reading: null, agyVersion: null, turn: null, failedPoll: null };
   let raw;
   try { raw = JSON.parse(readFileSync(path, 'utf8')); } catch { return state; }
   if (!isRecord(raw) || raw.version !== VERSION) return state;
@@ -40,7 +43,10 @@ export function loadAntigravityState(path) {
     state.agyVersion = { binary: raw.agyVersion.binary, supported: raw.agyVersion.supported,
       ...(raw.agyVersion.dataDirFlag === false ? { dataDirFlag: false } : {}) };
   }
-  state.desktopFirst = raw.desktopFirst === true;
+  if (raw.turn === 'agy' || raw.turn === 'desktop') state.turn = raw.turn;
+  if (isRecord(raw.failedPoll) && isDate(raw.failedPoll.at) && FAILURES.has(raw.failedPoll.status)) {
+    state.failedPoll = { at: raw.failedPoll.at, status: raw.failedPoll.status };
+  }
   return state;
 }
 
