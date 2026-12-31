@@ -138,8 +138,10 @@ export function supportsAntigravityUsage(output) {
   return patch > 11 || (patch === 11 && !match[4]);
 }
 
-// The desktop engine's answer without a sign-in: HTTP 500, code "internal" (2.42.0, #296).
+// The desktop engine's answer without a sign-in: HTTP 500, code "internal" (2.42.0, #296), and
+// how long it must be the only one (questions are up to 2 s apart).
 const SIGNED_OUT = /You are not logged into Antigravity\b/;
+const SIGNED_OUT_MS = 4000;
 
 const isGeminiGroup = group => Array.isArray(group?.buckets)
   && group.buckets.some(bucket => bucket?.bucketId === 'gemini-5h' || bucket?.bucketId === 'gemini-weekly');
@@ -291,8 +293,8 @@ export async function readAntigravityQuota({
   const version = desktop ? desktopVersion(desktop, platform) : undefined;
   // `outOfTime`: somebody was cut short, or got no time at all.
   let outOfTime = false, agyLogin = false;
-  // `signedOut`: the engine's last answer says there is no sign-in.
-  let desktopLogin = false, desktopTried = false, signedOut = false;
+  // `signedOut`: the engine has kept saying there is no sign-in, since `signedOutSince`.
+  let desktopLogin = false, desktopTried = false, signedOut = false, signedOutSince = null;
 
   try {
     for (const ask of turn === 'desktop' ? [askDesktop, askAgy] : [askAgy, askDesktop]) {
@@ -311,10 +313,10 @@ export async function readAntigravityQuota({
   // of time, the other one goes first with the whole budget, so in turn each gets all there is.
   const desktopThere = version || found?.length;
   outcome.turn = !outOfTime ? null : turn !== 'desktop' && desktopThere ? 'desktop' : 'agy';
-  // A desktop that asks for sign-in decides. One that merely failed means this
-  // was not a sign-in problem, whatever agy said, and an agy that only failed
-  // or hung may be signed in although our engine is not.
-  if (desktopLogin || (signedOut && (!binary || agyLogin)) || (agyLogin && !desktopTried)) {
+  // A desktop that asks for sign-in decides. Otherwise nobody may have been cut short, who could
+  // still have the numbers. A desktop that merely failed means this was not a sign-in problem,
+  // whatever agy said, and an agy that only failed may be signed in although our engine is not.
+  if (desktopLogin || (!outOfTime && ((signedOut && (!binary || agyLogin)) || (agyLogin && !desktopTried)))) {
     return done('unauthorized', UNAUTHORIZED);
   }
   return done('retryable_error', RETRY);
@@ -352,9 +354,7 @@ export async function readAntigravityQuota({
       if (usage.isolated && rejectsDataDirFlag(usage)) {
         // An older agy stopped at the flag before doing anything; ask it the way we always have.
         if (outcome.agyVersion) outcome.agyVersion = { ...outcome.agyVersion, dataDirFlag: false };
-        let retry;
-        try { retry = optionsFor({ reserve: reserveFor() }); } catch { throw new Error('No time left for /usage'); }
-        usage = await commandImpl(binary, args, { ...retry, isolate: false });
+        usage = await commandImpl(binary, args, { ...optionsFor({ reserve: reserveFor() }), isolate: false });
       }
       return parseUsage(usage);
     } catch (error) {
@@ -409,28 +409,31 @@ export async function readAntigravityQuota({
     try {
       const options = { ...optionsFor(), desktopVersion: version };
       desktopTried = true;
-      const started = performance.now();
-      // When agy is still to be asked, an engine that keeps saying it is signed out makes room for
-      // it at the end of its usual share (questions are up to 2 s apart, hence a second early).
-      const giveUp = () => turn === 'desktop' && binary && signedOut
-        && performance.now() - started >= DESKTOP_READ_MS - 1000;
-      return await sessionImpl(desktop, endpoint => readMeters(endpoint, giveUp), options);
+      return await sessionImpl(desktop, readMeters, options);
     } catch (error) {
       if (error instanceof Interrupted) throw error;
       if (error instanceof LoginRequired) desktopLogin = true;
-      // Only an answer the engine still gives as its time runs out counts, and then it had its say.
+      // An engine that is signed out as its time runs out has had its say.
       if (!(error instanceof TimedOut)) signedOut = false;
       else if (!signedOut) outOfTime = true;
       return undefined;
     }
   }
 
-  async function readMeters(endpoint, giveUp) {
+  async function readMeters(endpoint) {
+    // An engine may say this before it has loaded the sign-in, so it counts only once it was the
+    // answer to every question for a while. A question that is cut short has no answer.
+    const since = signedOutSince;
+    signedOut = false;
+    signedOutSince = null;
     let response;
     try { response = await requestImpl(endpoint); } catch { return undefined; }
-    // An engine may say this before it has loaded the sign-in, so only its last answer counts.
-    signedOut = SIGNED_OUT.test(response.payload?.message);
-    if (giveUp()) throw new TimedOut();
+    if (SIGNED_OUT.test(response.payload?.message)) {
+      signedOutSince = since ?? performance.now();
+      signedOut = performance.now() - signedOutSince >= SIGNED_OUT_MS;
+      // When agy is still to be asked, this makes room for it.
+      if (signedOut && turn === 'desktop' && binary) throw new TimedOut();
+    }
     if ([401, 403].includes(response.status) || response.payload?.code === 'unauthenticated') {
       throw new LoginRequired();
     }
@@ -499,10 +502,11 @@ export async function fetchAntigravityQuota(options = {}) {
     });
   }
 
-  // A new agy starts over, and the desktop's turn ends a day after it got it.
+  // A new agy starts over, and the desktop's turn ends a day after its first answer. One it was
+  // only handed has no time and waits for it, however long.
   const held = binary && state.agyVersion?.binary === binaryKey(binary)
-    && (state.turn !== 'desktop' || within(state.turnSince, DESKTOP_TURN_MS)) ? state.turn : null;
-  const since = held === 'desktop' ? state.turnSince : now.toISOString();
+    && (!state.turnSince || within(state.turnSince, DESKTOP_TURN_MS)) ? state.turn : null;
+  const since = (held && state.turnSince) ?? now.toISOString();
   const { result, agyVersion, turn = null } = await readImpl({
     ...options, environment, platform, now, binary, desktop, turn: held, agyVersion: state.agyVersion,
   });
@@ -511,7 +515,7 @@ export async function fetchAntigravityQuota(options = {}) {
   state = loadAntigravityState(statePath);
   state.agyVersion = agyVersion ?? state.agyVersion;
   state.turn = turn;
-  state.turnSince = turn === 'desktop' ? since : null;
+  state.turnSince = turn === 'desktop' && result.status === 'ok' ? since : null;
   if (result.status === 'ok') state.reading = { readAt: now.toISOString(), meters: result.meters };
   // Signed out: the numbers may belong to an account that is gone.
   else if (result.status === 'unauthorized') state.reading = null;

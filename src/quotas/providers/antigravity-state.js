@@ -6,7 +6,7 @@ import { normalizeMeter } from '../schema.js';
  * What the Antigravity quota reader remembers between runs: the last good
  * reading (shown, marked as cached, when a read fails), agy's version check,
  * and whose turn the next read is (`readAntigravityQuota`; `turnSince` is when
- * the desktop got its turn, which ends after a day). It does not decide
+ * the desktop first answered on its turn, which ends a day later). It does not decide
  * whether to read: every call does (approved 2026-12-31). The one exception is
  * a Windows app before 0.7.9, which asks every minute: `reading` and, only for
  * that app, `failedPoll` (when its last read failed, and how) answer it for 5
