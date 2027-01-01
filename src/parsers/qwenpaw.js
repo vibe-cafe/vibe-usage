@@ -19,7 +19,7 @@ const LOCATION = /^(?:[a-z][a-z\d+.-]*:\/\/[^\\/?#]*|(?:[a-z]:|~|\.\.?)?[\\/])/i
  * (v2.3.1 `website/public/docs/models.zh.md:202`). Only the last name of a path
  * or URL may be uploaded: the rest holds user names, directories and hosts.
  */
-function withoutLocation(model) {
+export function withoutLocation(model) {
   const prefix = LOCATION.exec(model)?.[0];
   if (!prefix) return model;
   let path = model.slice(prefix.length);

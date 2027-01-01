@@ -1,3 +1,4 @@
+import { parse as parseCherryStudio } from './cherry-studio.js';
 import { parse as parseClaudeCode } from './claude-code.js';
 import { parse as parseCline } from './cline.js';
 import { parse as parseCodeartsAgent } from './codearts-agent.js';
@@ -59,6 +60,7 @@ export const parsers = {
   'kimi-code': parseKimiCode,
   'amp': parseAmp,
   'alma': parseAlma,
+  'cherry-studio': parseCherryStudio,
   'droid': parseDroid,
   'dsh': parseDsh,
   'antigravity': parseAntigravity,
