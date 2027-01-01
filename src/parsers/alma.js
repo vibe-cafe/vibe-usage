@@ -42,31 +42,34 @@ const WORKSPACE = `
 function readRows(dbPath) {
   const tables = queryDbJson(dbPath, `
     SELECT name, EXISTS (SELECT 1 FROM pragma_table_info('aux_usage_records')
-                         WHERE name = 'provider_id') AS auxProvider
+                         WHERE name = 'provider_id') AS auxProvider,
+           EXISTS (SELECT 1 FROM pragma_table_info('agent_op_traces')
+                   WHERE name = 'updated_at') AS traceUpdated
     FROM sqlite_master WHERE type = 'table'
       AND name IN ('aux_usage_records', 'agent_op_traces', 'agent_op_trace_steps')
   `);
   const aux = tables.find(t => t.name === 'aux_usage_records');
+  const traces = tables.find(t => t.name === 'agent_op_traces');
   const queries = [`
     SELECT 'reply' AS kind, r.message_id AS messageId, NULL AS opId, NULL AS position,
            r.thread_id AS threadId, r.model, r.provider_id AS providerId,
-           r.timestamp, NULL AS endedAt, ${COUNTS}, w.name AS workspaceName
+           r.timestamp, NULL AS endedAt, NULL AS updatedAt, ${COUNTS}, w.name AS workspaceName
     FROM usage_records r ${WORKSPACE}`];
   if (aux) {
     queries.push(`
       SELECT CASE r.purpose WHEN 'subagent' THEN 'runTotal' WHEN 'turn' THEN 'turn' ELSE 'aux' END,
              NULL, NULL, NULL, r.thread_id, r.model, ${aux.auxProvider ? 'r.provider_id' : 'NULL'},
-             r.timestamp, NULL, ${COUNTS}, w.name
+             r.timestamp, NULL, NULL, ${COUNTS}, w.name
       FROM aux_usage_records r ${WORKSPACE}`);
   }
-  if (tables.some(t => t.name === 'agent_op_traces') && tables.some(t => t.name === 'agent_op_trace_steps')) {
+  if (traces && tables.some(t => t.name === 'agent_op_trace_steps')) {
     queries.push(`
       SELECT CASE WHEN r.surface = 'subagent' THEN 'run' ELSE 'chat' END,
              r.message_id, r.id, r.rowid, r.thread_id, r.model, r.provider_id,
-             r.started_at, r.ended_at, ${COUNTS}, w.name
+             r.started_at, r.ended_at, ${traces.traceUpdated ? 'r.updated_at' : 'NULL'}, ${COUNTS}, w.name
       FROM agent_op_traces r ${WORKSPACE}`, `
       SELECT 'step', NULL, r.op_id, NULL, NULL, NULL, NULL,
-             r.created_at, NULL, ${COUNTS}, NULL
+             r.created_at, NULL, NULL, ${COUNTS}, NULL
       FROM agent_op_trace_steps r`);
   }
   return queryDbJson(dbPath, queries.join('\nUNION ALL\n'));
@@ -145,18 +148,41 @@ function mirrorsRun(row, runs) {
   return runs.some(run => run.model === row.model && time >= run.startMs && time <= run.endMs + 1000);
 }
 
-function readTraces(kinds, replies, entries) {
+function hasUsage(row) {
+  return COUNT_KEYS.some(key => toCount(row[key]) > 0);
+}
+
+// A retry can reuse a message ID. Empty retries cannot cover a reply.
+// Keep all matching active operations, or the latest one for a late save.
+function linkReplies(chats, replies) {
+  const byId = groupBy(chats.filter(op => op.hasSteps || hasUsage(op)), 'messageId');
+  for (const reply of replies) {
+    if (!reply.messageId || !reply.model) continue;
+    const time = Date.parse(reply.timestamp);
+    const matches = byId.get(reply.messageId)?.filter(op =>
+      op.threadId === reply.threadId && op.model === reply.model && op.startMs <= time);
+    if (!matches?.length) continue;
+    const active = matches.filter(op => !op.endedAt || time <= Date.parse(op.endedAt));
+    reply.traces = active.length ? active : [matches[0]];
+    for (const op of reply.traces) op.hasReply = true;
+  }
+}
+
+function readTraces(kinds, entries) {
   const steps = groupBy(kinds.get('step') || [], 'opId');
-  const hasSteps = new Map();
-  const chats = [];
+  const chats = kinds.get('chat') || [];
+  const ops = chats.concat(kinds.get('run') || []);
+  for (const op of ops) {
+    op.startMs = Date.parse(op.timestamp);
+    op.hasSteps = steps.get(op.opId)?.some(hasUsage);
+  }
+  chats.sort((a, b) => b.startMs - a.startMs || b.position - a.position);
+  linkReplies(chats, kinds.get('reply') || []);
   const runs = [];
 
-  const ops = (kinds.get('chat') || []).concat(kinds.get('run') || []);
   for (const op of ops) {
-    const calls = steps.get(op.opId) || [];
-    if (op.messageId) hasSteps.set(op.messageId, calls.length > 0);
-    op.model = normalizeAlmaModel(op.model, op.providerId, op.kind === 'run');
     if (!op.model) continue;
+    const calls = steps.get(op.opId) || [];
     const held = {};
     for (const call of calls) {
       addEntry(entries, op, call, call.timestamp);
@@ -165,47 +191,53 @@ function readTraces(kinds, replies, entries) {
     // With no remaining steps prefer the reply. Otherwise the operation
     // counters can fill a pruned prefix, or a run that has no reply at all.
     const rest = remainder(op, held);
-    if (rest && (calls.length || !replies.has(op.messageId))) {
+    if (rest && (op.hasSteps || !op.hasReply)) {
       addEntry(entries, op, rest, op.endedAt || op.timestamp);
     }
-    const counts = rest ? op : held;
+    if (!rest) op.retainedCounts = held;
     if (op.kind === 'run') {
+      const counts = op.retainedCounts || op;
       if (!counts.inputTokens && !counts.outputTokens) continue;
       runs.push({
         threadId: op.threadId, model: op.model,
-        startMs: Date.parse(op.timestamp),
+        startMs: op.startMs,
         endMs: Date.parse(op.endedAt || calls.at(-1)?.timestamp || op.timestamp),
       });
-    } else if (typeof op.timestamp === 'string') {
-      const { threadId, messageId, timestamp, position } = op;
-      chats.push({ threadId, messageId, timestamp, position, counts });
     }
   }
 
-  chats.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.position - a.position);
-  return { hasSteps, chats: groupBy(chats, 'threadId'), runs: groupBy(runs, 'threadId') };
+  return { chats: groupBy(chats, 'threadId'), runs: groupBy(runs, 'threadId') };
+}
+
+function matchingTurn(row, chats) {
+  const time = Date.parse(row.timestamp);
+  // A newer chat (even an ACP one) rules out an older open operation.
+  const op = chats.get(row.threadId)?.find(chat => chat.startMs <= time);
+  if (!op || op.hasReply || op.model !== row.model || row.model === 'unknown') return;
+  if (!op.endedAt || time <= Date.parse(op.endedAt)) return op;
+  // Cleanup can backdate the end of a steered operation to its last step.
+  // Only a reply, not a turn summary, can bridge that gap.
+  if (row.kind === 'reply' && op.hasSteps && time <= Date.parse(op.updatedAt)) return op;
 }
 
 function reconcile(rows) {
   const entries = [];
+  for (const row of rows) {
+    if (row.kind !== 'step') row.model = normalizeAlmaModel(row.model, row.providerId, row.kind === 'run');
+  }
   const kinds = groupBy(rows, 'kind');
-  const replies = new Set((kinds.get('reply') || []).map(row => row.messageId));
-  const { hasSteps, chats, runs } = readTraces(kinds, replies, entries);
+  const { chats, runs } = readTraces(kinds, entries);
   for (const row of rows) {
     if (row.kind === 'step' || row.kind === 'run' || row.kind === 'chat') continue;
-    if (row.kind === 'reply' && hasSteps.get(row.messageId)) continue;
-    row.model = normalizeAlmaModel(row.model, row.providerId);
-    if (!row.model) continue;
+    if (!row.model || row.traces?.some(op => op.hasSteps)) continue;
     if (row.kind === 'runTotal' && mirrorsRun(row, runs.get(row.threadId || '') || [])) continue;
 
     let counts = row;
-    const untracedReply = row.kind === 'reply' && !hasSteps.has(row.messageId);
+    const untracedReply = row.kind === 'reply' && !row.traces;
     if (row.threadId && (row.kind === 'turn' || untracedReply)) {
-      // Steering can move a turn total to a new message ID. Its earlier
-      // steps belong to the latest chat op, unless that op has its own reply.
-      const op = chats.get(row.threadId)?.find(chat => chat.timestamp <= row.timestamp);
-      if (op && (row.kind === 'turn' || !replies.has(op.messageId))) {
-        const rest = remainder(row, op.counts);
+      const op = matchingTurn(row, chats);
+      if (op) {
+        const rest = remainder(row, op.retainedCounts || op);
         // A smaller retry total is already covered. An old reply, however,
         // can be an independent single request rather than a turn total.
         if (!rest && row.kind === 'turn') continue;

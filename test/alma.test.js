@@ -521,6 +521,48 @@ test('Alma falls back to replies after pruning and fills only missing steps of a
   });
 });
 
+test('Alma keeps step coverage when an empty operation reuses a reply ID in either insertion order', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, input_tokens) VALUES
+      ('a', 'first', 't', 'p:x', '2026-08-06T09:00:00Z', 100),
+      ('b', 'first', 't', 'p:x', '2026-08-06T09:10:00Z', 0),
+      ('d', 'second', 't', 'p:x', '2026-08-06T09:40:00Z', 0),
+      ('c', 'second', 't', 'p:x', '2026-08-06T09:30:00Z', 70),
+      ('e', 'second', 't', 'p:x', '2026-08-06T09:32:00Z', 70);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES
+      ('a', '2026-08-06T09:05:00Z', 100), ('c', '2026-08-06T09:35:00Z', 30);
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens) VALUES
+      ('u1', 'first', 't', 'p:x', '2026-08-06T09:04:00Z', 100),
+      ('u2', 'second', 't', 'p:x', '2026-08-06T09:34:00Z', 70);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => b.inputTokens), [100, 70]);
+  });
+});
+
+test('Alma keeps fallback replies when only unrelated or empty steps share the ID', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, input_tokens) VALUES
+      ('a', 'later', 't', 'p:x', '2026-08-06T09:40:00Z', NULL, 8),
+      ('b', 'native', 't', 'pi-acp:y', '2026-08-06T09:00:00Z', NULL, 20),
+      ('c', 'empty', 't', 'p:z', '2026-08-06T09:01:00Z', NULL, 0),
+      ('d', 'retry', 't', 'p:r', '2026-08-06T09:08:00Z', '2026-08-06T09:09:00Z', 50),
+      ('e', 'retry', 't', 'p:r', '2026-08-06T09:10:00Z', '2026-08-06T09:12:00Z', 45);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens)
+      SELECT id, started_at, input_tokens FROM agent_op_traces WHERE id <> 'e';
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens) VALUES
+      ('u1', 'later', 't', 'p:x', '2026-08-06T09:04:00Z', 15),
+      ('u2', 'native', 't', 'p:y', '2026-08-06T09:05:00Z', 21),
+      ('u3', 'empty', 't', 'p:z', '2026-08-06T09:06:00Z', 31),
+      ('u4', 'retry', 't', 'p:r', '2026-08-06T09:11:00Z', 32);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.model, b.inputTokens]), [
+      ['x', 8], ['r', 50 + 32], ['x', 15], ['y', 21], ['z', 31],
+    ]);
+  });
+});
+
 test('Alma counts only the untraced part of a steered reply or a turn summary', async () => {
   await withAlmaDb(`${traceSchema}
     INSERT INTO agent_op_traces (
@@ -544,6 +586,67 @@ test('Alma counts only the untraced part of a steered reply or a turn summary', 
     assert.deepEqual(buckets.map(b => [b.inputTokens, b.outputTokens, b.cachedInputTokens, b.reasoningOutputTokens]), [
       [60, 25, 40, 5], [30, 10, 20, 2], [5, 1, 3, 1],
     ]);
+  });
+});
+
+test('Alma keeps independent turn totals after a completed reply, even for the same model', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, input_tokens)
+      VALUES ('a', 'first', 't', 'p:a', '2026-08-06T09:00:00Z', '2026-08-06T09:05:00Z', 100);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES ('a', '2026-08-06T09:05:00Z', 100);
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens)
+      VALUES ('u', 'first', 't', 'p:a', '2026-08-06T09:04:00Z', 100);
+    INSERT INTO aux_usage_records (purpose, thread_id, model, timestamp, input_tokens) VALUES
+      ('turn', 't', 'p:b', '2026-08-06T09:15:00Z', 150),
+      ('turn', 't', 'p:b', '2026-08-06T09:35:00Z', 40),
+      ('turn', 't', 'p:a', '2026-08-06T09:45:00Z', 80);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.model, b.inputTokens]), [['a', 100], ['b', 150], ['b', 40], ['a', 80]]);
+  });
+});
+
+test('Alma matches turn totals by normalized model and inclusive end time only before a reply', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, input_tokens) VALUES
+      ('a', 'first', 't', 'p:a', '2026-08-06T09:00:00Z', NULL, 100),
+      ('native', 'other', 't', 'pi-acp:a', '2026-08-06T09:05:00Z', NULL, 90),
+      ('b', 'second', 't', 'p:b', '2026-08-06T09:10:00Z', '2026-08-06T09:15:00.000Z', 60),
+      ('c', 'third', 't', 'p:c', '2026-08-06T09:30:00Z', NULL, 30);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens)
+      SELECT id, started_at, input_tokens FROM agent_op_traces;
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens) VALUES
+      ('u1', 'different', 't', 'p:d', '2026-08-06T09:03:00Z', 110),
+      ('u2', 'later', 't', 'p:b', '2026-08-06T09:17:00Z', 90),
+      ('u3', 'third', 't', 'p:c', '2026-08-06T09:32:00Z', 30);
+    INSERT INTO aux_usage_records (purpose, thread_id, model, timestamp, input_tokens) VALUES
+      ('turn', 't', 'p:a', '2026-08-06T09:08:00Z', 20),
+      ('turn', 't', 'p:a', '2026-08-06T09:12:00Z', 40),
+      ('turn', 't', 'other:b', '2026-08-06T09:15:00Z', 60),
+      ('turn', 't', 'p:b', '2026-08-06T09:15:00.001Z', 50),
+      ('turn', 't', 'p:c', '2026-08-06T09:33:00Z', 10);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(Object.fromEntries(buckets.map(b => [b.model, b.inputTokens])), {
+      a: 100 + 20 + 40, b: 60 + 90 + 50, c: 30 + 10, d: 110,
+    });
+  });
+});
+
+test('Alma recognizes a steered reply before trace cleanup without extending the turn summary window', async () => {
+  await withAlmaDb(`${traceSchema}
+    ALTER TABLE agent_op_traces ADD COLUMN updated_at TEXT;
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, updated_at, input_tokens)
+      VALUES ('a', 'first', 't', 'p:x', '2026-08-06T09:00:00Z', '2026-08-06T09:05:00Z', '2026-08-06T09:25:00Z', 100);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES ('a', '2026-08-06T09:05:00Z', 100);
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens) VALUES
+      ('u1', 'steered', 't', 'p:x', '2026-08-06T09:05:12Z', 130),
+      ('u2', 'later', 't', 'p:x', '2026-08-06T09:35:00Z', 150);
+    INSERT INTO aux_usage_records (purpose, thread_id, model, timestamp, input_tokens)
+      VALUES ('turn', 't', 'p:x', '2026-08-06T09:15:00Z', 40);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => b.inputTokens), [100 + 30 + 40, 150]);
   });
 });
 
