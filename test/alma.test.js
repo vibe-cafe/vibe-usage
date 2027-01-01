@@ -521,6 +521,121 @@ test('Alma falls back to replies after pruning and fills only missing steps of a
   });
 });
 
+test('Alma does not move a pruned step into an already uploaded later bucket', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, input_tokens)
+      VALUES ('a', 'm', 't', 'p:x', '2026-08-06T09:01:00Z', '2026-08-06T09:36:00Z', 120);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES
+      ('a', '2026-08-06T09:05:00Z', 100), ('a', '2026-08-06T09:35:00Z', 20);
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens)
+      VALUES ('u', 'm', 't', 'p:x', '2026-08-06T09:36:00Z', 120);
+  `, async path => {
+    const inputs = async () => (await parse()).buckets.map(b => [b.bucketStart, b.inputTokens]);
+    const before = await inputs();
+    assert.deepEqual(before, [['2026-08-06T09:00:00.000Z', 100], ['2026-08-06T09:30:00.000Z', 20]]);
+    await createFixtureDb(path, "DELETE FROM agent_op_trace_steps WHERE created_at = '2026-08-06T09:05:00Z'");
+    const after = await inputs();
+    assert.deepEqual(after, [['2026-08-06T09:30:00.000Z', 20]]);
+
+    // Ingest keeps missing keys and never decreases an existing row.
+    const uploaded = new Map(before);
+    for (const [key, count] of after) uploaded.set(key, Math.max(uploaded.get(key) || 0, count));
+    assert.deepEqual([...uploaded], before);
+  });
+});
+
+test('Alma recovers the missing counts when pruning stays within one half hour', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, model, started_at, ended_at, input_tokens, output_tokens,
+      cached_input_tokens, cache_write_input_tokens, reasoning_tokens)
+      VALUES ('a', 'p:x', '2026-08-06T09:00:00Z', '2026-08-06T09:29:59Z', 120, 30, 50, 10, 5);
+    INSERT INTO agent_op_trace_steps VALUES
+      ('a', '2026-08-06T09:05:00Z', 100, 25, 40, 8, 4),
+      ('a', '2026-08-06T09:25:00Z', 20, 5, 10, 2, 1);
+  `, async path => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.bucketStart, b.inputTokens, b.outputTokens, b.cachedInputTokens,
+      b.reasoningOutputTokens]), [['2026-08-06T09:00:00.000Z', 70, 25, 50, 5]]);
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps WHERE input_tokens = 100');
+    assert.deepEqual((await parse()).buckets, buckets);
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps');
+    assert.deepEqual((await parse()).buckets, buckets);
+  });
+});
+
+test('Alma cannot infer a missing step from the start, end or earliest surviving step', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, model, started_at, ended_at, input_tokens)
+      VALUES ('a', 'p:x', '2026-08-06T09:05:00Z', '2026-08-06T10:35:00Z', 150);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES
+      ('a', '2026-08-06T09:30:00Z', 100),
+      ('a', '2026-08-06T10:05:00Z', 30),
+      ('a', '2026-08-06T10:35:00Z', 20);
+  `, async path => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.bucketStart, b.inputTokens]), [
+      ['2026-08-06T09:30:00.000Z', 100], ['2026-08-06T10:00:00.000Z', 30], ['2026-08-06T10:30:00.000Z', 20],
+    ]);
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps WHERE input_tokens = 100');
+    assert.deepEqual((await parse()).buckets, buckets.slice(1));
+    await createFixtureDb(path, 'UPDATE agent_op_traces SET ended_at = NULL');
+    assert.deepEqual((await parse()).buckets, buckets.slice(1));
+  });
+});
+
+test('Alma checks every retained step and does not use a start time alone for open traces', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, model, started_at, input_tokens) VALUES
+      ('a', 'p:x', '2026-08-06T09:05:00Z', 150), ('b', 'p:y', '2026-08-06T09:15:00Z', 80);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES
+      ('a', '2026-08-06T09:30:00Z', 20), ('a', '2026-08-06T09:25:00Z', 30);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.bucketStart, b.inputTokens]).sort(), [
+      ['2026-08-06T09:00:00.000Z', 30], ['2026-08-06T09:30:00.000Z', 20],
+    ]);
+  });
+});
+
+test('Alma still matches run and turn summaries when cross-bucket operation totals are withheld', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO agent_op_traces (id, thread_id, surface, model, started_at, ended_at, input_tokens) VALUES
+      ('a', 't', 'chat', 'p:x', '2026-08-06T09:01:00Z', '2026-08-06T09:35:00Z', 120),
+      ('b', 't', 'subagent', 'y', '2026-08-06T09:01:00Z', '2026-08-06T09:35:00Z', 120);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens)
+      SELECT id, started_at, 100 FROM agent_op_traces UNION ALL SELECT id, ended_at, 20 FROM agent_op_traces;
+    INSERT INTO aux_usage_records (purpose, thread_id, model, timestamp, input_tokens) VALUES
+      ('turn', 't', 'p:x', '2026-08-06T09:35:00Z', 130),
+      ('subagent', 't', 'p:y', '2026-08-06T09:35:00Z', 120);
+  `, async path => {
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps WHERE input_tokens = 100');
+    const inputs = async () => (await parse()).buckets.map(b => [b.model, b.bucketStart, b.inputTokens]);
+    assert.deepEqual(await inputs(), [['x', '2026-08-06T09:30:00.000Z', 30], ['y', '2026-08-06T09:30:00.000Z', 20]]);
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps');
+    assert.deepEqual(await inputs(), [['x', '2026-08-06T09:30:00.000Z', 10]]);
+    await createFixtureDb(path, `
+      ALTER TABLE agent_op_traces ADD COLUMN updated_at TEXT;
+      UPDATE agent_op_traces SET updated_at = ended_at, ended_at = NULL WHERE id = 'b';
+    `);
+    assert.deepEqual(await inputs(), [['x', '2026-08-06T09:30:00.000Z', 10]]);
+  });
+});
+
+test('Alma does not reintroduce pruned usage through a steered reply before cleanup', async () => {
+  await withAlmaDb(`${traceSchema}
+    ALTER TABLE agent_op_traces ADD COLUMN updated_at TEXT;
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, updated_at, input_tokens)
+      VALUES ('a', 'first', 't', 'p:x', '2026-08-06T09:01:00Z', '2026-08-06T09:30:00Z', '2026-08-06T10:00:00Z', 120);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES ('a', '2026-08-06T09:30:00Z', 20);
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens)
+      VALUES ('u', 'steered', 't', 'p:x', '2026-08-06T09:30:10Z', 150);
+  `, async path => {
+    assert.deepEqual((await parse()).buckets.map(b => b.inputTokens), [20 + 30]);
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps');
+    assert.deepEqual((await parse()).buckets.map(b => b.inputTokens), [30]);
+  });
+});
+
 test('Alma keeps step coverage when an empty operation reuses a reply ID in either insertion order', async () => {
   await withAlmaDb(`${traceSchema}
     INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, input_tokens) VALUES

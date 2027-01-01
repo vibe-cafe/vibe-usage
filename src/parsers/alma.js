@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import { getAlmaDbPath } from '../tools.js';
-import { aggregateToBuckets } from './aggregate.js';
+import { aggregateToBuckets, roundToHalfHour } from './aggregate.js';
 import { toCount } from './fs-utils.js';
 import { queryDbJson, sqliteUnavailableError, isSqliteUnavailableError } from './sqlite.js';
 
@@ -152,6 +152,14 @@ function hasUsage(row) {
   return COUNT_KEYS.some(key => toCount(row[key]) > 0);
 }
 
+// Ingest retains the original buckets. Neither the start nor the end tells
+// us where a missing step ran if the operation crossed a half hour.
+function fitsOneBucket(startMs, calls, end) {
+  const start = roundToHalfHour(startMs).getTime();
+  const inBucket = time => time != null && roundToHalfHour(time).getTime() === start;
+  return inBucket(end) && calls.every(call => inBucket(call.timestamp));
+}
+
 // A retry can reuse a message ID. Empty retries cannot cover a reply.
 // Keep all matching active operations, or the latest one for a late save.
 function linkReplies(chats, replies) {
@@ -188,12 +196,15 @@ function readTraces(kinds, entries) {
       addEntry(entries, op, call, call.timestamp);
       for (const key of COUNT_KEYS) held[key] = (held[key] || 0) + toCount(call[key]);
     }
-    // With no remaining steps prefer the reply. Otherwise the operation
-    // counters can fill a pruned prefix, or a run that has no reply at all.
+    // A retained step can bound a pruned prefix even on an open operation.
+    // With no steps, prefer the reply and never infer a bucket from the start alone.
+    const end = op.endedAt || op.updatedAt || calls.at(-1)?.timestamp;
     const rest = remainder(op, held);
-    if (rest && (op.hasSteps || !op.hasReply)) {
-      addEntry(entries, op, rest, op.endedAt || op.timestamp);
+    if (rest && hasUsage(rest) && (op.hasSteps || !op.hasReply) && fitsOneBucket(op.startMs, calls, end)) {
+      addEntry(entries, op, rest, end);
     }
+    // Withholding the prefix must not let a turn or run summary add it back.
+    // Use the full operation for matching unless its counters contradict the steps.
     if (!rest) op.retainedCounts = held;
     if (op.kind === 'run') {
       const counts = op.retainedCounts || op;
@@ -201,7 +212,7 @@ function readTraces(kinds, entries) {
       runs.push({
         threadId: op.threadId, model: op.model,
         startMs: op.startMs,
-        endMs: Date.parse(op.endedAt || calls.at(-1)?.timestamp || op.timestamp),
+        endMs: Date.parse(end || op.timestamp),
       });
     }
   }
@@ -217,7 +228,7 @@ function matchingTurn(row, chats) {
   if (!op.endedAt || time <= Date.parse(op.endedAt)) return op;
   // Cleanup can backdate the end of a steered operation to its last step.
   // Only a reply, not a turn summary, can bridge that gap.
-  if (row.kind === 'reply' && op.hasSteps && time <= Date.parse(op.updatedAt)) return op;
+  if (row.kind === 'reply' && (op.hasSteps || hasUsage(op)) && time <= Date.parse(op.updatedAt)) return op;
 }
 
 function reconcile(rows) {
