@@ -16,20 +16,32 @@ export function normalizeAlmaModel(value) {
   return model.slice(separator + 1).trim() || 'unknown';
 }
 
-const ALMA_USAGE_SQL = `
-  SELECT
-    usage_records.model AS model,
-    usage_records.timestamp AS timestamp,
-    usage_records.input_tokens AS inputTokens,
-    usage_records.output_tokens AS outputTokens,
-    usage_records.cached_input_tokens AS cachedInputTokens,
-    usage_records.reasoning_tokens AS reasoningOutputTokens,
-    usage_records.cache_write_input_tokens AS cacheWriteInputTokens,
-    workspaces.name AS workspaceName
-  FROM usage_records
-  LEFT JOIN chat_threads ON chat_threads.id = usage_records.thread_id
-  LEFT JOIN workspaces ON workspaces.id = chat_threads.workspace_id
-`;
+// Only the two ledger names below are used. Keep the existing reply fields
+// and timestamps: moving an uploaded reply to other buckets would count it twice.
+function usageSql(table, hasProvider) {
+  const filter = hasProvider ? `
+    WHERE r.provider_id IS NULL OR
+          (lower(trim(r.provider_id)) <> 'acp' AND trim(r.provider_id) NOT LIKE '%-acp')` : '';
+  return `
+    SELECT r.model, r.timestamp,
+           r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
+           r.cached_input_tokens AS cachedInputTokens, r.reasoning_tokens AS reasoningOutputTokens,
+           r.cache_write_input_tokens AS cacheWriteInputTokens, w.name AS workspaceName
+    FROM ${table} r
+    LEFT JOIN chat_threads t ON t.id = r.thread_id
+    LEFT JOIN workspaces w ON w.id = t.workspace_id${filter}`;
+}
+
+function readRows(dbPath) {
+  const [schema] = queryDbJson(dbPath, `
+    SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'aux_usage_records') AS hasAux,
+           EXISTS (SELECT 1 FROM pragma_table_info('usage_records') WHERE name = 'provider_id') AS mainProvider,
+           EXISTS (SELECT 1 FROM pragma_table_info('aux_usage_records') WHERE name = 'provider_id') AS auxProvider
+  `);
+  const queries = [usageSql('usage_records', schema.mainProvider)];
+  if (schema.hasAux) queries.push(usageSql('aux_usage_records', schema.auxProvider));
+  return queryDbJson(dbPath, queries.join('\nUNION ALL\n'));
+}
 
 function safeWorkspaceName(value) {
   if (typeof value !== 'string') return 'unknown';
@@ -39,7 +51,7 @@ function safeWorkspaceName(value) {
 
 function skippedResult(error) {
   const message = error?.message || String(error);
-  let reason = message;
+  let reason = 'database read failed';
   if (/database is locked/i.test(message)) reason = 'database is locked';
   else if (/no such (table|column)/i.test(message)) reason = 'incompatible database schema';
   return {
@@ -56,7 +68,7 @@ export async function parse() {
 
   let rows;
   try {
-    rows = queryDbJson(dbPath, ALMA_USAGE_SQL);
+    rows = readRows(dbPath);
   } catch (error) {
     if (isSqliteUnavailableError(error)) throw sqliteUnavailableError('Alma');
     return skippedResult(error);
@@ -64,6 +76,8 @@ export async function parse() {
 
   const entries = [];
   for (const row of rows) {
+    // A deleted ACP provider can leave only its prefix on the model.
+    if (typeof row.model === 'string' && /^(?:plugin:[^:]+:)?(?:[^:]+-)?acp:/i.test(row.model.trim())) continue;
     const timestamp = new Date(row.timestamp);
     if (Number.isNaN(timestamp.getTime())) continue;
 
@@ -96,8 +110,6 @@ export async function parse() {
 
   return {
     buckets: aggregateToBuckets(entries),
-    // Alma's usage ledger contains assistant responses only. Reconstructing
-    // user turns would require reading chat records outside the usage contract.
     sessions: [],
   };
 }

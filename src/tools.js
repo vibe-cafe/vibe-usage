@@ -51,7 +51,12 @@ export function getAlmaDbPath(env = process.env, platform = process.platform, ho
     return pathImpl.join(appData, 'alma', 'chat_threads.db');
   }
   const configHome = env.XDG_CONFIG_HOME?.trim() || pathImpl.join(home, '.config');
-  return pathImpl.join(configHome, 'alma', 'chat_threads.db');
+  const desktop = pathImpl.join(configHome, 'alma', 'chat_threads.db');
+  if (existsSync(desktop)) return desktop;
+  // The standalone Linux server follows XDG data rather than Electron's config directory.
+  const dataHome = env.XDG_DATA_HOME?.trim() || pathImpl.join(home, '.local', 'share');
+  const server = pathImpl.join(dataHome, 'alma', 'chat_threads.db');
+  return existsSync(server) ? server : desktop;
 }
 
 function getCursorStateDbPath() {

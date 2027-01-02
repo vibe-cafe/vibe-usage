@@ -1,20 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { normalizeAlmaModel, parse, resolveAlmaDbPath } from '../src/parsers/alma.js';
+import { bucketKey } from '../src/state.js';
 import { parsers } from '../src/parsers/index.js';
 import { detectInstalledTools, TOOLS } from '../src/tools.js';
 
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  // Node 20 exercises the sqlite3 CLI fallback used by queryDbJson().
+}
+
 async function createFixtureDb(dbPath, sql) {
-  let DatabaseSync;
-  try {
-    ({ DatabaseSync } = await import('node:sqlite'));
-  } catch {
-    // Node 20 exercises the sqlite3 CLI fallback used by queryDbJson().
-  }
   if (DatabaseSync) {
     const db = new DatabaseSync(dbPath);
     try {
@@ -72,6 +74,38 @@ const schema = `
   );
 `;
 
+const schemaWithAux = `${schema}
+  CREATE TABLE aux_usage_records (
+    purpose TEXT NOT NULL,
+    thread_id TEXT,
+    model TEXT,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cached_input_tokens INTEGER DEFAULT 0,
+    reasoning_tokens INTEGER DEFAULT 0,
+    timestamp TEXT NOT NULL,
+    cache_write_input_tokens INTEGER DEFAULT 0
+  );
+`;
+
+// Decoys for the upgrade test: neither their presence nor their expiry may move usage.
+const traceSchema = `${schemaWithAux}
+  ALTER TABLE aux_usage_records ADD COLUMN provider_id TEXT;
+  CREATE TABLE agent_op_traces (
+    id TEXT PRIMARY KEY, message_id TEXT, thread_id TEXT, surface TEXT DEFAULT 'chat',
+    model TEXT, provider_id TEXT, started_at TEXT, ended_at TEXT,
+    input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+    cached_input_tokens INTEGER DEFAULT 0, cache_write_input_tokens INTEGER DEFAULT 0,
+    reasoning_tokens INTEGER DEFAULT 0
+  );
+  CREATE TABLE agent_op_trace_steps (
+    op_id TEXT, created_at TEXT,
+    input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+    cached_input_tokens INTEGER DEFAULT 0, cache_write_input_tokens INTEGER DEFAULT 0,
+    reasoning_tokens INTEGER DEFAULT 0
+  );
+`;
+
 test('Alma is registered as a parser and detected tool', () => {
   assert.equal(typeof parsers.alma, 'function');
   assert.equal(TOOLS.find(tool => tool.id === 'alma')?.name, 'Alma');
@@ -100,6 +134,20 @@ test('resolveAlmaDbPath follows Electron platform paths and fixture override', (
   );
 });
 
+test('Alma on Linux falls back to the headless XDG data store without displacing the desktop', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'alma-xdg-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data') };
+  const desktop = posix.join(env.XDG_CONFIG_HOME, 'alma', 'chat_threads.db');
+  const server = posix.join(env.XDG_DATA_HOME, 'alma', 'chat_threads.db');
+  mkdirSync(join(env.XDG_DATA_HOME, 'alma'), { recursive: true });
+  await createFixtureDb(server, schema);
+  assert.equal(resolveAlmaDbPath(env, 'linux', root), server);
+  mkdirSync(join(env.XDG_CONFIG_HOME, 'alma'), { recursive: true });
+  await createFixtureDb(desktop, schema);
+  assert.equal(resolveAlmaDbPath(env, 'linux', root), desktop);
+});
+
 test('tool detection honors the Alma database override', async () => {
   await withAlmaDb(schema, async () => {
     assert.equal(detectInstalledTools().some(tool => tool.id === 'alma'), true);
@@ -107,6 +155,9 @@ test('tool detection honors the Alma database override', async () => {
 });
 
 test('normalizeAlmaModel strips provider prefixes and handles invalid values', () => {
+  assert.equal(normalizeAlmaModel('plugin:openai-codex-auth:openai-codex:gpt-oss:20b'), '20b');
+  assert.equal(normalizeAlmaModel('local:gpt-oss:20b'), '20b');
+  assert.equal(normalizeAlmaModel('gpt-oss:20b'), '20b');
   assert.equal(normalizeAlmaModel('plugin:openai-codex-auth:openai-codex:gpt-5.4'), 'gpt-5.4');
   assert.equal(normalizeAlmaModel('plugin:openai-codex-auth:openai-codex:gpt-5.6-sol'), 'gpt-5.6-sol');
   assert.equal(normalizeAlmaModel('motw9woq9az6u1r1cw:gpt-5.6-sol'), 'gpt-5.6-sol');
@@ -327,6 +378,184 @@ test('Alma clamps negative deductions per row so malformed rows cannot erode oth
       },
     ]);
   });
+});
+
+test('Alma merges subagent usage into the workspace bucket and keeps threadless tool usage under unknown', async () => {
+  await withAlmaDb(`${schemaWithAux}
+    INSERT INTO workspaces (id, path, name) VALUES ('ws_1', '/private-path/repo', '/private-path/Demo');
+    INSERT INTO chat_threads (id, workspace_id) VALUES ('thread_1', 'ws_1');
+    INSERT INTO usage_records (
+      id, message_id, thread_id, model, input_tokens, output_tokens, timestamp
+    ) VALUES ('usage_1', 'message_1', 'thread_1', 'private-provider:model-a', 10, 4, '2026-08-06T09:05:00Z');
+    -- Independent calls can match on every selected column. Both must count.
+    INSERT INTO aux_usage_records (
+      purpose, thread_id, model, input_tokens, output_tokens, timestamp
+    ) VALUES
+      ('subagent', 'thread_1', 'private-provider:model-a', 10, 4, '2026-08-06T09:05:00Z'),
+      ('tool', NULL, 'private-provider:model-a', 8, 3, '2026-08-06T09:25:00Z');
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, [
+      {
+        source: 'alma',
+        model: 'model-a',
+        project: 'Demo',
+        bucketStart: '2026-08-06T09:00:00.000Z',
+        inputTokens: 20,
+        outputTokens: 8,
+        cachedInputTokens: 0,
+        reasoningOutputTokens: 0,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 28,
+      },
+      {
+        source: 'alma',
+        model: 'model-a',
+        project: 'unknown',
+        bucketStart: '2026-08-06T09:00:00.000Z',
+        inputTokens: 8,
+        outputTokens: 3,
+        cachedInputTokens: 0,
+        reasoningOutputTokens: 0,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 11,
+      },
+    ]);
+    assert.deepEqual(result.sessions, []);
+    assert.doesNotMatch(JSON.stringify(result), /purpose|subagent|tool|private-path|private-provider/);
+  });
+});
+
+test('Alma deducts cache reads and reasoning with per-row floors when only aux_usage_records has data', async () => {
+  await withAlmaDb(`${schemaWithAux}
+    INSERT INTO aux_usage_records (
+      purpose, thread_id, model, input_tokens, output_tokens, cached_input_tokens,
+      reasoning_tokens, timestamp, cache_write_input_tokens
+    ) VALUES
+      ('tool', NULL, 'model-a', 100, 30, 70, 10, '2026-08-06T09:05:00Z', 20),
+      ('tool', NULL, 'model-a', 2, 1, 4, 5, '2026-08-06T09:25:00Z', 6);
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, [
+      {
+        source: 'alma',
+        model: 'model-a',
+        project: 'unknown',
+        bucketStart: '2026-08-06T09:00:00.000Z',
+        inputTokens: 36,
+        outputTokens: 20,
+        cachedInputTokens: 74,
+        reasoningOutputTokens: 15,
+        cacheCreation5mTokens: 0,
+        cacheCreation1hTokens: 0,
+        totalTokens: 71,
+      },
+    ]);
+    assert.deepEqual(result.sessions, []);
+  });
+});
+
+test('Alma skips both ledgers rather than returning partial usage when aux_usage_records lacks a column', async () => {
+  await withAlmaDb(`${schemaWithAux}
+    ALTER TABLE aux_usage_records RENAME COLUMN cache_write_input_tokens TO other_tokens;
+    INSERT INTO usage_records (id, message_id, thread_id, model, input_tokens, timestamp)
+      VALUES ('usage_1', 'message_1', 'thread_1', 'model-a', 10, '2026-08-06T09:05:00Z');
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets, []);
+    assert.deepEqual(result.sessions, []);
+    assert.equal(result.skipped, true);
+    assert.match(result.warnings[0], /incompatible database schema/);
+  });
+});
+
+test('Alma upgrades keep the uploaded reply bucket and add only independent auxiliary usage', async () => {
+  await withAlmaDb(`${traceSchema}
+    INSERT INTO usage_records (id, message_id, thread_id, model, input_tokens, timestamp)
+      VALUES ('u', 'm', 't', 'local:gpt-oss:20b', 120, '2026-08-06T09:36:00Z');
+    INSERT INTO agent_op_traces (id, message_id, thread_id, model, started_at, ended_at, input_tokens) VALUES
+      ('a', 'm', 't', 'local:gpt-oss:20b', '2026-08-06T09:01:00Z', '2026-08-06T09:36:00Z', 120),
+      ('b', NULL, 't', 'p:other', '2026-08-06T10:01:00Z', '2026-08-06T10:05:00Z', 100);
+    INSERT INTO agent_op_trace_steps (op_id, created_at, input_tokens) VALUES
+      ('a', '2026-08-06T09:05:00Z', 100), ('a', '2026-08-06T09:35:00Z', 20),
+      ('b', '2026-08-06T10:05:00Z', 100);
+    INSERT INTO aux_usage_records (purpose, thread_id, model, input_tokens, timestamp) VALUES
+      ('turn', 't', 'p:other', 100, '2026-08-06T10:05:00.040Z');
+  `, async path => {
+    // Freeze the upstream parser's first upload, independent of the new code.
+    // Ingest retains missing keys and never decreases a stored row.
+    const reply = ['alma|20b|unknown|fixture|2026-08-06T09:30:00.000Z', 120];
+    const stored = new Map([reply]);
+    const { buckets } = await parse();
+    const next = buckets.map(b => [bucketKey({ ...b, hostname: 'fixture' }), b.totalTokens]);
+    for (const [key, total] of next) {
+      stored.set(key, Math.max(stored.get(key) || 0, total));
+    }
+    const expected = [reply, ['alma|other|unknown|fixture|2026-08-06T10:00:00.000Z', 100]];
+    assert.deepEqual([...stored], expected);
+    assert.deepEqual(next, expected);
+
+    await createFixtureDb(path, 'DELETE FROM agent_op_trace_steps');
+    assert.deepEqual((await parse()).buckets, buckets);
+  });
+});
+
+test('Alma excludes ACP by provider ID or raw prefix in both ledgers', async () => {
+  await withAlmaDb(`${schemaWithAux}
+    ALTER TABLE aux_usage_records ADD COLUMN provider_id TEXT;
+    INSERT INTO usage_records (id, message_id, thread_id, model, provider_id, timestamp, input_tokens) VALUES
+      ('u1', 'm1', 't', 'model', 'antigravity-acp', '2026-08-06T09:05:00Z', 100),
+      ('u2', 'm2', 't', 'codex-acp:model', NULL, '2026-08-06T09:05:00Z', 200),
+      ('u3', 'm3', 't', 'plugin:demo:local:model', 'plugin', '2026-08-06T09:05:00Z', 7);
+    INSERT INTO aux_usage_records (purpose, model, provider_id, timestamp, input_tokens) VALUES
+      ('tool', 'model', 'claude-acp', '2026-08-06T09:03:00Z', 500),
+      ('tool', 'pi-acp:model', NULL, '2026-08-06T09:04:00Z', 600),
+      ('subagent', 'model', 'acp', '2026-08-06T09:05:00Z', 700),
+      ('title', 'plugin:demo:pi-acp:model', NULL, '2026-08-06T09:06:00Z', 800),
+      ('memory', 'p:model', NULL, '2026-08-06T09:07:00Z', 3);
+  `, async () => {
+    const result = await parse();
+    assert.deepEqual(result.buckets.map(b => [b.model, b.totalTokens]), [['model', 10]]);
+    assert.doesNotMatch(JSON.stringify(result), /acp|plugin|provider|purpose/);
+  });
+});
+
+test('Alma accepts older ledgers without provider IDs and still filters ACP prefixes', async () => {
+  await withAlmaDb(`${schemaWithAux}
+    ALTER TABLE usage_records RENAME COLUMN provider_id TO unused;
+    INSERT INTO usage_records (id, message_id, thread_id, model, timestamp, input_tokens)
+      VALUES ('u', 'm', 't', 'local:model-acp', '2026-08-06T09:05:00Z', 7);
+    INSERT INTO aux_usage_records (purpose, model, timestamp, input_tokens)
+      VALUES ('tool', 'codex-acp:model', '2026-08-06T09:05:00Z', 100);
+  `, async () => {
+    const { buckets } = await parse();
+    assert.deepEqual(buckets.map(b => [b.model, b.totalTokens]), [['model-acp', 7]]);
+  });
+});
+
+test('Alma preserves state on an exclusive lock', { skip: !DatabaseSync && 'requires node:sqlite to hold a lock' }, async () => {
+  await withAlmaDb(schemaWithAux, async path => {
+    const writer = new DatabaseSync(path);
+    try {
+      writer.exec('BEGIN EXCLUSIVE');
+      const result = await parse();
+      assert.equal(result.skipped, true);
+      assert.deepEqual(result.buckets, []);
+      assert.deepEqual(result.sessions, []);
+      assert.match(result.warnings[0], /database is locked/);
+    } finally {
+      writer.close();
+    }
+  });
+});
+
+test('Alma queries only accounting fields and workspace names', () => {
+  const code = readFileSync(new URL('../src/parsers/alma.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(code, /SELECT\s+(?:\w+\.)?\*/i);
+  assert.doesNotMatch(code, /\b(chat_messages|messages|providers|text_preview|tool_names|error_message|metadata|prompt|body)\b/i);
+  assert.doesNotMatch(code, /\b(agent_op_traces|agent_op_trace_steps|purpose|message_id)\b|\b\w+\.path\b/i);
 });
 
 test('Alma returns an empty successful result when its database is missing', async () => {
